@@ -1,6 +1,7 @@
 #include "WebSocket.hpp"
 #include "Logger.hpp"
 #include "sdk.hpp"
+#include "utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -680,6 +681,8 @@ void WebSocket::ShutdownOnStrand()
 {
 	++_generation;
 	_state = State::Stopped;
+	// No raw dispatch may fire into a half-torn-down plugin.
+	_rawGatewayCallback = nullptr;
 	m_HeartbeatTimer.cancel();
 	_deadlineTimer.cancel();
 	_writeTimer.cancel();
@@ -910,7 +913,27 @@ void WebSocket::OnRead(std::uint64_t generation,
 						__WS_EVENT_MAP_PAIR(AUTO_MODERATION_RULE_DELETE),
 						__WS_EVENT_MAP_PAIR(AUTO_MODERATION_ACTION_EXECUTION),
 						__WS_EVENT_MAP_PAIR(INTERACTION_CREATE),
-					__WS_EVENT_MAP_PAIR(USER_UPDATE),
+						__WS_EVENT_MAP_PAIR(USER_UPDATE),
+						__WS_EVENT_MAP_PAIR(VOICE_SERVER_UPDATE),
+						__WS_EVENT_MAP_PAIR(RATE_LIMITED),
+						__WS_EVENT_MAP_PAIR(APPLICATION_COMMAND_PERMISSIONS_UPDATE),
+						__WS_EVENT_MAP_PAIR(CHANNEL_INFO),
+						__WS_EVENT_MAP_PAIR(ENTITLEMENT_CREATE),
+						__WS_EVENT_MAP_PAIR(ENTITLEMENT_UPDATE),
+						__WS_EVENT_MAP_PAIR(ENTITLEMENT_DELETE),
+						__WS_EVENT_MAP_PAIR(GUILD_SOUNDBOARD_SOUND_CREATE),
+						__WS_EVENT_MAP_PAIR(GUILD_SOUNDBOARD_SOUND_UPDATE),
+						__WS_EVENT_MAP_PAIR(GUILD_SOUNDBOARD_SOUND_DELETE),
+						__WS_EVENT_MAP_PAIR(GUILD_SOUNDBOARD_SOUNDS_UPDATE),
+						__WS_EVENT_MAP_PAIR(SOUNDBOARD_SOUNDS),
+						__WS_EVENT_MAP_PAIR(MESSAGE_POLL_VOTE_ADD),
+						__WS_EVENT_MAP_PAIR(MESSAGE_POLL_VOTE_REMOVE),
+						__WS_EVENT_MAP_PAIR(SUBSCRIPTION_CREATE),
+						__WS_EVENT_MAP_PAIR(SUBSCRIPTION_UPDATE),
+						__WS_EVENT_MAP_PAIR(SUBSCRIPTION_DELETE),
+						__WS_EVENT_MAP_PAIR(VOICE_CHANNEL_EFFECT_SEND),
+						__WS_EVENT_MAP_PAIR(VOICE_CHANNEL_STATUS_UPDATE),
+						__WS_EVENT_MAP_PAIR(VOICE_CHANNEL_START_TIME_UPDATE),
 					};
 #undef __WS_EVENT_MAP_PAIR
 
@@ -918,44 +941,57 @@ void WebSocket::OnRead(std::uint64_t generation,
 						events_map.find(event_name);
 					if (it == events_map.end())
 					{
+						// Not fatal and not dropped silently: with
+						// the raw hook enabled the payload still
+						// reaches Pawn below, which is the whole
+						// point of the hook (future Discord events
+						// work before this plugin knows them).
 						Logger::Get()->Log(samplog_LogLevel::WARNING,
 							"Unknown gateway event '{}'", event_name);
-						break;
 					}
-
-					const Event event = it->second;
-					if (event == Event::READY)
+					else
 					{
-						if (data.is_object())
+						const Event event = it->second;
+						if (event == Event::READY)
 						{
-							json::const_iterator session_it =
-								data.find("session_id");
-							if (session_it != data.end() &&
-								session_it->is_string())
-								m_SessionId = session_it->get<std::string>();
-							json::const_iterator resume_it =
-								data.find("resume_gateway_url");
-							if (resume_it != data.end() &&
-								resume_it->is_string())
-								_resumeGatewayUrl =
-									resume_it->get<std::string>();
+							if (data.is_object())
+							{
+								json::const_iterator session_it =
+									data.find("session_id");
+								if (session_it != data.end() &&
+									session_it->is_string())
+									m_SessionId = session_it->get<std::string>();
+								json::const_iterator resume_it =
+									data.find("resume_gateway_url");
+								if (resume_it != data.end() &&
+									resume_it->is_string())
+									_resumeGatewayUrl =
+										resume_it->get<std::string>();
+							}
+							if (m_SessionId.empty())
+								Logger::Get()->Log(samplog_LogLevel::WARNING,
+									"READY without session_id; resume will not be possible");
+							_state = State::Ready;
+							_reconnectCount = 0; // session proven: reset backoff
+							_deadlineTimer.cancel();
+							ReplayPresence();
 						}
-						if (m_SessionId.empty())
-							Logger::Get()->Log(samplog_LogLevel::WARNING,
-								"READY without session_id; resume will not be possible");
-						_state = State::Ready;
-						_reconnectCount = 0; // session proven: reset backoff
-						_deadlineTimer.cancel();
-						ReplayPresence();
+						else if (event == Event::RESUMED)
+						{
+							_state = State::Ready;
+							_reconnectCount = 0;
+							_deadlineTimer.cancel();
+							ReplayPresence();
+						}
+						DispatchEvent(event, data);
 					}
-					else if (event == Event::RESUMED)
-					{
-						_state = State::Ready;
-						_reconnectCount = 0;
-						_deadlineTimer.cancel();
-						ReplayPresence();
-					}
-					DispatchEvent(event, data);
+					// Typed handlers first, raw hook second (see
+					// SetRawGatewayEventCallback): caches are
+					// already updated and the typed Pawn forward
+					// is queued ahead of DCC_OnRawGatewayEvent.
+					// Runs for known, handler-less, and unknown
+					// events alike; no-op when the hook is unset.
+					EmitRawGatewayEvent(event_name, data);
 				} break;
 
 				case 1: // server requests an immediate heartbeat
@@ -1318,6 +1354,39 @@ void WebSocket::Identify()
 		"Linux";
 #endif
 
+	// Initial presence: the last status set via UpdateStatus() if
+	// there is one (so a reconnect does not flash "online" before
+	// ReplayPresence() runs), otherwise the empty presence Discord
+	// would default to anyway (online, no activity) -- spelled out
+	// so the identify shape is explicit and a future initial-
+	// presence native has somewhere to land. No behaviour change
+	// for bots that never set a status.
+	json presence = {
+		{ "since", nullptr },
+		{ "activities", json::array() },
+		{ "status", "online" },
+		{ "afk", false }
+	};
+	if (!_lastPresencePayload.empty())
+	{
+		// _lastPresencePayload is our own op-3 payload; reuse its
+		// "d". Guarded anyway: a parse failure must never block
+		// identifying.
+		try
+		{
+			json stored = json::parse(_lastPresencePayload);
+			json::const_iterator d_it = stored.find("d");
+			if (d_it != stored.end() && d_it->is_object())
+				presence = *d_it;
+		}
+		catch (json::exception const &e)
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"ignoring unparsable stored presence in identify: {}",
+				e.what());
+		}
+	}
+
 	json identify_payload = {
 		{ "op", 2 },
 		{ "d",{
@@ -1325,6 +1394,15 @@ void WebSocket::Identify()
 			{ "compress", false },
 			{ "intents", _intents },
 			{ "large_threshold", LARGE_THRESHOLD_NUMBER },
+			// Explicit single shard. This plugin has always run
+			// one connection; [0, 1] is what Discord assumes for
+			// an unsharded bot and is accepted for every bot
+			// below the 2500-guild sharding threshold. A bot at
+			// or above that threshold already cannot identify
+			// unsharded (close 4011), so this cannot regress it;
+			// real multi-shard support remains out of scope.
+			{ "shard", json::array({ 0, 1 }) },
+			{ "presence", presence },
 			{ "properties",{
 				{ "$os", os_name },
 				{ "$browser", "samp-discord-api" },
@@ -1362,6 +1440,52 @@ void WebSocket::SendResumePayload()
 	EnqueueWrite(WriteKind::Control, resume_payload.dump());
 }
 
+void WebSocket::SetRawGatewayEventCallback(RawGatewayEventCallback_t callback)
+{
+	// Posted, like RegisterEvent: the member is strand-owned, and
+	// FIFO ordering puts the install ahead of the StartConnect()
+	// posted by Initialize() when called before it (main.cpp does),
+	// so no early dispatch (READY included) can slip past the hook.
+	asio::post(_strand,
+		[this, cb = std::move(callback)]() mutable
+	{
+		_rawGatewayCallback = std::move(cb);
+	});
+}
+
+void WebSocket::EmitRawGatewayEvent(std::string const &event_name,
+	json const &data)
+{
+	// Strand only. Copy the std::function first: the hook may
+	// (in)directly call SetRawGatewayEventCallback, and although
+	// that assignment is posted rather than immediate, the copy
+	// keeps this call safe regardless.
+	RawGatewayEventCallback_t callback = _rawGatewayCallback;
+	if (!callback)
+		return; // disabled: no dump, no copy of data, no overhead
+	try
+	{
+		callback(event_name, data);
+	}
+	catch (json::exception const &e)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"raw gateway event hook JSON error for '{}': {}",
+			event_name, e.what());
+	}
+	catch (std::exception const &e)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"raw gateway event hook error for '{}': {}",
+			event_name, e.what());
+	}
+	catch (...)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"raw gateway event hook unknown error for '{}'", event_name);
+	}
+}
+
 void WebSocket::RequestGuildMembers(std::string guild_id)
 {
 	json payload = {
@@ -1378,6 +1502,138 @@ void WebSocket::RequestGuildMembers(std::string guild_id)
 	{
 		EnqueueWrite(WriteKind::Normal, std::move(data));
 	});
+}
+
+bool WebSocket::QueueNormalPayload(const char *what, json const &payload)
+{
+	// Discord rejects gateway sends over 4096 bytes and closes the
+	// connection (4002) on payloads it cannot decode, so size is
+	// checked here and field validation in each caller, instead of
+	// trusting whoever queued the payload.
+	std::string data;
+	try
+	{
+		data = payload.dump();
+	}
+	catch (json::exception const &e)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"{}: cannot serialize gateway payload: {}", what, e.what());
+		return false;
+	}
+	if (data.size() > 4096)
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"{}: gateway payload is {} bytes (limit 4096); not sent. "
+			"Chunk the request.", what, data.size());
+		return false;
+	}
+	asio::post(_strand, [this, data = std::move(data)]() mutable
+	{
+		EnqueueWrite(WriteKind::Normal, std::move(data));
+	});
+	return true;
+}
+
+bool WebSocket::UpdateVoiceState(std::string guild_id,
+	std::string channel_id, bool self_mute, bool self_deaf)
+{
+	if (!utils::IsValidSnowflake(guild_id))
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"UpdateVoiceState: invalid guild_id '{}'; not sent", guild_id);
+		return false;
+	}
+	if (!channel_id.empty() && !utils::IsValidSnowflake(channel_id))
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"UpdateVoiceState: invalid channel_id '{}'; not sent",
+			channel_id);
+		return false;
+	}
+
+	json payload = {
+		{ "op", 4 },
+		{ "d", {
+			{ "guild_id", guild_id },
+			// Empty channel_id = leave voice: Discord wants null.
+			{ "channel_id", channel_id.empty()
+				? json(nullptr) : json(channel_id) },
+			{ "self_mute", self_mute },
+			{ "self_deaf", self_deaf }
+		} }
+	};
+	return QueueNormalPayload("UpdateVoiceState (op 4)", payload);
+}
+
+bool WebSocket::RequestSoundboardSounds(std::vector<std::string> guild_ids)
+{
+	if (guild_ids.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"RequestSoundboardSounds: no guild_ids; not sent");
+		return false;
+	}
+	for (std::size_t i = 0; i < guild_ids.size(); ++i)
+	{
+		if (!utils::IsValidSnowflake(guild_ids[i]))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"RequestSoundboardSounds: invalid guild_id '{}'; not sent",
+				guild_ids[i]);
+			return false;
+		}
+	}
+
+	json payload = {
+		{ "op", 31 },
+		{ "d", {
+			{ "guild_ids", guild_ids }
+		} }
+	};
+	// The 4096-byte check in QueueNormalPayload bounds the list
+	// (~190 snowflakes); larger requests must be chunked by the
+	// caller, each chunk answered by its own SOUNDBOARD_SOUNDS.
+	return QueueNormalPayload("RequestSoundboardSounds (op 31)", payload);
+}
+
+bool WebSocket::RequestChannelInfo(std::string guild_id,
+	std::vector<std::string> fields)
+{
+	if (!utils::IsValidSnowflake(guild_id))
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"RequestChannelInfo: invalid guild_id '{}'; not sent", guild_id);
+		return false;
+	}
+	if (fields.empty())
+	{
+		fields.push_back("status");
+		fields.push_back("voice_start_time");
+	}
+	std::vector<std::string> unique_fields;
+	for (std::size_t i = 0; i < fields.size(); ++i)
+	{
+		if (fields[i] != "status" && fields[i] != "voice_start_time")
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"RequestChannelInfo: unknown field '{}' (expected "
+				"'status' or 'voice_start_time'); not sent", fields[i]);
+			return false;
+		}
+		if (std::find(unique_fields.begin(), unique_fields.end(),
+				fields[i]) == unique_fields.end())
+			unique_fields.push_back(fields[i]);
+	}
+
+	json payload = {
+		{ "op", 43 },
+		{ "d", {
+			{ "guild_id", guild_id },
+			{ "fields", unique_fields }
+		} }
+	};
+	return QueueNormalPayload("RequestChannelInfo (op 43)", payload);
 }
 
 void WebSocket::UpdateStatus(std::string const &status,

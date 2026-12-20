@@ -26,6 +26,29 @@ public OnGameModeInit()
     printf("[DCC-Test] Recommended DCC_BOT_INTENTS for this gamemode: %d", intents);
 
     printf("[DCC-Test] Gamemode started! Make sure to set DCC_BOT_TOKEN environment variable.");
+
+    // Generic REST example: any API v10 route without a dedicated
+    // native. The callback receives (status, body) first, then the
+    // format arguments (here one integer tag).
+    DCC_SendRestRequest("GET", "/users/@me", "", "OnRestBotInfo", "i", 42);
+
+    // Upload example (disabled: needs a real file on the server disk):
+    // DCC_UploadRestFile("POST", "/channels/123456789012345678/messages",
+    //     "{\"content\":\"see attachment\"}", "scriptfiles/report.txt",
+    //     "", "text/plain", "OnRestBotInfo", "i", 43);
+    return 1;
+}
+
+forward OnRestBotInfo(status, const body[], tag);
+public OnRestBotInfo(status, const body[], tag)
+{
+    // body is raw JSON; pull fields out with the DCC_Json* helpers.
+    // Snowflake ids stay strings.
+    new id[DCC_ID_SIZE], username[64];
+    DCC_JsonGetString(body, "id", id);
+    DCC_JsonGetString(body, "username", username);
+    printf("[DCC-Test] REST tag=%d status=%d id=%s username=%s bot=%d",
+        tag, status, id, username, _:DCC_JsonGetBool(body, "bot"));
     return 1;
 }
 

@@ -361,8 +361,69 @@ native DCC_GetModalAttachmentCount(DCC_Interaction:interaction, const custom_id[
 native DCC_GetModalAttachmentId(DCC_Interaction:interaction, const custom_id[], offset, dest[DCC_ID_SIZE], max_size = DCC_ID_SIZE);
 native DCC_GetModalAttachmentUrl(DCC_Interaction:interaction, const custom_id[], offset, dest[], max_size = sizeof dest);
 
+// generic REST (Discord API v10)
+//  Escape hatch for every route that has no dedicated native yet.
+//  `method` is one of "GET", "POST", "PUT", "PATCH", "DELETE"
+//  (case-insensitive). `path` is relative to the API v10 base, e.g.
+//  "/channels/{channel.id}/messages" or "/users/@me" -- do not include
+//  the host or "/api/v10" (a leading "/api/v10" is stripped). Query
+//  strings are allowed: "/guilds/{id}/members?limit=10".
+//  `body` is a JSON string ("" for none). Returns true when the request
+//  was accepted/queued, false on invalid arguments; the HTTP result
+//  itself is only reported through the callback.
+//  The callback runs on the main thread as
+//      public MyCallback(status, const body[], <format arguments...>)
+//  where `status` is the HTTP status code (0 = request never sent /
+//  network failure / local file error) and `body` is the raw response
+//  body, truncated to 64 KiB (truncation is logged). An empty callback
+//  name is fire-and-forget: failures are only logged. `format` follows
+//  the usual callback specifiers (d, i, f, b, s, a+size); "r"
+//  (reference) is not supported for REST callbacks. Large bodies need
+//  heap room in the script: consider `#pragma dynamic` when expecting
+//  responses close to the 64 KiB cap.
+native bool:DCC_SendRestRequest(const method[], const path[], const body[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+//  Same as DCC_SendRestRequest, plus an audit-log reason
+//  (X-Audit-Log-Reason, max 512 chars; "" for none).
+native bool:DCC_SendRestRequestEx(const method[], const path[], const body[], const audit_reason[], const callback[] = "", const format[] = "", {Float, _}:...);
+//  Multipart upload of one local file as part "files[0]"; `payload_json`
+//  is sent as the "payload_json" part ("" for none). The file is read
+//  from the server disk (max 25 MiB) before queueing. `filename` and
+//  `content_type` default to the file's base name and
+//  "application/octet-stream". If the file cannot be read, the callback
+//  (when given) is called with status 0 and the native returns true;
+//  without a callback it returns false.
+native bool:DCC_UploadRestFile(const method[], const path[], const payload_json[], const file_path[], const filename[] = "", const content_type[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// JSON helpers for response bodies
+//  `path` is dot notation into objects/arrays, e.g. "author.username",
+//  "embeds.0.title"; "" addresses the root value. Types are strict: a
+//  JSON string is not a number, 1 is not a bool, and snowflakes stay
+//  strings (read them with DCC_JsonGetString). Missing paths, wrong
+//  types and unparseable JSON yield false / the default value.
+//  DCC_JsonGetString/DCC_JsonGetRaw return false when the value does
+//  not fit `size` (dest then holds the truncated prefix) and clear
+//  dest on failure. DCC_JsonHas is true even for a JSON null value.
+//  DCC_JsonArraySize returns -1 when the path is not an array.
+//  DCC_JsonGetRaw writes the sub-value as compact JSON (strings keep
+//  their quotes).
+native bool:DCC_JsonGetString(const json[], const path[], dest[], size = sizeof dest);
+native DCC_JsonGetInt(const json[], const path[], default_value = 0);
+native Float:DCC_JsonGetFloat(const json[], const path[], Float:default_value = 0.0);
+native bool:DCC_JsonGetBool(const json[], const path[], bool:default_value = false);
+native bool:DCC_JsonHas(const json[], const path[]);
+native DCC_JsonArraySize(const json[], const path[] = "");
+native bool:DCC_JsonGetRaw(const json[], const path[], dest[], size = sizeof dest);
+
 // callbacks
 forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
+// [impl-websocket-foundation] raw gateway events: opt-in via server.cfg
+// "discord_raw_gateway_events 1" (default off). Fires for EVERY gateway
+// dispatch (including events without a typed forward above/below and
+// events this plugin does not know yet), after the typed forward for the
+// same dispatch. event = Discord dispatch name (e.g. "MESSAGE_CREATE"),
+// payload = the dispatch "d" object as JSON text, truncated to 64 KB
+// (a truncated payload is a JSON prefix, not valid JSON).
+forward DCC_OnRawGatewayEvent(const event[], const payload[]);
 //  channels
 forward DCC_OnChannelCreate(DCC_Channel:channel);
 forward DCC_OnChannelUpdate(DCC_Channel:channel);

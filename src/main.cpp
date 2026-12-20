@@ -1,5 +1,6 @@
 #include "sdk.hpp"
 #include "natives.hpp"
+#include "Callback.hpp"
 #include "PawnDispatcher.hpp"
 #include "Network.hpp"
 #include "Guild.hpp"
@@ -83,12 +84,92 @@ namespace
 	std::thread g_RetryThread;
 	std::atomic<bool> g_RetryStop{ false };
 
+	// server.cfg boolean: "1"/"true"/"yes"/"on" (any case, padded
+	// with spaces) is true, everything else -- including a missing
+	// key -- is false.
+	bool ParseConfigBool(std::string const &value)
+	{
+		std::string v;
+		for (std::size_t i = 0; i < value.size(); ++i)
+		{
+			char c = value[i];
+			if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+				continue;
+			if (c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c - 'A' + 'a');
+			v.push_back(c);
+		}
+		return v == "1" || v == "true" || v == "yes" || v == "on";
+	}
+
+	// Raw gateway events (opt-in, server.cfg
+	// "discord_raw_gateway_events 1", default off).
+	//
+	// Runs on the WebSocket network thread for every dispatch:
+	// dump "d" to JSON, cap it, and queue
+	//   forward DCC_OnRawGatewayEvent(const event[], const payload[]);
+	// on the main thread via PawnDispatcher. Typed handlers have
+	// already run by the time this fires (see WebSocket), so the
+	// raw forward is queued after the typed forward for the same
+	// dispatch. Payloads over the cap are truncated mid-JSON --
+	// Pawn receives a prefix, not valid JSON -- and the truncation
+	// is logged (sampled: big GUILD_CREATEs would otherwise spam).
+	// When the config is off no hook is installed at all and the
+	// gateway path pays nothing.
+	void OnRawGatewayEvent(std::string const &event, nlohmann::json const &data)
+	{
+		static const std::size_t kMaxRawPayloadBytes = 64 * 1024;
+		std::string payload;
+		try
+		{
+			// error_handler replace: invalid UTF-8 from the wire
+			// must not throw the event away.
+			payload = data.dump(-1, ' ', false,
+				nlohmann::json::error_handler_t::replace);
+		}
+		catch (std::exception const &e)
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"raw gateway event '{}': cannot dump payload: {}",
+				event, e.what());
+			return;
+		}
+		if (payload.size() > kMaxRawPayloadBytes)
+		{
+			static std::atomic<unsigned long long> truncated{ 0 };
+			unsigned long long const count =
+				truncated.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (count <= 4 || (count % 256) == 0)
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"raw gateway event '{}': payload {} bytes truncated "
+					"to {} for DCC_OnRawGatewayEvent (total {})",
+					event, payload.size(), kMaxRawPayloadBytes, count);
+			payload.resize(kMaxRawPayloadBytes);
+		}
+
+		// Peek, not Get: during teardown the dispatcher is stopped
+		// and destroyed before Network, and a late dispatch must
+		// drop its forward instead of resurrecting the dispatcher.
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher == nullptr)
+			return;
+		dispatcher->Dispatch(
+			[event, payload = std::move(payload)]() mutable
+		{
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnRawGatewayEvent",
+				event.c_str(), payload.c_str());
+		});
+	}
+
 	// Caller must hold g_InitMutex. Idempotent: a second call while
 	// this generation is up is a no-op, so manager Initialize()
 	// (which asserts / re-registers gateway handlers) and
 	// Network::Initialize() (which spawns threads) never run twice
 	// on the same instances.
-	void InitializeEverythingLocked(std::string const &bot_token, int intents)
+	void InitializeEverythingLocked(std::string const &bot_token, int intents,
+		bool raw_gateway_events)
 	{
 		if (g_Initialized.load(std::memory_order_acquire))
 			return;
@@ -96,6 +177,16 @@ namespace
 		// so the Network object must exist first; connecting
 		// (Network::Initialize) happens last.
 		(void)Network::Get();
+		if (raw_gateway_events)
+		{
+			// Installed before connecting; the setter posts to the
+			// WebSocket strand ahead of the connect, so even READY
+			// is forwarded.
+			Network::Get()->WebSocket().SetRawGatewayEventCallback(
+				&OnRawGatewayEvent);
+			logprintf(" >> discord-connector: raw gateway events enabled "
+				"(DCC_OnRawGatewayEvent)");
+		}
 		GuildManager::Get()->Initialize();
 		UserManager::Get()->Initialize();
 		ChannelManager::Get()->Initialize();
@@ -127,6 +218,16 @@ namespace
 	// still logs, and Unload() destroys it last.
 	void DestroyEverythingLocked()
 	{
+		// 0. Raw gateway hook first: no new DCC_OnRawGatewayEvent
+		//    work may be queued while teardown runs. The clear is
+		//    posted to the WebSocket strand, so a dispatch already
+		//    in flight may still call OnRawGatewayEvent once; it
+		//    drops its forward when the dispatcher is gone/stopped,
+		//    and ShutdownOnStrand clears the hook again before the
+		//    network thread joins.
+		if (Network *network = Network::Peek())
+			network->WebSocket().SetRawGatewayEventCallback(nullptr);
+
 		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
 			dispatcher->Stop();
 		PawnDispatcher::Singleton::Destroy();
@@ -152,10 +253,11 @@ namespace
 	}
 }
 
-void InitializeEverything(std::string const &bot_token, int intents)
+void InitializeEverything(std::string const &bot_token, int intents,
+	bool raw_gateway_events)
 {
 	std::lock_guard<std::mutex> lock(g_InitMutex);
-	InitializeEverythingLocked(bot_token, intents);
+	InitializeEverythingLocked(bot_token, intents, raw_gateway_events);
 }
 
 void DestroyEverything()
@@ -235,7 +337,8 @@ namespace
 	// backoff, which does not touch the managers. The thread is
 	// joinable and is stopped+joined in Unload(), so it can never
 	// touch the plugin after unload.
-	void RetryInitThread(std::string bot_token, int intents)
+	void RetryInitThread(std::string bot_token, int intents,
+		bool raw_gateway_events)
 	{
 		while (!g_RetryStop.load(std::memory_order_acquire)
 			&& !g_Stopping.load(std::memory_order_acquire)
@@ -266,7 +369,8 @@ namespace
 				}
 				logprintf(" >> discord-connector: retrying initialization...");
 				DestroyEverythingLocked();
-				InitializeEverythingLocked(bot_token, intents);
+				InitializeEverythingLocked(bot_token, intents,
+					raw_gateway_events);
 			}
 			if (WaitForInitialization())
 			{
@@ -306,6 +410,16 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 		{
 			intents = ALL_INTENTS;
 		}
+	}
+
+	// Opt-in raw gateway forwarding; default off (see
+	// OnRawGatewayEvent). server.cfg: discord_raw_gateway_events 1
+	bool raw_gateway_events = false;
+	{
+		std::string raw_str;
+		if (SampConfigReader::Get()->GetVar(
+				"discord_raw_gateway_events", raw_str))
+			raw_gateway_events = ParseConfigBool(raw_str);
 	}
 
 	auto bot_token = GetEnvironmentVar("DCC_BOT_TOKEN");
@@ -367,7 +481,7 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 
 	if (!bot_token.empty())
 	{
-		InitializeEverything(bot_token, intents);
+		InitializeEverything(bot_token, intents, raw_gateway_events);
 
 		if (WaitForInitialization())
 		{
@@ -384,7 +498,8 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 			logprintf(" >> discord-connector: timeout while initializing data.");
 
 			g_RetryStop.store(false, std::memory_order_release);
-			g_RetryThread = std::thread(RetryInitThread, bot_token, intents);
+			g_RetryThread = std::thread(RetryInitThread, bot_token, intents,
+				raw_gateway_events);
 
 			logprintf("                         plugin will proceed to retry connecting in the background.");
 		}
@@ -598,6 +713,17 @@ extern "C" const AMX_NATIVE_INFO native_list[] =
 	AMX_DEFINE_NATIVE(DCC_GetModalAttachmentCount)
 	AMX_DEFINE_NATIVE(DCC_GetModalAttachmentId)
 	AMX_DEFINE_NATIVE(DCC_GetModalAttachmentUrl)
+
+	AMX_DEFINE_NATIVE(DCC_SendRestRequest)
+	AMX_DEFINE_NATIVE(DCC_SendRestRequestEx)
+	AMX_DEFINE_NATIVE(DCC_UploadRestFile)
+	AMX_DEFINE_NATIVE(DCC_JsonGetString)
+	AMX_DEFINE_NATIVE(DCC_JsonGetInt)
+	AMX_DEFINE_NATIVE(DCC_JsonGetFloat)
+	AMX_DEFINE_NATIVE(DCC_JsonGetBool)
+	AMX_DEFINE_NATIVE(DCC_JsonHas)
+	AMX_DEFINE_NATIVE(DCC_JsonArraySize)
+	AMX_DEFINE_NATIVE(DCC_JsonGetRaw)
 	{ NULL, NULL }
 };
 

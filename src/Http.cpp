@@ -30,6 +30,13 @@ namespace
 	using TimePoint_t = std::chrono::steady_clock::time_point;
 
 	constexpr std::size_t kMaxContentBytes = 2u * 1024u * 1024u;   // R-3
+	// Assembled multipart body cap (Discord non-Nitro upload limit);
+	// plain JSON bodies stay at kMaxContentBytes.
+	constexpr std::size_t kMaxMultipartBytes = 25u * 1024u * 1024u;
+	constexpr std::size_t kMaxExtraHeaders = 32;
+	constexpr std::size_t kMaxHeaderNameBytes = 128;
+	constexpr std::size_t kMaxHeaderValueBytes = 8192;
+	constexpr std::size_t kMaxMultipartParts = 64;
 	constexpr std::size_t kMaxUrlBytes = 8192;
 	constexpr std::uint64_t kBodyLimitBytes = 8ull * 1024ull * 1024ull; // S-3
 	constexpr std::uint32_t kHeaderLimitBytes = 64u * 1024u;            // S-3
@@ -96,6 +103,192 @@ namespace
 			if (c >= 'A' && c <= 'Z')
 				c = static_cast<char>(c - 'A' + 'a');
 		return text;
+	}
+
+	bool ParseMethod(std::string const &method, beast::http::verb &out)
+	{
+		if (method == "GET")
+			out = beast::http::verb::get;
+		else if (method == "POST")
+			out = beast::http::verb::post;
+		else if (method == "PUT")
+			out = beast::http::verb::put;
+		else if (method == "PATCH")
+			out = beast::http::verb::patch;
+		else if (method == "DELETE")
+			out = beast::http::verb::delete_;
+		else
+			return false;
+		return true;
+	}
+
+	// Request target: absolute path only, no space/CRLF/control, no
+	// fragment or backslash smuggling. The host is fixed, so this is
+	// about never emitting a malformed request line.
+	bool IsValidPath(std::string const &path)
+	{
+		if (path.empty() || path.size() > kMaxUrlBytes || path[0] != '/')
+			return false;
+		return std::none_of(path.begin(), path.end(),
+			[](unsigned char c) {
+				return c <= 0x20 || c == 0x7f || c == '#' || c == '\\';
+			});
+	}
+
+	bool IsTokenChar(unsigned char c)
+	{
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+			|| (c >= '0' && c <= '9'))
+			return true;
+		switch (c)
+		{
+		case '!': case '#': case '$': case '%': case '&': case '\'':
+		case '*': case '+': case '-': case '.': case '^': case '_':
+		case '`': case '|': case '~':
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	bool IsValidHeaderName(std::string const &name)
+	{
+		return !name.empty() && name.size() <= kMaxHeaderNameBytes
+			&& std::all_of(name.begin(), name.end(),
+				[](unsigned char c) { return IsTokenChar(c); });
+	}
+
+	// No CRLF (header injection) and no other controls except HTAB.
+	// Non-ASCII bytes pass through (obs-text); Beast/Discord decide.
+	bool IsValidHeaderValue(std::string const &value)
+	{
+		return value.size() <= kMaxHeaderValueBytes
+			&& std::none_of(value.begin(), value.end(),
+				[](unsigned char c) {
+					return (c < 0x20 && c != '\t') || c == 0x7f;
+				});
+	}
+
+	std::string TrimOws(std::string const &value)
+	{
+		std::size_t const begin = value.find_first_not_of(" \t");
+		if (begin == std::string::npos)
+			return "";
+		std::size_t const end = value.find_last_not_of(" \t");
+		return value.substr(begin, end - begin + 1);
+	}
+
+	bool ValidateRequestOptions(Http::RequestOptions const &options)
+	{
+		// Encoded audit reason must stay a sane header value (each
+		// non-unreserved byte triples). Discord's own 512-character
+		// limit is left for Discord to enforce.
+		std::size_t encoded_reason_bytes = 0;
+		for (unsigned char c : options.audit_reason)
+		{
+			bool const unreserved = (c >= 'A' && c <= 'Z')
+				|| (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+				|| c == '-' || c == '.' || c == '_' || c == '~';
+			encoded_reason_bytes += unreserved ? 1 : 3;
+			if (encoded_reason_bytes > kMaxHeaderValueBytes)
+				return false;
+		}
+		if (options.headers.size() > kMaxExtraHeaders)
+			return false;
+		for (auto const &header : options.headers)
+		{
+			if (!IsValidHeaderName(header.first)
+				|| !IsValidHeaderValue(header.second))
+				return false;
+			std::string const name = ToLower(header.first);
+			// Caller headers must never override the ones Http owns
+			// (auth/host/framing/identity), the hop-by-hop framing
+			// headers, or the audit reason (use audit_reason so it is
+			// always URL-encoded exactly once).
+			if (name == "authorization" || name == "host"
+				|| name == "content-type" || name == "content-length"
+				|| name == "user-agent" || name == "connection"
+				|| name == "transfer-encoding"
+				|| name == "x-audit-log-reason")
+				return false;
+		}
+		return true;
+	}
+
+	// RFC 3986 percent-encoding for X-Audit-Log-Reason: everything but
+	// unreserved characters is encoded (space as %20, never '+').
+	std::string UrlEncode(std::string const &text)
+	{
+		static const char hex[] = "0123456789ABCDEF";
+		std::string out;
+		out.reserve(text.size());
+		for (unsigned char c : text)
+		{
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9') || c == '-' || c == '.'
+				|| c == '_' || c == '~')
+			{
+				out += static_cast<char>(c);
+			}
+			else
+			{
+				out += '%';
+				out += hex[c >> 4];
+				out += hex[c & 0x0f];
+			}
+		}
+		return out;
+	}
+
+	// Content-Disposition name/filename: quoted-string on the wire, so
+	// quotes, backslashes and controls are rejected instead of escaped
+	// (escaping rules differ between parsers). UTF-8 passes through.
+	bool IsValidDispositionValue(std::string const &value)
+	{
+		return !value.empty() && value.size() <= 1024
+			&& std::none_of(value.begin(), value.end(),
+				[](unsigned char c) {
+					return c < 0x20 || c == 0x7f || c == '"'
+						|| c == '\\';
+				});
+	}
+
+	// "type/subtype" with optional "; param=value" tail, no controls.
+	bool IsValidContentType(std::string const &value)
+	{
+		if (value.empty() || value.size() > 256
+			|| !IsValidHeaderValue(value))
+			return false;
+		std::size_t const slash = value.find('/');
+		if (slash == std::string::npos || slash == 0)
+			return false;
+		std::size_t const semi = value.find(';', slash);
+		std::size_t const subtype_end =
+			semi == std::string::npos ? value.size() : semi;
+		if (subtype_end == slash + 1)
+			return false;
+		for (std::size_t i = 0; i < subtype_end; ++i)
+		{
+			if (i != slash
+				&& !IsTokenChar(static_cast<unsigned char>(value[i])))
+				return false;
+		}
+		return true;
+	}
+
+	// 128 bits from the OS CSPRNG (std::random_device), hex-encoded.
+	std::string MakeMultipartBoundary()
+	{
+		static const char hex[] = "0123456789abcdef";
+		std::random_device rng;
+		std::string boundary = "----samp-discord-";
+		for (int i = 0; i < 4; ++i)
+		{
+			std::uint32_t const word = rng();
+			for (int shift = 28; shift >= 0; shift -= 4)
+				boundary += hex[(word >> shift) & 0x0f];
+		}
+		return boundary;
 	}
 
 	// Minimal, bounded extraction from a 429 JSON body without pulling a
@@ -217,9 +410,17 @@ namespace
 				// log its value.
 				info.RouteKey += "{token}";
 			}
-			else
+			else if (segment.find_first_not_of(
+					"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+					"0123456789-_.~@%+") == std::string::npos)
 			{
 				info.RouteKey += segment;
+			}
+			else
+			{
+				// Anything else (controls, CRLF, stray punctuation from
+				// an invalid target) never reaches keys or logs raw.
+				info.RouteKey += "{segment}";
 			}
 		}
 		if (segments.empty())
@@ -862,7 +1063,8 @@ void Http::Disconnect(bool graceful /*= false*/)
 }
 
 Http::SharedRequest_t Http::PrepareRequest(beast::http::verb const method,
-	std::string const &url, std::string const &content, bool use_api)
+	std::string const &url, std::string const &content, bool use_api,
+	RequestOptions const &options, std::string const &content_type)
 {
 	auto req = std::make_shared<Request_t>();
 	req->method(method);
@@ -873,9 +1075,17 @@ Http::SharedRequest_t Http::PrepareRequest(beast::http::verb const method,
 	req->insert(beast::http::field::user_agent,
 		"DiscordBot (https://github.com/NathanKanaeru/samp-discord-api, "
 		PLUGIN_VERSION ")"); // R-2
-	if (!content.empty())
+	if (!content_type.empty())
+		req->insert(beast::http::field::content_type, content_type);
+	else if (!content.empty())
 		req->insert(beast::http::field::content_type, "application/json");
 	req->insert(beast::http::field::authorization, "Bot " + m_Token);
+	if (!options.audit_reason.empty())
+		req->insert("X-Audit-Log-Reason", UrlEncode(options.audit_reason));
+	// Validated in SendRequest: no CRLF, and none of these can shadow
+	// the headers set above.
+	for (auto const &header : options.headers)
+		req->insert(header.first, TrimOws(header.second));
 	req->body() = content;
 
 	req->prepare_payload();
@@ -884,8 +1094,12 @@ Http::SharedRequest_t Http::PrepareRequest(beast::http::verb const method,
 }
 
 void Http::SendRequest(beast::http::verb const method, std::string const &url,
-	std::string const &content, ResponseCallback_t &&callback, bool use_api)
+	std::string const &content, ResponseCallback_t &&callback, bool use_api,
+	RequestOptions const &options, std::string const &content_type,
+	std::size_t max_content_bytes)
 {
+	if (max_content_bytes == 0)
+		max_content_bytes = kMaxContentBytes;
 	RouteInfo const route = MakeRouteInfo(method,
 		(use_api ? "/api/v10" : "") + url);
 	std::string const method_str =
@@ -933,18 +1147,17 @@ void Http::SendRequest(beast::http::verb const method, std::string const &url,
 		};
 	}
 
-	// R-3: validate before anything reaches the queue or Beast.
-	bool const url_invalid = url.empty() || url.size() > kMaxUrlBytes
-		|| url.find_first_of(" \t\r\n") != std::string::npos
-		|| std::any_of(url.begin(), url.end(), [](unsigned char c) {
-			return c < 0x20 || c == 0x7f;
-		});
-	if (url_invalid || content.size() > kMaxContentBytes)
+	// R-3: validate before anything reaches the queue or Beast. The
+	// target itself is never logged (it may carry a token); RouteKey is
+	// the templated form.
+	if (!IsValidPath(url) || content.size() > max_content_bytes
+		|| !ValidateRequestOptions(options))
 	{
 		Logger::Get()->Log(samplog_LogLevel::WARNING,
-			"Rejecting HTTP {:s} request (invalid target or content "
-			"{:d} bytes over the {:d} byte limit)",
-			method_str, content.size(), kMaxContentBytes);
+			"Rejecting HTTP {:s} request '{}' (invalid target/headers "
+			"or content {:d} bytes over the {:d} byte limit)",
+			method_str, route.RouteKey, content.size(),
+			max_content_bytes);
 		InvokeFailureCallback(callback, "invalid request");
 		return;
 	}
@@ -952,7 +1165,8 @@ void Http::SendRequest(beast::http::verb const method, std::string const &url,
 	SharedRequest_t req;
 	try
 	{
-		req = PrepareRequest(method, url, content, use_api);
+		req = PrepareRequest(method, url, content, use_api, options,
+			content_type);
 	}
 	catch (std::exception const &e)
 	{
@@ -1048,4 +1262,168 @@ void Http::Patch(std::string const &url, std::string const &content,
 {
 	SendRequest(beast::http::verb::patch, url, content,
 		CreateResponseCallback(std::move(callback)));
+}
+
+void Http::RejectRequest(std::string const &method_label,
+	ResponseCb_t &&callback, const char *reason)
+{
+	// The label may be caller-controlled (an invalid method string):
+	// keep only a short printable prefix for the log line.
+	std::string label;
+	for (char c : method_label)
+	{
+		if (label.size() >= 16)
+			break;
+		label += (c >= 0x21 && c <= 0x7e) ? c : '?';
+	}
+	Logger::Get()->Log(samplog_LogLevel::WARNING,
+		"Rejecting HTTP {:s} request locally: {:s}",
+		label.empty() ? "?" : label, reason);
+	ResponseCallback_t wrapped =
+		CreateResponseCallback(std::move(callback));
+	if (wrapped)
+		InvokeFailureCallback(wrapped, reason);
+}
+
+void Http::Request(std::string method, std::string path, std::string body,
+	ResponseCb_t cb, RequestOptions options)
+{
+	beast::http::verb verb;
+	if (!ParseMethod(method, verb))
+	{
+		RejectRequest(method, std::move(cb), "invalid method");
+		return;
+	}
+	// Path/headers/size validation and the status-0 rejection live in
+	// SendRequest, shared with every other entry point.
+	SendRequest(verb, path, body,
+		CreateResponseCallback(std::move(cb)), true, options);
+}
+
+void Http::RequestMultipart(std::string method, std::string path,
+	std::string payload_json, std::vector<MultipartPart> parts,
+	ResponseCb_t cb, RequestOptions options)
+{
+	beast::http::verb verb;
+	if (!ParseMethod(method, verb))
+	{
+		RejectRequest(method, std::move(cb), "invalid method");
+		return;
+	}
+
+	std::string body;
+	std::string content_type;
+	try
+	{
+		// Validate everything (and the total size) before assembling,
+		// so an oversize/invalid upload never allocates its body.
+		bool valid = IsValidPath(path)
+			&& ValidateRequestOptions(options)
+			&& payload_json.size() <= kMaxContentBytes
+			&& parts.size() <= kMaxMultipartParts
+			&& (!payload_json.empty() || !parts.empty());
+		std::size_t total = payload_json.size() + 256;
+		for (auto const &part : parts)
+		{
+			valid = valid && IsValidDispositionValue(part.name)
+				&& (part.filename.empty()
+					|| IsValidDispositionValue(part.filename))
+				&& (part.content_type.empty()
+					|| IsValidContentType(part.content_type))
+				// A caller-supplied payload_json part plus the
+				// payload_json argument would be ambiguous.
+				&& (payload_json.empty() || part.name != "payload_json");
+			// Per-part overhead bound: boundary + disposition +
+			// content-type lines (names/filenames capped above).
+			// Guard each addition: size_t is 32-bit in this build.
+			if (part.data.size() > kMaxMultipartBytes
+				|| total > kMaxMultipartBytes - part.data.size())
+			{
+				valid = false;
+				break;
+			}
+			total += part.data.size() + part.name.size()
+				+ part.filename.size() + part.content_type.size()
+				+ 256;
+			if (total > kMaxMultipartBytes)
+				valid = false;
+		}
+		if (!valid)
+		{
+			RejectRequest(method, std::move(cb),
+				"invalid multipart request");
+			return;
+		}
+
+		// Boundary must not occur inside any part; with 128 random bits
+		// a collision means hostile input, so just re-roll a few times.
+		std::string boundary;
+		for (int attempt = 0; attempt < 8 && boundary.empty(); ++attempt)
+		{
+			std::string candidate = MakeMultipartBoundary();
+			bool collides =
+				payload_json.find(candidate) != std::string::npos;
+			for (auto const &part : parts)
+				collides = collides
+					|| part.data.find(candidate) != std::string::npos;
+			if (!collides)
+				boundary = candidate;
+		}
+		if (boundary.empty())
+		{
+			RejectRequest(method, std::move(cb),
+				"invalid multipart request");
+			return;
+		}
+
+		body.reserve(total);
+		if (!payload_json.empty())
+		{
+			body += "--" + boundary + "\r\n"
+				"Content-Disposition: form-data; name=\"payload_json\"\r\n"
+				"Content-Type: application/json\r\n\r\n";
+			body += payload_json;
+			body += "\r\n";
+		}
+		for (auto const &part : parts)
+		{
+			body += "--" + boundary + "\r\n"
+				"Content-Disposition: form-data; name=\"";
+			body += part.name;
+			body += '"';
+			if (!part.filename.empty())
+			{
+				body += "; filename=\"";
+				body += part.filename;
+				body += '"';
+			}
+			body += "\r\n";
+			if (!part.content_type.empty())
+				body += "Content-Type: " + part.content_type + "\r\n";
+			else if (!part.filename.empty())
+				body += "Content-Type: application/octet-stream\r\n";
+			body += "\r\n";
+			body += part.data;
+			body += "\r\n";
+		}
+		body += "--" + boundary + "--\r\n";
+		content_type = "multipart/form-data; boundary=" + boundary;
+	}
+	catch (std::exception const &e)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"Could not assemble multipart {:s} request: {}",
+			method, e.what());
+		RejectRequest(method, std::move(cb),
+			"invalid multipart request");
+		return;
+	}
+
+	// Same queue/retry/429/bucket path as JSON requests. Retry safety
+	// is unchanged: a multipart POST/PATCH is never resent after the
+	// request was written (read error / 5xx), only on 429 or a write
+	// error before the write completed.
+	SendRequest(verb, path, body,
+		CreateResponseCallback(std::move(cb)), true, options,
+		content_type, kMaxMultipartBytes);
 }

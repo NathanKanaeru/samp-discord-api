@@ -12,18 +12,20 @@ Disusun 21 Desember 2026 dari kode repo `NathanKanaeru/samp-discord-api` (HEAD a
 - Persentase cakupan = `(ADA + 0,5 × PARSIAL) / (total − N/A)`. Angka ADA-saja juga dilaporkan agar PARSIAL tidak menyamarkan jarak ke paritas penuh.
 - Cakupan field-level (field objek, enum type, komponen V2, CDN URL) tidak dihitung sebagai item terpisah; ringkasannya ada di bagian akhir dan memengaruhi status PARSIAL di tabel.
 
-## Ringkasan angka awal
+## Ringkasan angka
+
+Catatan penghitungan: native generik `DCC_SendRestRequest`/`DCC_UploadRestFile` dan forward mentah opt-in `DCC_OnRawGatewayEvent` membuat semua endpoint/event secara teknis terjangkau dari Pawn, tetapi TIDAK dihitung menaikkan baris ledger — baris hanya naik bila ada permukaan typed setara discord.js (native/forward khusus + cache/handler). Escape hatch generik dicatat di sini agar angka tetap jujur terhadap target paritas typed.
 
 | Bagian | Total | ADA | PARSIAL | BELUM | N/A | Cakupan |
 |---|---:|---:|---:|---:|---:|---:|
 | REST endpoint | 253 | 13 | 33 | 191 | 16 | 12,4% |
 | Gateway dispatch event | 79 | 14 | 10 | 55 | 0 | 24,1% |
-| Gateway send event | 8 | 1 | 4 | 3 | 0 | 37,5% |
-| Gateway receive opcode (non-dispatch) | 4 | 3 | 1 | 0 | 0 | 87,5% |
+| Gateway send event | 8 | 1 | 7 | 0 | 0 | 56,3% |
+| Gateway receive opcode (non-dispatch) | 4 | 4 | 0 | 0 | 0 | 100% |
 | Gateway intent | 21 | 21 | 0 | 0 | 0 | 100% |
-| **Total** | **365** | **52** | **48** | **249** | **16** | **21,8%** |
+| **Total** | **365** | **54** | **49** | **246** | **16** | **22,5%** |
 
-Jadi dari 365 item terenumerasi, 16 N/A, tersisa 349 item yang menjadi target: 52 ADA, 48 PARSIAL, 249 BELUM. Cakupan **21,8%** dengan bobot PARSIAL setengah, atau **14,9%** bila hanya ADA penuh yang dihitung. (Baseline awal 20,9%: 47/52/250; naik sesudah gelombang kestabilan 1-2 mengaktifkan USER_UPDATE dan intent penuh.)
+Jadi dari 365 item terenumerasi, 16 N/A, tersisa 349 item yang menjadi target: 54 ADA, 49 PARSIAL, 246 BELUM. Cakupan **22,5%** dengan bobot PARSIAL setengah, atau **15,5%** bila hanya ADA penuh yang dihitung. (Baseline awal 20,9%: 47/52/250; naik sesudah gelombang kestabilan 1-2 mengaktifkan USER_UPDATE dan intent penuh.)
 
 Angka ini akan berubah bila Discord menambah endpoint/event/intent; ledger ini adalah potret per 21 Desember 2026, termasuk endpoint yang relatif baru seperti computed permissions, invite target-users, application identities, lobby, `CHANNEL_INFO`, dan voice channel status/start-time update.
 
@@ -518,13 +520,13 @@ Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
 | Event | Status | Pemetaan / catatan |
 |---|---|---|
 | Heartbeat (op 1) | ADA | Internal berkala; heartbeat request dari Discord juga dijawab lewat jalur yang sama |
-| Identify (op 2) | PARSIAL | Token, intents dari env/config, large_threshold 100, properties lama berawalan dolar; tanpa shard, presence awal, compress, capabilities, dan tanpa native Pawn |
-| Resume (op 6) | PARSIAL | Internal dengan session_id dan seq; resume_gateway_url dari READY diabaikan, reconnect selalu ke gateway.discord.gg |
+| Identify (op 2) | PARSIAL | Token, intents dari env/config, large_threshold 100, properties lama berawalan dolar; shard [0,1] + presence awal ada; tanpa compress/capabilities/native Pawn, multi-shard belum |
+| Resume (op 6) | ADA | Internal session_id+seq, resume_gateway_url dari READY dipakai, hanya sesudah Hello |
 | Request Guild Members (op 8) | PARSIAL | Internal saja query kosong limit 0; tanpa native Pawn, user_ids, presences, nonce |
-| Request Soundboard Sounds (op 31) | BELUM | - |
-| Request Channel Info (op 43) | BELUM | - |
-| Update Voice State (op 4) | BELUM | Bot tidak bisa join, pindah, atau keluar voice channel; subsistem voice belum ada |
-| Update Presence (op 3) | PARSIAL | `DCC_SetBotPresenceStatus` dan `DCC_SetBotActivity`; activity hanya type 0 playing dan name, payload memakai field game lama, tanpa activities array, url, state, emoji, timestamps, assets, party, secrets, buttons |
+| Request Soundboard Sounds (op 31) | PARSIAL | API C++ WebSocket::RequestSoundboardSounds; native Pawn belum |
+| Request Channel Info (op 43) | PARSIAL | API C++ WebSocket::RequestChannelInfo; native Pawn belum |
+| Update Voice State (op 4) | PARSIAL | API C++ WebSocket::UpdateVoiceState; native Pawn + voice transport belum |
+| Update Presence (op 3) | PARSIAL | `DCC_SetBotPresenceStatus` dan `DCC_SetBotActivity`; activity hanya type 0 playing dan name, payload activities array, tanpa url/state/emoji/timestamps/assets/party/secrets/buttons dan tipe activity selain playing |
 
 ## Tabel gateway receive opcode (non-dispatch)
 
@@ -532,8 +534,8 @@ Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
 |---|---|---|
 | Hello (op 10) | ADA | Internal, heartbeat_interval dipakai |
 | Reconnect (op 7) | ADA | Internal, disconnect dan reconnect/resume |
-| Invalid Session (op 9) | PARSIAL | Selalu Identify ulang; nilai d resumable tidak dibedakan dan tidak ada jeda acak sesuai rekomendasi docs |
-| Heartbeat ACK (op 11) | ADA | Internal, hanya dicatat di log; tidak ada deteksi zombie connection dari ACK yang hilang |
+| Invalid Session (op 9) | ADA | d=true resume; d=false jeda acak 1-5 dtk + session dibersihkan + identify |
+| Heartbeat ACK (op 11) | ADA | Internal + deteksi zombie (ACK hilang -> tutup 4000 + resume) |
 
 ## Tabel gateway intent
 

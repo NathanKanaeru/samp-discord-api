@@ -16,11 +16,20 @@
 #include "CommandInteraction.hpp"
 #include "Component.hpp"
 #include "Modal.hpp"
+#include "PawnDispatcher.hpp"
+#include "utils.hpp"
 #include <fmt/printf.h>
 #include <unordered_map>
 #include <functional>
 #include <atomic>
 #include <exception>
+#include <cctype>
+#include <cmath>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
 
 #ifdef ERROR
 #undef ERROR
@@ -4063,4 +4072,857 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetModalAttachmentUrl, 5)
 
 	return amx_SetCppString(amx, params[4],
 		url_it->get<std::string>(), ClampDestSize(params[5])) == AMX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Generic REST foundation (phase 2) + JSON helpers.
+//
+// DCC_SendRestRequest / DCC_SendRestRequestEx / DCC_UploadRestFile are the
+// escape hatch for every Discord API v10 route without a dedicated native.
+// The Pawn callback is invoked on the main thread (via PawnDispatcher) as
+//     public Callback(status, const body[], <format arguments...>)
+// i.e. (status, body) are prepended to the caller's format arguments.
+//
+// pawn_cb::Callback has no API to prepend parameters to a prepared
+// callback (its Param list is private and immutable after Prepare), so
+// this is implemented entirely here:
+//   1. At native-call time the user callback is validated with the normal
+//      Callback::Prepare(amx, name, format, params, offset, error) and
+//      the format arguments are snapshotted into RestUserArg values
+//      (cells / strings / arrays; 'r' references are rejected because a
+//      raw cell* into the AMX data segment cannot be held safely across
+//      the asynchronous request).
+//   2. When the HTTP response arrives it is dispatched to the main
+//      thread, where the arguments are materialised in AMX heap memory
+//      (amx_Allot) and a synthetic Callback is Prepared with format
+//      "is" + user_format over a fabricated params array. Prepare copies
+//      every value, so the allotment is released before Execute().
+// Known limitation versus a prepared-at-request Callback: the generation
+// check in Execute() then covers the registration alive at response
+// time. If the script unloaded, pawn_cb::IsValidAmx drops the callback;
+// if a new script reused the same AMX address in the meantime (ABA) and
+// implements the same public, it receives the callback with the
+// snapshotted arguments. No dangling pointers are involved. The clean
+// long-term fix is a prepend/prefix API in Callback.hpp.
+// ---------------------------------------------------------------------------
+namespace
+{
+	constexpr std::size_t kRestMaxResponseBody = 64 * 1024;
+	constexpr std::size_t kRestMaxRequestBody = 1024 * 1024;
+	constexpr std::size_t kRestMaxUploadSize = 25 * 1024 * 1024;
+	constexpr std::size_t kRestMaxPathLength = 2048;
+	constexpr std::size_t kRestMaxAuditReasonLength = 512;
+	constexpr std::size_t kRestMaxCallbackStringArg = 64 * 1024;
+	constexpr std::size_t kRestMaxFormatLength = 64;
+	constexpr std::size_t kJsonMaxInputLength = 1024 * 1024;
+	constexpr std::size_t kJsonMaxPathLength = 512;
+	constexpr std::size_t kJsonMaxPathDepth = 64;
+
+	struct RestUserArg
+	{
+		enum class Kind { Cell, String, Array };
+		Kind kind = Kind::Cell;
+		cell cell_value = 0;
+		std::string string_value;
+		std::vector<cell> array_value;
+	};
+
+	struct RestCallback
+	{
+		AMX *amx = nullptr;
+		std::string name;
+		std::string format;
+		// One entry per format character, in order. An 'a' entry holds
+		// the array copy; the following 'd'/'i' entry holds its size,
+		// exactly as Callback::Prepare consumes them.
+		std::vector<RestUserArg> args;
+	};
+	using RestCallback_t = std::shared_ptr<RestCallback>;
+
+	bool HasControlChars(std::string const &text)
+	{
+		for (unsigned char const c : text)
+		{
+			if (c < 0x20 || c == 0x7F)
+				return true;
+		}
+		return false;
+	}
+
+	bool NormalizeRestMethod(std::string &method, const char *native_name)
+	{
+		for (char &c : method)
+			c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+		if (method == "GET" || method == "POST" || method == "PUT"
+			|| method == "PATCH" || method == "DELETE")
+			return true;
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"{}: invalid HTTP method '{}' (expected GET/POST/PUT/PATCH/DELETE)",
+			native_name, method);
+		return false;
+	}
+
+	// Path relative to the API v10 base: "/channels/{id}/messages".
+	// A leading "/api/v10" is stripped so both spellings work; anything
+	// that could escape the API base or inject into the request line
+	// (absolute URLs, "//host", backslashes, fragments, whitespace or
+	// control characters, ".." segments) is rejected.
+	bool ValidateRestPath(std::string &path, const char *native_name)
+	{
+		static const std::string kApiPrefix = "/api/v10";
+		if (path.compare(0, kApiPrefix.size(), kApiPrefix) == 0
+			&& (path.size() == kApiPrefix.size()
+				|| path[kApiPrefix.size()] == '/'
+				|| path[kApiPrefix.size()] == '?'))
+		{
+			path = path.substr(kApiPrefix.size());
+			if (path.empty() || path[0] == '?')
+				path = "/" + path;
+		}
+		bool const ok = !path.empty()
+			&& path.size() <= kRestMaxPathLength
+			&& path[0] == '/'
+			&& path.compare(0, 2, "//") != 0
+			&& path.compare(0, 5, "/api/") != 0
+			&& path.find('\\') == std::string::npos
+			&& path.find('#') == std::string::npos
+			&& path.find(' ') == std::string::npos
+			&& !HasControlChars(path)
+			&& path.find("/../") == std::string::npos
+			&& path.compare(path.size() >= 3 ? path.size() - 3 : 0,
+				std::string::npos, "/..") != 0;
+		if (!ok)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: invalid API path '{}' (expected a path relative to "
+				"API v10, e.g. \"/channels/{{id}}/messages\")",
+				native_name, utils::TruncateForLog(path, 128));
+			return false;
+		}
+		return true;
+	}
+
+	bool ValidateRestJsonBody(std::string const &body,
+		const char *native_name, const char *what)
+	{
+		if (body.empty())
+			return true;
+		if (body.size() > kRestMaxRequestBody)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: {} is {} bytes, maximum is {}",
+				native_name, what, body.size(), kRestMaxRequestBody);
+			return false;
+		}
+		if (utils::ParseJsonSafe(body).is_discarded())
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: {} is not valid JSON", native_name, what);
+			return false;
+		}
+		return true;
+	}
+
+	bool ValidateAuditReason(std::string const &audit_reason,
+		const char *native_name)
+	{
+		if (audit_reason.size() <= kRestMaxAuditReasonLength
+			&& !HasControlChars(audit_reason))
+			return true;
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"{}: audit reason must be at most {} characters without "
+			"control characters", native_name, kRestMaxAuditReasonLength);
+		return false;
+	}
+
+	// Validate + snapshot the user callback. An empty name means
+	// fire-and-forget (out stays nullptr, returns true).
+	bool PrepareRestCallback(AMX *amx, std::string const &cb_name,
+		std::string const &cb_format, cell *params, cell param_offset,
+		const char *native_name, RestCallback_t &out)
+	{
+		out = nullptr;
+		if (cb_name.empty())
+			return true;
+		if (cb_format.size() > kRestMaxFormatLength)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: callback format is too long (maximum {} specifiers)",
+				native_name, kRestMaxFormatLength);
+			return false;
+		}
+		if (cb_format.find('r') != std::string::npos)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: 'r' (reference) is not supported in REST callback "
+				"formats; pass the value with 'd'/'i'/'f'/'b' instead",
+				native_name);
+			return false;
+		}
+
+		// Full validation (public exists, format/count/array sizes sane)
+		// through the same code path as every other callback native.
+		pawn_cb::Error cb_error;
+		auto validated = pawn_cb::Callback::Prepare(amx, cb_name.c_str(),
+			cb_format.c_str(), params, param_offset, cb_error);
+		if (cb_error || !validated)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: could not prepare callback '{}'",
+				native_name, cb_name);
+			return false;
+		}
+
+		auto cb = std::make_shared<RestCallback>();
+		cb->amx = amx;
+		cb->name = cb_name;
+		cb->format = cb_format;
+		cb->args.reserve(cb_format.size());
+
+		for (std::size_t i = 0; i < cb_format.size(); ++i)
+		{
+			cell const param = params[param_offset + static_cast<cell>(i)];
+			RestUserArg arg;
+			switch (cb_format[i])
+			{
+			case 'd':
+			case 'i':
+			case 'f':
+			case 'b':
+			{
+				cell *address = nullptr;
+				if (amx_GetAddr(amx, param, &address) != AMX_ERR_NONE
+					|| address == nullptr)
+					return false;
+				arg.kind = RestUserArg::Kind::Cell;
+				arg.cell_value = *address;
+				break;
+			}
+			case 's':
+				arg.kind = RestUserArg::Kind::String;
+				arg.string_value = amx_GetCppString(amx, param);
+				if (arg.string_value.size() > kRestMaxCallbackStringArg)
+				{
+					Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+						"{}: callback string argument is too long "
+						"(maximum {} characters)",
+						native_name, kRestMaxCallbackStringArg);
+					return false;
+				}
+				break;
+			case 'a':
+			{
+				// Prepare() already verified the next specifier is the
+				// 'd'/'i' size and that it is within 1..2^20.
+				cell *array_address = nullptr;
+				cell *size_address = nullptr;
+				if (i + 1 >= cb_format.size()
+					|| amx_GetAddr(amx, param, &array_address) != AMX_ERR_NONE
+					|| array_address == nullptr
+					|| amx_GetAddr(amx,
+						params[param_offset + static_cast<cell>(i) + 1],
+						&size_address) != AMX_ERR_NONE
+					|| size_address == nullptr
+					|| *size_address <= 0 || *size_address > (1 << 20))
+					return false;
+				arg.kind = RestUserArg::Kind::Array;
+				arg.array_value.assign(array_address,
+					array_address + *size_address);
+				break;
+			}
+			default:
+				return false; // unreachable: Prepare() validated the format
+			}
+			cb->args.push_back(std::move(arg));
+		}
+
+		out = std::move(cb);
+		return true;
+	}
+
+	// Main thread only. Builds (status, body, user-args...) and executes
+	// the Pawn callback; see the design note at the top of this section.
+	void DeliverRestCallback(RestCallback_t const &cb, unsigned int status,
+		std::string body)
+	{
+		if (!cb)
+			return;
+		if (!pawn_cb::IsValidAmx(cb->amx))
+		{
+			static std::atomic<unsigned long long> s_Dropped{0};
+			if (ShouldLogSampled(s_Dropped))
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"dropping REST callback '{}' for unloaded script",
+					cb->name);
+			return;
+		}
+		if (body.size() > kRestMaxResponseBody)
+			body.resize(kRestMaxResponseBody);
+
+		std::string const format = "is" + cb->format;
+
+		// Materialise every argument in AMX heap memory. If the heap is
+		// too small for the body (scripts need #pragma dynamic room for
+		// large responses), halve the body and retry instead of losing
+		// the callback entirely.
+		cell allot_addr = -1;
+		cell *phys = nullptr;
+		std::vector<cell> fake_params;
+		while (true)
+		{
+			std::size_t cells = 1 + body.size() + 1;
+			for (auto const &arg : cb->args)
+			{
+				switch (arg.kind)
+				{
+				case RestUserArg::Kind::Cell:
+					cells += 1;
+					break;
+				case RestUserArg::Kind::String:
+					cells += arg.string_value.size() + 1;
+					break;
+				case RestUserArg::Kind::Array:
+					cells += arg.array_value.size();
+					break;
+				}
+			}
+			if (cells <= static_cast<std::size_t>(
+					std::numeric_limits<int>::max())
+				&& amx_Allot(cb->amx, static_cast<int>(cells),
+					&allot_addr, &phys) == AMX_ERR_NONE
+				&& phys != nullptr)
+				break;
+			if (body.size() <= 1024)
+			{
+				static std::atomic<unsigned long long> s_Failed{0};
+				if (ShouldLogSampled(s_Failed))
+					Logger::Get()->Log(samplog_LogLevel::ERROR,
+						"REST callback '{}': AMX heap too small for the "
+						"callback arguments (consider #pragma dynamic)",
+						cb->name);
+				return;
+			}
+			body.resize(body.size() / 2);
+			static std::atomic<unsigned long long> s_Truncated{0};
+			if (ShouldLogSampled(s_Truncated))
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"REST callback '{}': response body truncated to {} "
+					"bytes to fit the AMX heap (consider #pragma dynamic)",
+					cb->name, body.size());
+		}
+
+		fake_params.assign(format.size() + 1, 0);
+		fake_params[0] = static_cast<cell>(format.size() * sizeof(cell));
+		std::size_t cursor = 0;
+		auto put_cell = [&](cell value) {
+			phys[cursor] = value;
+			return allot_addr
+				+ static_cast<cell>(cursor++ * sizeof(cell));
+		};
+		auto put_string = [&](std::string const &value) {
+			cell const addr = allot_addr
+				+ static_cast<cell>(cursor * sizeof(cell));
+			amx_SetString(phys + cursor, value.c_str(), 0, 0,
+				value.size() + 1);
+			cursor += value.size() + 1;
+			return addr;
+		};
+
+		fake_params[1] = put_cell(static_cast<cell>(status));
+		fake_params[2] = put_string(body);
+		for (std::size_t i = 0; i < cb->args.size(); ++i)
+		{
+			auto const &arg = cb->args[i];
+			switch (arg.kind)
+			{
+			case RestUserArg::Kind::Cell:
+				fake_params[3 + i] = put_cell(arg.cell_value);
+				break;
+			case RestUserArg::Kind::String:
+				fake_params[3 + i] = put_string(arg.string_value);
+				break;
+			case RestUserArg::Kind::Array:
+			{
+				cell const addr = allot_addr
+					+ static_cast<cell>(cursor * sizeof(cell));
+				for (cell const value : arg.array_value)
+					phys[cursor++] = value;
+				fake_params[3 + i] = addr;
+				break;
+			}
+			}
+		}
+
+		pawn_cb::Error cb_error;
+		auto prepared = pawn_cb::Callback::Prepare(cb->amx, cb->name.c_str(),
+			format.c_str(), fake_params.data(), 1, cb_error);
+		// Prepare() copied every value; the allotment can go now, which
+		// also frees the heap for Execute()'s own string pushes.
+		amx_Release(cb->amx, allot_addr);
+		if (cb_error || !prepared)
+		{
+			static std::atomic<unsigned long long> s_Failed{0};
+			if (ShouldLogSampled(s_Failed))
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"REST callback '{}': could not prepare delivery",
+					cb->name);
+			return;
+		}
+		prepared->Execute();
+	}
+
+	// Queue delivery of a locally generated result (status 0) on the main
+	// thread. Returns false when the dispatcher dropped it.
+	bool DispatchRestResult(RestCallback_t const &cb, unsigned int status,
+		std::string body)
+	{
+		bool const queued = PawnDispatcher::Get()->Dispatch(
+			[cb, status, body = std::move(body)]() mutable {
+				DeliverRestCallback(cb, status, std::move(body));
+			});
+		if (!queued)
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"REST callback '{}': dispatcher queue full/stopped, "
+				"result dropped", cb ? cb->name : std::string());
+		return queued;
+	}
+
+	// HTTP-thread response handler: truncate, then hand over to the main
+	// thread. Fire-and-forget requests only log non-2xx results.
+	Http::ResponseCb_t MakeRestResponseCallback(RestCallback_t cb,
+		std::string method, std::string path)
+	{
+		return [cb, method, path](Http::Response response) {
+			if (!cb)
+			{
+				if (response.status / 100 != 2)
+				{
+					static std::atomic<unsigned long long> s_Failed{0};
+					if (ShouldLogSampled(s_Failed))
+						Logger::Get()->Log(samplog_LogLevel::ERROR,
+							"REST {} {} failed: status {}",
+							method, path, response.status);
+				}
+				return;
+			}
+			std::string body = std::move(response.body);
+			std::size_t const nul = body.find('\0');
+			if (nul != std::string::npos)
+				body.resize(nul);
+			if (body.size() > kRestMaxResponseBody)
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"REST {} {}: response body truncated from {} to {} "
+					"bytes for callback '{}'",
+					method, path, body.size(), kRestMaxResponseBody,
+					cb->name);
+				body.resize(kRestMaxResponseBody);
+			}
+			DispatchRestResult(cb, response.status, std::move(body));
+		};
+	}
+
+	cell SendRestRequestCommon(AMX *amx, cell *params,
+		const char *native_name, std::string method, std::string path,
+		std::string body, std::string audit_reason,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		if (!NormalizeRestMethod(method, native_name)
+			|| !ValidateRestPath(path, native_name)
+			|| !ValidateRestJsonBody(body, native_name, "body")
+			|| !ValidateAuditReason(audit_reason, native_name))
+			return 0;
+
+		RestCallback_t cb;
+		if (!PrepareRestCallback(amx, cb_name, cb_format, params,
+				param_offset, native_name, cb))
+			return 0;
+
+		Http::RequestOptions options;
+		options.audit_reason = std::move(audit_reason);
+		Network::Get()->Http().Request(method, path, body,
+			MakeRestResponseCallback(cb, method, path), std::move(options));
+		return 1;
+	}
+
+	bool ReadRestUploadFile(std::string const &file_path, std::string &data,
+		const char *native_name)
+	{
+		std::ifstream in(file_path, std::ios::binary | std::ios::ate);
+		if (!in)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: cannot open file '{}'", native_name, file_path);
+			return false;
+		}
+		std::streamoff const size = in.tellg();
+		if (size < 0
+			|| static_cast<unsigned long long>(size) > kRestMaxUploadSize)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: file '{}' is {} bytes, maximum is {}",
+				native_name, file_path,
+				static_cast<long long>(size), kRestMaxUploadSize);
+			return false;
+		}
+		data.assign(static_cast<std::size_t>(size), '\0');
+		in.seekg(0, std::ios::beg);
+		if (size > 0 && !in.read(&data[0], size))
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: cannot read file '{}'", native_name, file_path);
+			data.clear();
+			return false;
+		}
+		return true;
+	}
+}
+
+// native bool:DCC_SendRestRequest(const method[], const path[],
+//     const body[] = "", const callback[] = "", const format[] = "",
+//     {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_SendRestRequest, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SendRestRequest", params, "sssss");
+
+	cell const ret_val = SendRestRequestCommon(amx, params,
+		"DCC_SendRestRequest",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]),
+		std::string(),
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]),
+		6);
+	Logger::Get()->LogNative(samplog_LogLevel::DEBUG,
+		"return value: '{}'", ret_val);
+	return ret_val;
+}
+
+// native bool:DCC_SendRestRequestEx(const method[], const path[],
+//     const body[], const audit_reason[], const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_SendRestRequestEx, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SendRestRequestEx", params, "ssssss");
+
+	cell const ret_val = SendRestRequestCommon(amx, params,
+		"DCC_SendRestRequestEx",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]),
+		amx_GetCppString(amx, params[6]),
+		7);
+	Logger::Get()->LogNative(samplog_LogLevel::DEBUG,
+		"return value: '{}'", ret_val);
+	return ret_val;
+}
+
+// native bool:DCC_UploadRestFile(const method[], const path[],
+//     const payload_json[], const file_path[], const filename[] = "",
+//     const content_type[] = "", const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_UploadRestFile, 8)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_UploadRestFile", params, "ssssssss");
+
+	std::string method = amx_GetCppString(amx, params[1]);
+	std::string path = amx_GetCppString(amx, params[2]);
+	std::string payload_json = amx_GetCppString(amx, params[3]);
+	std::string const file_path = amx_GetCppString(amx, params[4]);
+	std::string filename = amx_GetCppString(amx, params[5]);
+	std::string content_type = amx_GetCppString(amx, params[6]);
+	std::string const cb_name = amx_GetCppString(amx, params[7]);
+	std::string const cb_format = amx_GetCppString(amx, params[8]);
+
+	if (!NormalizeRestMethod(method, "DCC_UploadRestFile")
+		|| !ValidateRestPath(path, "DCC_UploadRestFile")
+		|| !ValidateRestJsonBody(payload_json, "DCC_UploadRestFile",
+			"payload_json"))
+		return 0;
+	if (file_path.empty() || HasControlChars(file_path))
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"DCC_UploadRestFile: invalid file path");
+		return 0;
+	}
+	if (filename.empty())
+	{
+		std::size_t const slash = file_path.find_last_of("/\\");
+		filename = slash == std::string::npos
+			? file_path : file_path.substr(slash + 1);
+	}
+	if (filename.empty() || filename.size() > 255
+		|| filename.find_first_of("/\\\"") != std::string::npos
+		|| HasControlChars(filename))
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"DCC_UploadRestFile: invalid filename '{}'", filename);
+		return 0;
+	}
+	if (content_type.empty())
+		content_type = "application/octet-stream";
+	if (content_type.size() > 128
+		|| content_type.find_first_of("\"\\") != std::string::npos
+		|| HasControlChars(content_type))
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"DCC_UploadRestFile: invalid content type '{}'", content_type);
+		return 0;
+	}
+
+	RestCallback_t cb;
+	if (!PrepareRestCallback(amx, cb_name, cb_format, params, 9,
+			"DCC_UploadRestFile", cb))
+		return 0;
+
+	// Read synchronously on the main thread (bounded by the 25 MiB cap);
+	// a read failure is reported through the callback as status 0.
+	std::string data;
+	if (!ReadRestUploadFile(file_path, data, "DCC_UploadRestFile"))
+	{
+		if (!cb)
+			return 0;
+		return DispatchRestResult(cb, 0, std::string()) ? 1 : 0;
+	}
+
+	Http::MultipartPart part;
+	part.name = "files[0]";
+	part.filename = std::move(filename);
+	part.content_type = std::move(content_type);
+	part.data = std::move(data);
+	std::vector<Http::MultipartPart> parts;
+	parts.push_back(std::move(part));
+
+	Http::RequestOptions options;
+	Network::Get()->Http().RequestMultipart(method, path, payload_json,
+		std::move(parts), MakeRestResponseCallback(cb, method, path),
+		std::move(options));
+
+	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
+	return 1;
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers: dot-notation paths ("author.username", "embeds.0.title",
+// "" = root) over a JSON string, typically a REST response body. Types
+// are strict (see discord-connector.inc); snowflakes stay strings.
+// ---------------------------------------------------------------------------
+namespace
+{
+	bool ParseJsonForNative(std::string const &text, json &out)
+	{
+		if (text.empty() || text.size() > kJsonMaxInputLength)
+			return false;
+		out = utils::ParseJsonSafe(text);
+		return !out.is_discarded();
+	}
+
+	// Pointer into `root` (valid while root lives), or nullptr when the
+	// path does not resolve: missing key, index out of range, a
+	// non-numeric segment into an array, a segment into a scalar, or a
+	// malformed path (empty segment, too long/deep).
+	json const *ResolveJsonPath(json const &root, std::string const &path)
+	{
+		if (path.empty())
+			return &root;
+		if (path.size() > kJsonMaxPathLength)
+			return nullptr;
+
+		json const *current = &root;
+		std::size_t depth = 0;
+		std::size_t start = 0;
+		while (start <= path.size())
+		{
+			std::size_t const dot = path.find('.', start);
+			std::string const segment = path.substr(start,
+				dot == std::string::npos ? std::string::npos : dot - start);
+			if (segment.empty() || ++depth > kJsonMaxPathDepth)
+				return nullptr;
+
+			if (current->is_object())
+			{
+				auto const it = current->find(segment);
+				if (it == current->end())
+					return nullptr;
+				current = &(*it);
+			}
+			else if (current->is_array())
+			{
+				unsigned long long index = 0;
+				for (char const c : segment)
+				{
+					if (c < '0' || c > '9')
+						return nullptr;
+					index = index * 10
+						+ static_cast<unsigned long long>(c - '0');
+					if (index >= current->size())
+						return nullptr;
+				}
+				current = &(*current)[static_cast<std::size_t>(index)];
+			}
+			else
+			{
+				return nullptr;
+			}
+
+			if (dot == std::string::npos)
+				break;
+			start = dot + 1;
+		}
+		return current;
+	}
+
+	// Shared tail of the string-out helpers: dest is cleared on failure
+	// and the return is false when the value had to be truncated.
+	cell WriteJsonDest(AMX *amx, cell dest_param, cell size_param,
+		bool found, std::string const &value)
+	{
+		cell const size = ClampDestSize(size_param);
+		if (size <= 0)
+			return 0;
+		if (!found)
+		{
+			amx_SetCppString(amx, dest_param, std::string(), size);
+			return 0;
+		}
+		bool const fits = value.size() < static_cast<std::size_t>(size);
+		bool const written = amx_SetCppString(amx, dest_param, value,
+			size) == AMX_ERR_NONE;
+		return (written && fits) ? 1 : 0;
+	}
+}
+
+// native bool:DCC_JsonGetString(const json[], const path[], dest[],
+//     size = sizeof dest);
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonGetString, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonGetString", params, "ssrd");
+
+	json root;
+	json const *value = nullptr;
+	if (ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		value = ResolveJsonPath(root, amx_GetCppString(amx, params[2]));
+
+	bool const found = value != nullptr && value->is_string();
+	return WriteJsonDest(amx, params[3], params[4], found,
+		found ? value->get<std::string>() : std::string());
+}
+
+// native DCC_JsonGetInt(const json[], const path[], default_value = 0);
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonGetInt, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonGetInt", params, "ssd");
+
+	json root;
+	json const *value = nullptr;
+	if (ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		value = ResolveJsonPath(root, amx_GetCppString(amx, params[2]));
+	if (value == nullptr)
+		return params[3];
+
+	// Unsigned first: is_number_integer() is also true for unsigned
+	// values, and a snowflake-sized uint64 must yield the default
+	// instead of wrapping into a cell.
+	if (value->is_number_unsigned())
+	{
+		std::uint64_t const v = value->get<std::uint64_t>();
+		return v <= static_cast<std::uint64_t>(
+				std::numeric_limits<cell>::max())
+			? static_cast<cell>(v) : params[3];
+	}
+	if (value->is_number_integer())
+	{
+		std::int64_t const v = value->get<std::int64_t>();
+		return (v >= std::numeric_limits<cell>::min()
+				&& v <= std::numeric_limits<cell>::max())
+			? static_cast<cell>(v) : params[3];
+	}
+	return params[3];
+}
+
+// native Float:DCC_JsonGetFloat(const json[], const path[],
+//     Float:default_value = 0.0);
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonGetFloat, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonGetFloat", params, "ssd");
+
+	json root;
+	json const *value = nullptr;
+	if (ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		value = ResolveJsonPath(root, amx_GetCppString(amx, params[2]));
+	if (value == nullptr || !value->is_number())
+		return params[3]; // default, already a Float cell bit pattern
+
+	double const v = value->get<double>();
+	if (!std::isfinite(v)
+		|| v > static_cast<double>(std::numeric_limits<float>::max())
+		|| v < -static_cast<double>(std::numeric_limits<float>::max()))
+		return params[3];
+	float result = static_cast<float>(v);
+	return amx_ftoc(result);
+}
+
+// native bool:DCC_JsonGetBool(const json[], const path[],
+//     bool:default_value = false);
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonGetBool, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonGetBool", params, "ssd");
+
+	json root;
+	json const *value = nullptr;
+	if (ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		value = ResolveJsonPath(root, amx_GetCppString(amx, params[2]));
+	if (value == nullptr || !value->is_boolean())
+		return params[3] != 0 ? 1 : 0;
+	return value->get<bool>() ? 1 : 0;
+}
+
+// native bool:DCC_JsonHas(const json[], const path[]);
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonHas, 2)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonHas", params, "ss");
+
+	json root;
+	if (!ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		return 0;
+	// True even when the value is JSON null: the path exists.
+	return ResolveJsonPath(root, amx_GetCppString(amx, params[2]))
+		!= nullptr ? 1 : 0;
+}
+
+// native DCC_JsonArraySize(const json[], const path[] = "");
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonArraySize, 2)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonArraySize", params, "ss");
+
+	json root;
+	json const *value = nullptr;
+	if (ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		value = ResolveJsonPath(root, amx_GetCppString(amx, params[2]));
+	if (value == nullptr || !value->is_array()
+		|| value->size() > static_cast<std::size_t>(
+			std::numeric_limits<cell>::max()))
+		return -1;
+	return static_cast<cell>(value->size());
+}
+
+// native bool:DCC_JsonGetRaw(const json[], const path[], dest[],
+//     size = sizeof dest);
+AMX_DEFINE_NATIVE_IMPL(DCC_JsonGetRaw, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_JsonGetRaw", params, "ssrd");
+
+	json root;
+	json const *value = nullptr;
+	if (ParseJsonForNative(amx_GetCppString(amx, params[1]), root))
+		value = ResolveJsonPath(root, amx_GetCppString(amx, params[2]));
+
+	std::string dumped;
+	bool const found = value != nullptr
+		&& utils::TryDumpJson(*value, dumped);
+	return WriteJsonDest(amx, params[3], params[4], found, dumped);
 }

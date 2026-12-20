@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <json.hpp>
 #include <boost/asio/bind_executor.hpp>
@@ -107,8 +108,43 @@ public:
 		AUTO_MODERATION_RULE_UPDATE,
 		AUTO_MODERATION_RULE_DELETE,
 		AUTO_MODERATION_ACTION_EXECUTION,
+		// Fase-2 foundation: remaining current Discord dispatch events
+		// (docs/API-COVERAGE.md, tabel gateway dispatch). Appended so
+		// existing enumerator values do not shift. Names are exactly
+		// Discord's "t" strings; events_map in WebSocket.cpp mirrors
+		// this list. No typed handler is implied by presence here --
+		// handlers/forwards land per domain in later waves, and until
+		// then these are reachable through the raw gateway hook.
+		RATE_LIMITED,
+		APPLICATION_COMMAND_PERMISSIONS_UPDATE,
+		CHANNEL_INFO,
+		ENTITLEMENT_CREATE,
+		ENTITLEMENT_UPDATE,
+		ENTITLEMENT_DELETE,
+		GUILD_SOUNDBOARD_SOUND_CREATE,
+		GUILD_SOUNDBOARD_SOUND_UPDATE,
+		GUILD_SOUNDBOARD_SOUND_DELETE,
+		GUILD_SOUNDBOARD_SOUNDS_UPDATE,
+		SOUNDBOARD_SOUNDS,
+		MESSAGE_POLL_VOTE_ADD,
+		MESSAGE_POLL_VOTE_REMOVE,
+		SUBSCRIPTION_CREATE,
+		SUBSCRIPTION_UPDATE,
+		SUBSCRIPTION_DELETE,
+		VOICE_CHANNEL_EFFECT_SEND,
+		VOICE_CHANNEL_STATUS_UPDATE,
+		VOICE_CHANNEL_START_TIME_UPDATE,
 	};
 	using EventCallback_t = std::function<void(json const &)>;
+	// Raw gateway hook: (dispatch event name "t", payload "d").
+	// Invoked on the network thread for EVERY dispatch when set,
+	// including events with no typed handler and names unknown to
+	// events_map. The callback must not block; main.cpp's
+	// implementation dumps + caps the JSON and queues the Pawn
+	// forward on PawnDispatcher. Empty (default) = zero overhead:
+	// no dump, no copy, one std::function truthiness check.
+	using RawGatewayEventCallback_t =
+		std::function<void(std::string const &, json const &)>;
 
 private:
 	WebSocket();
@@ -210,6 +246,9 @@ private: // variables
 	std::string _lastPresencePayload;
 
 	std::multimap<Event, EventCallback_t> m_EventMap;
+	// Strand-owned, like m_EventMap: SetRawGatewayEventCallback()
+	// posts the assignment, OnRead() reads it on the strand.
+	RawGatewayEventCallback_t _rawGatewayCallback;
 	std::mt19937 _rng;
 
 private: // functions
@@ -264,6 +303,9 @@ private: // functions
 		std::shared_ptr<beast::multi_buffer> buffer,
 		beast::error_code ec, std::size_t bytes_transferred);
 	void DispatchEvent(Event event, json const &data);
+	// Strand only. Fires the raw hook if one is set; a throwing
+	// hook costs one event, never the read loop.
+	void EmitRawGatewayEvent(std::string const &event_name, json const &data);
 
 	// Copies the payload and posts it to the strand. Safe from any thread.
 	void Write(std::string data);
@@ -273,6 +315,10 @@ private: // functions
 	void OnWrite(std::uint64_t generation, beast::error_code ec,
 		std::size_t bytes_transferred);
 	void RefillTokens();
+
+	// Validates size and queues a Normal (token-bucket) gateway
+	// payload. Safe from any thread. False = rejected locally.
+	bool QueueNormalPayload(const char *what, json const &payload);
 
 	void Identify();
 	void SendResumePayload();
@@ -296,4 +342,49 @@ public: // functions
 	}
 	void RequestGuildMembers(std::string guild_id);
 	void UpdateStatus(std::string const &status, std::string const &activity_name);
+
+	// Installs (or, with an empty callback, clears) the raw gateway
+	// hook. Safe from any thread: the assignment is posted to the
+	// strand, so it is ordered against dispatches and against the
+	// connect posted by Initialize(). Clearing is likewise async --
+	// a dispatch already in flight on the strand may still fire the
+	// old hook once; consumers must tolerate that during teardown
+	// (main.cpp's hook drops work once PawnDispatcher is gone).
+	// Ordering guarantee: for a known event the typed handlers run
+	// first (caches updated, typed Pawn forwards queued), then the
+	// raw hook fires, so DCC_OnRawGatewayEvent is queued after the
+	// typed forward for the same dispatch.
+	void SetRawGatewayEventCallback(RawGatewayEventCallback_t callback);
+
+	// Gateway send opcodes (fase-2 foundation; Pawn natives land in
+	// a later wave). All three validate their arguments, then queue
+	// through the same token-bucket write queue as op 8
+	// (WriteKind::Normal: dropped with a log line if the gateway is
+	// not Ready when the strand picks them up). Return value only
+	// reports local validation/queueing, never Discord's answer --
+	// answers arrive as dispatches (VOICE_STATE_UPDATE +
+	// VOICE_SERVER_UPDATE, SOUNDBOARD_SOUNDS, CHANNEL_INFO), or as
+	// RATE_LIMITED when Discord throttles the opcode.
+
+	// Op 4 Update Voice State: join/move (channel_id = voice/stage
+	// channel snowflake) or leave (channel_id empty -> null).
+	// guild_id must be a valid snowflake; a non-empty channel_id
+	// must be one too. Note Discord rate-limits voice state updates
+	// far below the generic gateway bucket; callers must not spam.
+	bool UpdateVoiceState(std::string guild_id, std::string channel_id,
+		bool self_mute, bool self_deaf);
+
+	// Op 31 Request Soundboard Sounds for 1..N guilds. Every id
+	// must be a valid snowflake and the serialized payload must fit
+	// Discord's 4096-byte gateway send limit, so very large guild
+	// lists must be chunked by the caller.
+	bool RequestSoundboardSounds(std::vector<std::string> guild_ids);
+
+	// Op 43 Request Channel Info. fields entries must be "status"
+	// and/or "voice_start_time" (duplicates are collapsed); an
+	// empty fields list requests both. Unknown field names reject
+	// the whole request instead of sending a payload Discord would
+	// close the connection over (4002 decode error).
+	bool RequestChannelInfo(std::string guild_id,
+		std::vector<std::string> fields = std::vector<std::string>());
 };

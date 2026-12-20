@@ -10,6 +10,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
@@ -37,6 +39,30 @@ public:
 		std::string additional_data;
 	};
 	using ResponseCb_t = std::function<void(Response)>;
+
+	// Per-request extras for Request()/RequestMultipart(). audit_reason is
+	// sent as X-Audit-Log-Reason, URL-encoded by Http (pass it raw).
+	// headers are additional request headers; names/values are validated
+	// (no CRLF or other controls) and may not override Authorization,
+	// Host, Content-Type, Content-Length, User-Agent (nor Connection,
+	// Transfer-Encoding, or X-Audit-Log-Reason itself).
+	struct RequestOptions
+	{
+		std::string audit_reason;
+		std::vector<std::pair<std::string, std::string>> headers;
+	};
+
+	// One multipart/form-data part. name is used as-is (callers pick e.g.
+	// "files[0]"); an empty filename makes it a plain form field, an empty
+	// content_type defaults to application/octet-stream for file parts
+	// (and is omitted for plain fields). data is binary-safe.
+	struct MultipartPart
+	{
+		std::string name;
+		std::string filename;
+		std::string content_type;
+		std::string data;
+	};
 
 private:
 	using Streambuf_t = beast::flat_buffer;
@@ -121,11 +147,25 @@ private: // functions
 	// Returns false only when shutting down.
 	bool EnsureConnected();
 
+	// content_type empty = application/json when content is non-empty,
+	// no Content-Type header otherwise. options must already be validated
+	// (SendRequest does); PrepareRequest only encodes/inserts them.
 	SharedRequest_t PrepareRequest(beast::http::verb const method,
-		std::string const &url, std::string const &content, bool use_api = true);
+		std::string const &url, std::string const &content, bool use_api = true,
+		RequestOptions const &options = RequestOptions(),
+		std::string const &content_type = "");
+	// Single send path for every public API. max_content_bytes 0 = the
+	// default JSON cap (2 MiB); multipart passes its 25 MiB total cap.
 	void SendRequest(beast::http::verb const method, std::string const &url,
-		std::string const &content, ResponseCallback_t &&callback, bool use_api = true);
+		std::string const &content, ResponseCallback_t &&callback, bool use_api = true,
+		RequestOptions const &options = RequestOptions(),
+		std::string const &content_type = "",
+		std::size_t max_content_bytes = 0);
 	ResponseCallback_t CreateResponseCallback(ResponseCb_t &&callback);
+	// Answer a locally rejected request exactly once with status 0
+	// (method_label is only for the log line and is sanitised there).
+	void RejectRequest(std::string const &method_label,
+		ResponseCb_t &&callback, const char *reason);
 
 public: // functions
 	void Get(std::string const &url, ResponseCb_t &&callback, bool use_api = true);
@@ -141,4 +181,22 @@ public: // functions
 		ResponseCb_t &&callback);
 	void Patch(std::string const &url, std::string const &content,
 		ResponseCb_t &&callback);
+
+	// Generic JSON request. method must be exactly one of
+	// GET/POST/PUT/PATCH/DELETE and path must start with '/' and contain
+	// no space/CRLF/control characters; body is capped at 2 MiB. Any
+	// local rejection (bad method/path/headers, oversize) answers cb
+	// exactly once with status 0 and sends nothing. cb may be nullptr
+	// (result is then only logged). Same retry/429/bucket rules as the
+	// verb helpers above: non-idempotent methods are never resent after
+	// the request was written.
+	void Request(std::string method, std::string path, std::string body,
+		ResponseCb_t cb, RequestOptions options = {});
+	// Multipart variant: payload_json (if non-empty, capped at 2 MiB)
+	// becomes the payload_json part, then parts in order. The assembled
+	// body is capped at 25 MiB total. Same validation/rejection and
+	// retry rules as Request().
+	void RequestMultipart(std::string method, std::string path,
+		std::string payload_json, std::vector<MultipartPart> parts,
+		ResponseCb_t cb, RequestOptions options = {});
 };

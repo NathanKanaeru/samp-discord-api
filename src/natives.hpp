@@ -23,7 +23,8 @@
 //     turned into a 0 return instead of unwinding through the plugin ABI
 //     into the server. Side effects already performed before the throw
 //     are not rolled back.
-// Signatures of the 143 natives are unchanged.
+// Signatures of the original 143 natives are unchanged; the generic
+// REST / JSON natives added in phase 2 follow the same pattern.
 namespace NativeGuard
 {
 	typedef cell (*ImplFn)(AMX *amx, cell *params);
@@ -211,4 +212,17 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetModalAttachmentCount);
 	AMX_DECLARE_NATIVE(DCC_GetModalAttachmentId);
 	AMX_DECLARE_NATIVE(DCC_GetModalAttachmentUrl);
+
+	// Generic REST foundation (phase 2): any Discord API v10 route plus
+	// JSON helpers for processing the response body in Pawn.
+	AMX_DECLARE_NATIVE(DCC_SendRestRequest);
+	AMX_DECLARE_NATIVE(DCC_SendRestRequestEx);
+	AMX_DECLARE_NATIVE(DCC_UploadRestFile);
+	AMX_DECLARE_NATIVE(DCC_JsonGetString);
+	AMX_DECLARE_NATIVE(DCC_JsonGetInt);
+	AMX_DECLARE_NATIVE(DCC_JsonGetFloat);
+	AMX_DECLARE_NATIVE(DCC_JsonGetBool);
+	AMX_DECLARE_NATIVE(DCC_JsonHas);
+	AMX_DECLARE_NATIVE(DCC_JsonArraySize);
+	AMX_DECLARE_NATIVE(DCC_JsonGetRaw);
 }
