@@ -5,9 +5,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NathanKanaeru/samp-discord-connector-extended/actions"><img src="https://github.com/NathanKanaeru/samp-discord-connector-extended/workflows/Build/badge.svg" alt="Build status"></a>
-  <a href="https://github.com/NathanKanaeru/samp-discord-connector-extended/releases"><img src="https://img.shields.io/github/release/NathanKanaeru/samp-discord-connector-extended.svg" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/NathanKanaeru/samp-discord-connector-extended.svg" alt="License: zlib"></a>
+  <a href="https://github.com/NathanKanaeru/samp-discord-api/actions"><img src="https://github.com/NathanKanaeru/samp-discord-api/workflows/Build/badge.svg" alt="Build status"></a>
+  <a href="https://github.com/NathanKanaeru/samp-discord-api/releases"><img src="https://img.shields.io/github/release/NathanKanaeru/samp-discord-api.svg" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/NathanKanaeru/samp-discord-api.svg" alt="License: zlib"></a>
   <img src="https://img.shields.io/badge/Discord%20API-v10-5865F2.svg" alt="Discord API v10">
   <img src="https://img.shields.io/badge/SA--MP-0.3.7%20%7C%20open.mp-yellow.svg" alt="SA-MP / open.mp">
 </p>
@@ -100,7 +100,7 @@ public OnGameModeInit()
 
 ## Installation
 
-1. Grab the latest binary for your OS from the [Releases page](https://github.com/NathanKanaeru/samp-discord-connector-extended/releases).
+1. Grab the latest binary for your OS from the [Releases page](https://github.com/NathanKanaeru/samp-discord-api/releases).
 2. Drop the plugin into your server's `plugins/` directory:
    - Linux → `discord-connector.so`
    - Windows → `discord-connector.dll`
@@ -466,8 +466,8 @@ sudo apt install build-essential gcc-multilib g++-multilib \
 python3 -m pip install --user "conan<2" "cmake>=3.19,<4"
 
 # 2) Clone with submodules.
-git clone --recursive https://github.com/NathanKanaeru/samp-discord-connector-extended
-cd samp-discord-connector-extended
+git clone --recursive https://github.com/NathanKanaeru/samp-discord-api
+cd samp-discord-api
 
 # 3) Configure & build.
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -495,8 +495,8 @@ earthly +build --BUILD_TYPE=Release
 ### Windows
 
 ```powershell
-git clone --recursive https://github.com/NathanKanaeru/samp-discord-connector-extended
-cd samp-discord-connector-extended
+git clone --recursive https://github.com/NathanKanaeru/samp-discord-api
+cd samp-discord-api
 
 # Visual Studio 2022, Win32 platform, MSVC v143
 mkdir build; cd build
@@ -543,7 +543,7 @@ Output ends up in `build\artifact\plugins\discord-connector.dll`.
 ## Project Structure
 
 ```
-samp-discord-connector-extended/
+samp-discord-api/
 ├── src/                   # plugin sources (Pawn natives, Discord client, components, modals)
 ├── libs/                  # vendored dependencies (samp-sdk, samp-log-core, fmt, json, date)
 ├── wiki/                  # markdown docs published to the GitHub Wiki

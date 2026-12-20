@@ -47,7 +47,7 @@ public OnTestCommand(DCC_Interaction:interaction, DCC_User:user)
 
     new DCC_Component:btn_primary = DCC_CreateButton("Primary Button", DCC_STYLE_PRIMARY, "btn_1");
     new DCC_Component:btn_danger = DCC_CreateButton("Danger Button", DCC_STYLE_DANGER, "btn_2");
-    new DCC_Component:btn_link = DCC_CreateButton("Link Button", DCC_STYLE_LINK, "", "https://github.com/NathanKanaeru/samp-discord-connector-extended");
+    new DCC_Component:btn_link = DCC_CreateButton("Link Button", DCC_STYLE_LINK, "", "https://github.com/NathanKanaeru/samp-discord-api");
 
     new DCC_ActionRow:row1 = DCC_CreateActionRow();
     DCC_AddComponentToActionRow(row1, btn_primary);

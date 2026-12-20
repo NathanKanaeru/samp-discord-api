@@ -1,13 +1,17 @@
 {
-    "user": "maddinat0r",
-    "repo": "samp-discord-connector",
+    "user": "NathanKanaeru",
+    "repo": "samp-discord-api",
     "resources": [
         {
             "name": "^discord-connector-.+-[Ll]inux\\.tar\\.gz$",
             "platform": "linux",
             "archive": true,
-            "includes": ["discord-connector-.+\\/pawno\\/include"],
-            "plugins": ["discord-connector-.+\\/plugins\\/discord-connector\\.so"],
+            "includes": [
+                "discord-connector-.+\\/pawno\\/include"
+            ],
+            "plugins": [
+                "discord-connector-.+\\/plugins\\/discord-connector\\.so"
+            ],
             "files": {
                 "discord-connector-.+\\/log-core2.so": "log-core2.so"
             }
@@ -16,15 +20,21 @@
             "name": "^discord-connector-.+-win(32)?.zip$",
             "platform": "windows",
             "archive": true,
-            "includes": ["discord-connector-.+\\/pawno\\/include"],
-            "plugins": ["discord-connector-.+\\/plugins\\/discord-connector\\.dll"],
+            "includes": [
+                "discord-connector-.+\\/pawno\\/include"
+            ],
+            "plugins": [
+                "discord-connector-.+\\/plugins\\/discord-connector\\.dll"
+            ],
             "files": {
                 "discord-connector-.+\\/log-core2.dll": "log-core2.dll"
             }
         }
     ],
     "runtime": {
-        "plugins": ["maddinat0r/samp-discord-connector"]
+        "plugins": [
+            "NathanKanaeru/samp-discord-api"
+        ]
     },
     "contributors": [
         "maddinat0r",

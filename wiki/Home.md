@@ -46,7 +46,7 @@ A SA-MP / open.mp plugin that bridges your game server with the Discord v10 API.
 
 ## Installing the plugin
 
-1. Download the latest release for your OS from the [releases page](https://github.com/NathanKanaeru/samp-discord-connector-extended/releases).
+1. Download the latest release for your OS from the [releases page](https://github.com/NathanKanaeru/samp-discord-api/releases).
 2. Drop the binary into your server's `plugins/` directory:
    * Linux → `discord-connector.so`
    * Windows → `discord-connector.dll`

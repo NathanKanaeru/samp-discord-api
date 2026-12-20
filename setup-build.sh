@@ -55,10 +55,17 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         sudo apt-get install -y --no-install-recommends gcc-14 g++-14
     fi
 
-    echo "[*] Installing CMake and Conan 1.x via pip..."
-    # --break-system-packages removed for compatibility with older pip
-    python3 -m pip install --user "conan<2" "cmake>=3.19,<4"
-    export PATH="$HOME/.local/bin:$PATH"
+    echo "[*] Installing CMake and Conan 1.x via pip (venv, PEP 668 safe)..."
+    # Ubuntu 23.04+ marks the system Python externally-managed; pip --user fails.
+    if [ ! -x ".venv-build/bin/conan" ]; then
+        python3 -m venv .venv-build
+        .venv-build/bin/pip install "conan<2" "cmake>=3.19,<4"
+    fi
+    export PATH="$PWD/.venv-build/bin:$PATH"
+fi
+
+if [ -x ".venv-build/bin/conan" ]; then
+    export PATH="$PWD/.venv-build/bin:$PATH"
 fi
 
 echo "[*] Checking toolchain..."
@@ -66,8 +73,9 @@ command -v cmake >/dev/null || { echo "cmake not found, re-run without --build";
 command -v conan >/dev/null || { echo "conan not found, re-run without --build"; exit 1; }
 
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-export PKG_CONFIG_PATH="/usr/lib/i386-linux-gnu/pkgconfig:$PKG_CONFIG_PATH"
+export PKG_CONFIG_PATH="/usr/lib/i386-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}"
 
+CONAN_ARGS=()
 CONFIGURE_ARGS=(
     -S . -B "$BUILD_DIR" -G Ninja
     -DCMAKE_BUILD_TYPE=Release
@@ -89,7 +97,7 @@ if [ "$USE_GCC14" -eq 1 ]; then
 fi
 
 echo "[*] Configuring CMake..."
-cmake "${CONAN_ARGS[@]}"
+cmake "${CONFIGURE_ARGS[@]}" "${CONAN_ARGS[@]}"
 
 echo "[*] Building..."
 cmake --build "$BUILD_DIR" --config Release

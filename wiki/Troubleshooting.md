@@ -138,4 +138,4 @@ A vendored library (typically `yaml-cpp` 0.7.0 from `log-core`) misses `<cstdint
 
 1. Increase verbosity: set the `samplog` level to `DEBUG` to see every HTTP request and gateway frame the plugin processes.
 2. Reproduce with a minimal gamemode — strip everything except the failing flow.
-3. Open an issue on the [GitHub repository](https://github.com/NathanKanaeru/samp-discord-connector-extended/issues) with the `WARNING` / `ERROR` lines from `dc-connector.log`. The exact Discord rejection body is the most useful piece of information you can attach.
+3. Open an issue on the [GitHub repository](https://github.com/NathanKanaeru/samp-discord-api/issues) with the `WARNING` / `ERROR` lines from `dc-connector.log`. The exact Discord rejection body is the most useful piece of information you can attach.
