@@ -1,15 +1,21 @@
 #pragma once
 
-#include <string>
-#include <functional>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
-#include <thread>
 #include <memory>
+#include <random>
+#include <string>
+#include <thread>
 
 #include <json.hpp>
-#include <boost/asio/strand.hpp>
+#include <boost/asio/bind_executor.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/beast/websocket.hpp>
@@ -19,6 +25,19 @@ using json = nlohmann::json;
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 
+// Discord gateway client.
+//
+// Threading model: every piece of mutable connection state (stream, timers,
+// write queue, session/sequence, heartbeat bookkeeping) is touched only on
+// _strand, which runs on the single network thread. Public entry points that
+// may be called from the Pawn/main thread (RegisterEvent, RequestGuildMembers,
+// UpdateStatus) copy their arguments and asio::post them onto the strand, so
+// no caller ever touches the Beast stream directly.
+//
+// Connection lifecycle is an explicit state machine plus a generation
+// counter: every handler captures the generation it belongs to and silently
+// drops out if a newer connection has superseded it, so a late handler from a
+// dead connection can never disturb the current one.
 class WebSocket
 {
 	friend class Network;
@@ -97,64 +116,183 @@ private:
 public:
 	~WebSocket();
 
+private: // types
+	enum class State
+	{
+		Disconnected,
+		Connecting,		// resolve / TCP / TLS / WS handshake in flight
+		AwaitingHello,	// WS open, waiting for opcode 10
+		Identifying,	// identify sent, waiting for READY
+		Resuming,		// resume sent, waiting for RESUMED
+		Ready,
+		WaitingReconnect,
+		Stopped
+	};
+
+	// Control payloads (identify/resume/heartbeat) jump the queue and are
+	// exempt from the gateway token bucket: a heartbeat must never be
+	// delayed behind, or dropped because of, presence/member spam.
+	enum class WriteKind
+	{
+		Control,
+		Normal,
+		Presence
+	};
+
+	struct QueuedWrite
+	{
+		WriteKind kind;
+		std::string data;
+		std::uint64_t generation;
+	};
+
 private: // variables
 	const int LARGE_THRESHOLD_NUMBER = 100;
+	static const std::size_t MAX_QUEUED_WRITES = 256;
+	static const std::size_t MAX_READ_MESSAGE_BYTES = 16 * 1024 * 1024;
+	// Discord gateway send limit: 120 events per 60 seconds per connection.
+	static const double TOKEN_BUCKET_CAPACITY;		// 120
+	static const double TOKEN_BUCKET_REFILL_PER_SEC;	// 2
 
 	asio::io_context _ioContext;
+	asio::strand<asio::io_context::executor_type> _strand;
 	std::unique_ptr<std::thread> _netThread;
 	asio::ip::tcp::resolver _resolver;
 	asio::ssl::context _sslContext;
 	using SslStream_t = beast::ssl_stream<beast::tcp_stream>;
 	using WebSocketStream_t = beast::websocket::stream<SslStream_t>;
-	std::unique_ptr<WebSocketStream_t> _websocket;
+	// shared_ptr so in-flight handlers can keep their own stream (and its
+	// close reason) alive after the member has moved on to a new connection.
+	std::shared_ptr<WebSocketStream_t> _websocket;
+	// Per-connection read buffer, likewise captured by the read handler so a
+	// stale read can never write into the new connection's buffer.
+	std::shared_ptr<beast::multi_buffer> _readBuffer;
 
-	bool _reconnect = false;
+	State _state = State::Disconnected;
+	std::uint64_t _generation = 0;
+	bool _initialized = false;
+	std::atomic<bool> _stopping;
+	bool _fatalStop = false;	// close code 4004/4010-4014: never reconnect
+
 	asio::steady_timer _reconnectTimer;
 	unsigned int _reconnectCount = 0;
-
-	beast::multi_buffer _buffer;
+	asio::steady_timer _deadlineTimer;	// Hello / READY deadline
+	asio::steady_timer _writeTimer;		// token bucket refill wakeup
+	bool _writeTimerArmed = false;
 
 	std::string _apiToken;
 	std::string _gatewayUrl;
-	uint64_t _sequenceNumber = 0;
+	std::string _resumeGatewayUrl;
+	std::string _currentHost;
+	std::string _currentPort;
+	std::string _currentPath;
+	int _intents = 0;
+
+	// Sequence starts out absent (heartbeat "d": null), not 0.
+	std::uint64_t _sequenceNumber = 0;
+	bool _hasSequence = false;
 	std::string m_SessionId;
+
 	asio::steady_timer m_HeartbeatTimer;
-	std::chrono::steady_clock::duration m_HeartbeatInterval;
+	std::chrono::milliseconds m_HeartbeatInterval;
+	bool _helloReceived = false;
+	bool _awaitingAck = false;
+
+	std::deque<QueuedWrite> _writeQueue;
+	bool _writeInProgress = false;
+	std::uint64_t _writeGeneration = 0;
+	std::shared_ptr<std::string> _currentWriteBuffer;
+	double _tokens;
+	std::chrono::steady_clock::time_point _lastTokenRefill;
+
+	// Last presence payload, replayed after READY/RESUMED so a status set
+	// before connect (or during an outage) is not lost.
+	std::string _lastPresencePayload;
+
 	std::multimap<Event, EventCallback_t> m_EventMap;
-	int _intents;
+	std::mt19937 _rng;
 
 private: // functions
 	void Initialize(std::string token, std::string gateway_url, int intents);
 
-	void Connect();
-	void OnResolve(beast::error_code ec,
+	// All of the following run on _strand only (names say so where the
+	// distinction matters).
+	void StartConnect();
+	void OnResolve(std::uint64_t generation, beast::error_code ec,
 		asio::ip::tcp::resolver::results_type results);
-	void OnConnect(beast::error_code ec,
+	void OnConnect(std::uint64_t generation,
+		std::shared_ptr<WebSocketStream_t> stream, beast::error_code ec,
 		asio::ip::tcp::resolver::results_type::endpoint_type ep);
-	void OnSslHandshake(beast::error_code ec);
-	void OnHandshake(beast::error_code ec);
+	void OnSslHandshake(std::uint64_t generation,
+		std::shared_ptr<WebSocketStream_t> stream, beast::error_code ec);
+	void OnHandshake(std::uint64_t generation,
+		std::shared_ptr<WebSocketStream_t> stream, beast::error_code ec);
 
 	void Disconnect(bool reconnect = false);
-	void ScheduleReconnect();
-	void OnClose(beast::error_code ec);
-	void OnReconnect(beast::error_code ec);
+	// Single, idempotent exit point for a connection generation. Schedules
+	// the reconnect (with full-jitter backoff) itself; late handlers of the
+	// same generation find the state already terminal and do nothing.
+	// delay_override_ms >= 0 replaces the backoff delay (opcode 9).
+	void TerminateConnection(std::uint64_t generation, bool reconnect,
+		std::uint16_t close_code, bool clear_session, bool fatal,
+		long delay_override_ms = -1);
+	void TerminateForCloseCode(std::uint64_t generation, std::uint16_t code);
+	void ScheduleReconnect(long delay_override_ms);
+	void OnReconnect(std::uint64_t generation, beast::error_code ec);
+	void OnDeadline(std::uint64_t generation, beast::error_code ec);
+	void ShutdownOnStrand();
+	void ClearSession();
 
-	void Read();
-	void OnRead(beast::error_code ec,
+	bool CanResume() const
+	{
+		return !m_SessionId.empty() && _hasSequence;
+	}
+	// States with an open stream expecting gateway payloads.
+	bool IsOpenState() const
+	{
+		return _state == State::AwaitingHello ||
+			_state == State::Identifying ||
+			_state == State::Resuming ||
+			_state == State::Ready;
+	}
+
+	void Read(std::uint64_t generation,
+		std::shared_ptr<WebSocketStream_t> stream,
+		std::shared_ptr<beast::multi_buffer> buffer);
+	void OnRead(std::uint64_t generation,
+		std::shared_ptr<WebSocketStream_t> stream,
+		std::shared_ptr<beast::multi_buffer> buffer,
+		beast::error_code ec, std::size_t bytes_transferred);
+	void DispatchEvent(Event event, json const &data);
+
+	// Copies the payload and posts it to the strand. Safe from any thread.
+	void Write(std::string data);
+	// Strand only. Owns the payload in the queue; one async_write at a time.
+	void EnqueueWrite(WriteKind kind, std::string data);
+	void PumpWrites();
+	void OnWrite(std::uint64_t generation, beast::error_code ec,
 		std::size_t bytes_transferred);
-
-	void Write(std::string const &data);
-	void OnWrite(beast::error_code ec,
-		size_t bytes_transferred);
+	void RefillTokens();
 
 	void Identify();
 	void SendResumePayload();
-	void DoHeartbeat(beast::error_code ec);
+	void SendHeartbeat();
+	void ScheduleHeartbeat(std::chrono::milliseconds delay);
+	void DoHeartbeat(std::uint64_t generation, beast::error_code ec);
+	void ReplayPresence();
 
 public: // functions
 	void RegisterEvent(Event event, EventCallback_t &&callback)
 	{
-		m_EventMap.emplace(event, std::move(callback));
+		// Registration normally happens before the network thread starts;
+		// posting keeps the map strand-owned either way and preserves order
+		// relative to the connect posted by Initialize().
+		asio::post(_strand,
+			[this, event, cb = std::move(callback)]() mutable
+		{
+			if (!_stopping.load())
+				m_EventMap.emplace(event, std::move(cb));
+		});
 	}
 	void RequestGuildMembers(std::string guild_id);
 	void UpdateStatus(std::string const &status, std::string const &activity_name);

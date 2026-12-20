@@ -7,13 +7,21 @@
 #include "Channel.hpp"
 #include "Message.hpp"
 #include "Command.hpp"
+#include "CommandInteraction.hpp"
 #include "Component.hpp"
 #include "Modal.hpp"
+#include "Role.hpp"
+#include "Emoji.hpp"
+#include "Embed.hpp"
+#include "Bot.hpp"
 #include "SampConfigReader.hpp"
 #include "Logger.hpp"
 #include "version.hpp"
 
 #include <samplog/samplog.hpp>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <thread>
 #include <cstdlib>
 #include <fstream>
@@ -21,29 +29,139 @@
 
 extern void	*pAMXFunctions;
 logprintf_t logprintf;
-#define ALL_INTENTS 131071
+
+// Discord gateway intents (docs/API-COVERAGE.md, tabel gateway intent).
+// The old default 131071 covered bits 0-16 only; auto-moderation and
+// message-poll intents (bits 20, 21, 24, 25) were missing.
+namespace discord_intents
+{
+	constexpr int GUILDS = 1 << 0;
+	constexpr int GUILD_MEMBERS = 1 << 1; // privileged
+	constexpr int GUILD_MODERATION = 1 << 2;
+	constexpr int GUILD_EXPRESSIONS = 1 << 3;
+	constexpr int GUILD_INTEGRATIONS = 1 << 4;
+	constexpr int GUILD_WEBHOOKS = 1 << 5;
+	constexpr int GUILD_INVITES = 1 << 6;
+	constexpr int GUILD_VOICE_STATES = 1 << 7;
+	constexpr int GUILD_PRESENCES = 1 << 8; // privileged
+	constexpr int GUILD_MESSAGES = 1 << 9;
+	constexpr int GUILD_MESSAGE_REACTIONS = 1 << 10;
+	constexpr int GUILD_MESSAGE_TYPING = 1 << 11;
+	constexpr int DIRECT_MESSAGES = 1 << 12;
+	constexpr int DIRECT_MESSAGE_REACTIONS = 1 << 13;
+	constexpr int DIRECT_MESSAGE_TYPING = 1 << 14;
+	constexpr int MESSAGE_CONTENT = 1 << 15; // privileged
+	constexpr int GUILD_SCHEDULED_EVENTS = 1 << 16;
+	constexpr int AUTO_MODERATION_CONFIGURATION = 1 << 20;
+	constexpr int AUTO_MODERATION_EXECUTION = 1 << 21;
+	constexpr int GUILD_MESSAGE_POLLS = 1 << 24;
+	constexpr int DIRECT_MESSAGE_POLLS = 1 << 25;
+
+	constexpr int ALL =
+		GUILDS | GUILD_MEMBERS | GUILD_MODERATION | GUILD_EXPRESSIONS
+		| GUILD_INTEGRATIONS | GUILD_WEBHOOKS | GUILD_INVITES
+		| GUILD_VOICE_STATES | GUILD_PRESENCES | GUILD_MESSAGES
+		| GUILD_MESSAGE_REACTIONS | GUILD_MESSAGE_TYPING
+		| DIRECT_MESSAGES | DIRECT_MESSAGE_REACTIONS
+		| DIRECT_MESSAGE_TYPING | MESSAGE_CONTENT
+		| GUILD_SCHEDULED_EVENTS | AUTO_MODERATION_CONFIGURATION
+		| AUTO_MODERATION_EXECUTION | GUILD_MESSAGE_POLLS
+		| DIRECT_MESSAGE_POLLS;
+	static_assert(ALL == 53608447, "ALL_INTENTS must match the ledger value");
+}
+#define ALL_INTENTS discord_intents::ALL
+
+namespace
+{
+	// Serializes Initialize/Destroy/retry-rebuild and AmxLoad/AmxUnload
+	// so a rebuild can never run while a script is (un)loading.
+	std::mutex g_InitMutex;
+	std::atomic<bool> g_Initialized{ false }; // current generation is up
+	std::atomic<bool> g_InitEverSucceeded{ false };
+	std::atomic<bool> g_Stopping{ false };
+	std::atomic<bool> g_Loaded{ false };
+	std::thread g_RetryThread;
+	std::atomic<bool> g_RetryStop{ false };
+
+	// Caller must hold g_InitMutex. Idempotent: a second call while
+	// this generation is up is a no-op, so manager Initialize()
+	// (which asserts / re-registers gateway handlers) and
+	// Network::Initialize() (which spawns threads) never run twice
+	// on the same instances.
+	void InitializeEverythingLocked(std::string const &bot_token, int intents)
+	{
+		if (g_Initialized.load(std::memory_order_acquire))
+			return;
+		// Managers register gateway handlers on Network's WebSocket,
+		// so the Network object must exist first; connecting
+		// (Network::Initialize) happens last.
+		(void)Network::Get();
+		GuildManager::Get()->Initialize();
+		UserManager::Get()->Initialize();
+		ChannelManager::Get()->Initialize();
+		MessageManager::Get()->Initialize();
+		CommandManager::Get()->Initialize();
+		ComponentManager::Get()->Initialize();
+		ModalManager::Get()->Initialize();
+		Network::Get()->Initialize(bot_token, intents);
+		g_Initialized.store(true, std::memory_order_release);
+	}
+
+	// Caller must hold g_InitMutex.
+	// Order matters:
+	//  1. PawnDispatcher first: Stop() refuses new work, waits for
+	//     a callback batch in flight on the main thread to finish
+	//     its current item, and drops the queue (lambdas capturing
+	//     manager `this` pointers and AMX callbacks of this
+	//     generation must not run during/after teardown). Network
+	//     handlers that Dispatch() from here on are dropped safely.
+	//  2. Network: destroying it disconnects and joins the
+	//     WebSocket/HTTP threads, so no handler can touch a manager
+	//     (or resurrect one via Get()) after this point. Managers
+	//     stay alive during the join for in-flight handlers.
+	//  3. Every manager singleton, including the ones the old code
+	//     leaked across rebuilds (Command/CommandInteraction/Role/
+	//     Emoji/Embed/ThisBot/DebugInfo/SampConfigReader), so no
+	//     stale cache or duplicate handler registration survives.
+	// Logger is deliberately not destroyed here: the retry path
+	// still logs, and Unload() destroys it last.
+	void DestroyEverythingLocked()
+	{
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+			dispatcher->Stop();
+		PawnDispatcher::Singleton::Destroy();
+
+		Network::Singleton::Destroy();
+
+		CommandInteractionManager::Singleton::Destroy();
+		CommandManager::Singleton::Destroy();
+		ComponentManager::Singleton::Destroy();
+		ModalManager::Singleton::Destroy();
+		EmbedManager::Singleton::Destroy();
+		EmojiManager::Singleton::Destroy();
+		RoleManager::Singleton::Destroy();
+		MessageManager::Singleton::Destroy();
+		ChannelManager::Singleton::Destroy();
+		UserManager::Singleton::Destroy();
+		GuildManager::Singleton::Destroy();
+		ThisBot::Singleton::Destroy();
+		DebugInfoManager::Singleton::Destroy();
+		SampConfigReader::Singleton::Destroy();
+
+		g_Initialized.store(false, std::memory_order_release);
+	}
+}
 
 void InitializeEverything(std::string const &bot_token, int intents)
 {
-	GuildManager::Get()->Initialize();
-	UserManager::Get()->Initialize();
-	ChannelManager::Get()->Initialize();
-	MessageManager::Get()->Initialize();
-	CommandManager::Get()->Initialize();
-	ComponentManager::Get()->Initialize();
-	ModalManager::Get()->Initialize();
-	Network::Get()->Initialize(bot_token, intents);
+	std::lock_guard<std::mutex> lock(g_InitMutex);
+	InitializeEverythingLocked(bot_token, intents);
 }
 
 void DestroyEverything()
 {
-	MessageManager::Singleton::Destroy();
-	ChannelManager::Singleton::Destroy();
-	UserManager::Singleton::Destroy();
-	GuildManager::Singleton::Destroy();
-	ComponentManager::Singleton::Destroy();
-	ModalManager::Singleton::Destroy();
-	Network::Singleton::Destroy();
+	std::lock_guard<std::mutex> lock(g_InitMutex);
+	DestroyEverythingLocked();
 }
 
 bool WaitForInitialization()
@@ -56,6 +174,8 @@ bool WaitForInitialization()
 	unsigned int last_log_time = 0;
 	while (true)
 	{
+		if (g_Stopping.load(std::memory_order_acquire))
+			return false;
 		if (GuildManager::Get()->IsInitialized()
 			&& UserManager::Get()->IsInitialized()
 			&& ChannelManager::Get()->IsInitialized()
@@ -95,33 +215,92 @@ PLUGIN_EXPORT unsigned int PLUGIN_CALL Supports()
 	return SUPPORTS_VERSION | SUPPORTS_AMX_NATIVES | SUPPORTS_PROCESS_TICK;
 }
 
+namespace
+{
+	// Background retry after an initial-init timeout.
+	//
+	// The old version detached a thread that every minute destroyed
+	// and recreated every singleton while the server was live:
+	// natives and queued callbacks holding manager pointers became
+	// use-after-free, and Get() during a destructor resurrected a
+	// second Network. A full rebuild is now only allowed while it
+	// is provably safe:
+	//  - initialization has never succeeded, and
+	//  - no AMX script is loaded (so no native/callback can be
+	//    holding manager state), checked under g_InitMutex, which
+	//    AmxLoad/AmxUnload also take, so a script cannot slip in
+	//    mid-rebuild.
+	// Once a script is loaded the thread exits for good: recovery
+	// from a dropped gateway is the WebSocket's own reconnect with
+	// backoff, which does not touch the managers. The thread is
+	// joinable and is stopped+joined in Unload(), so it can never
+	// touch the plugin after unload.
+	void RetryInitThread(std::string bot_token, int intents)
+	{
+		while (!g_RetryStop.load(std::memory_order_acquire)
+			&& !g_Stopping.load(std::memory_order_acquire)
+			&& !g_InitEverSucceeded.load(std::memory_order_acquire))
+		{
+			// Interruptible 1-minute wait.
+			for (int i = 0; i < 600
+				&& !g_RetryStop.load(std::memory_order_acquire)
+				&& !g_Stopping.load(std::memory_order_acquire); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			if (g_RetryStop.load(std::memory_order_acquire)
+				|| g_Stopping.load(std::memory_order_acquire)
+				|| g_InitEverSucceeded.load(std::memory_order_acquire))
+				break;
+
+			{
+				std::lock_guard<std::mutex> lock(g_InitMutex);
+				if (g_Stopping.load(std::memory_order_acquire)
+					|| g_InitEverSucceeded.load(std::memory_order_acquire))
+					break;
+				if (pawn_cb::AmxCount() != 0)
+				{
+					logprintf(" >> discord-connector: initial data still "
+						"pending, but scripts are loaded; not rebuilding "
+						"plugin state under a live server. Gateway "
+						"reconnect continues in the background.");
+					break;
+				}
+				logprintf(" >> discord-connector: retrying initialization...");
+				DestroyEverythingLocked();
+				InitializeEverythingLocked(bot_token, intents);
+			}
+			if (WaitForInitialization())
+			{
+				g_InitEverSucceeded.store(true, std::memory_order_release);
+				logprintf(" >> discord-connector: initialization succeeded "
+					"on retry; plugin is ready.");
+				break;
+			}
+		}
+	}
+}
+
 PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 {
 	pAMXFunctions = ppData[PLUGIN_DATA_AMX_EXPORTS];
 	logprintf = (logprintf_t)ppData[PLUGIN_DATA_LOGPRINTF];
+
+	if (g_Loaded.exchange(true, std::memory_order_acq_rel))
+		return true; // idempotent: second Load() is a no-op
+	g_Stopping.store(false, std::memory_order_release);
 
 	Logger::Get()->Initialize("dc-connector.log");
 
 	bool ret_val = true;
 	int intents = ALL_INTENTS;
 	auto bot_intentsStr = GetEnvironmentVar("DCC_BOT_INTENTS");
+	if (bot_intentsStr.empty())
+		SampConfigReader::Get()->GetVar("discord_bot_intents", bot_intentsStr);
 	if (!bot_intentsStr.empty())
 	{
 		try
 		{
-			intents = std::stoi(bot_intentsStr);
-		}
-		catch (...)
-		{
-			intents = ALL_INTENTS;
-		}
-	}
-	else if (bot_intentsStr.empty())
-	{
-		SampConfigReader::Get()->GetVar("discord_bot_intents", bot_intentsStr);
-		try
-		{
-			intents = std::stoi(bot_intentsStr);
+			int const parsed = std::stoi(bot_intentsStr);
+			intents = parsed >= 0 ? parsed : ALL_INTENTS;
 		}
 		catch (...)
 		{
@@ -192,6 +371,7 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 
 		if (WaitForInitialization())
 		{
+			g_InitEverSucceeded.store(true, std::memory_order_release);
 			logprintf(" ========================================");
 			logprintf("  Discord Connector Extended");
 			logprintf("  Version: " PLUGIN_VERSION);
@@ -203,19 +383,8 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 		{
 			logprintf(" >> discord-connector: timeout while initializing data.");
 
-			std::thread init_thread([bot_token, intents]()
-			{
-				while (true)
-				{
-					std::this_thread::sleep_for(std::chrono::minutes(1));
-
-					DestroyEverything();
-					InitializeEverything(bot_token, intents);
-					if (WaitForInitialization())
-						break;
-				}
-			});
-			init_thread.detach();
+			g_RetryStop.store(false, std::memory_order_release);
+			g_RetryThread = std::thread(RetryInitThread, bot_token, intents);
 
 			logprintf("                         plugin will proceed to retry connecting in the background.");
 		}
@@ -223,6 +392,7 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 	else
 	{
 		logprintf(" >> discord-connector: bot token not specified in environment variable or server config.");
+		g_Loaded.store(false, std::memory_order_release);
 		ret_val = false;
 	}
 	return ret_val;
@@ -230,19 +400,39 @@ PLUGIN_EXPORT bool PLUGIN_CALL Load(void **ppData)
 
 PLUGIN_EXPORT void PLUGIN_CALL Unload()
 {
+	if (g_Stopping.exchange(true, std::memory_order_acq_rel))
+		return; // idempotent
 	logprintf("discord-connector: Unloading plugin...");
 
+	// 1. Stop and join the retry thread first, so it cannot rebuild
+	//    state while (or after) everything is being destroyed. Its
+	//    wait and WaitForInitialization() both abort on g_Stopping.
+	g_RetryStop.store(true, std::memory_order_release);
+	if (g_RetryThread.joinable()
+		&& g_RetryThread.get_id() != std::this_thread::get_id())
+		g_RetryThread.join();
+
+	// 2. Network threads, dispatcher queue, then all managers
+	//    (see DestroyEverythingLocked for the order rationale).
 	DestroyEverything();
+
+	// 3. Logger last: destructors above log through it.
 	Logger::Singleton::Destroy();
 
 	samplog::Api::Destroy();
 
+	g_Loaded.store(false, std::memory_order_release);
 	logprintf("discord-connector: Plugin unloaded.");
 }
 
 PLUGIN_EXPORT void PLUGIN_CALL ProcessTick()
 {
-	PawnDispatcher::Get()->Process();
+	if (g_Stopping.load(std::memory_order_acquire))
+		return;
+	// Peek, not Get: a tick after unload/rebuild must not resurrect
+	// an empty dispatcher just to drain nothing.
+	if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Process();
 }
 
 
@@ -413,6 +603,12 @@ extern "C" const AMX_NATIVE_INFO native_list[] =
 
 PLUGIN_EXPORT int PLUGIN_CALL AmxLoad(AMX *amx)
 {
+	// Serialized with init/rebuild: a script must not register (and
+	// start calling natives from OnGameModeInit) in the middle of a
+	// retry rebuild that is destroying the managers. Removing the
+	// AMX from pawn_cb on unload is what invalidates its pending
+	// callbacks (see Callback.hpp generation check).
+	std::lock_guard<std::mutex> lock(g_InitMutex);
 	samplog::Api::Get()->RegisterAmx(amx);
 	pawn_cb::AddAmx(amx);
 	return amx_Register(amx, native_list, -1);
@@ -420,6 +616,7 @@ PLUGIN_EXPORT int PLUGIN_CALL AmxLoad(AMX *amx)
 
 PLUGIN_EXPORT int PLUGIN_CALL AmxUnload(AMX *amx)
 {
+	std::lock_guard<std::mutex> lock(g_InitMutex);
 	samplog::Api::Get()->EraseAmx(amx);
 	pawn_cb::RemoveAmx(amx);
 	return AMX_ERR_NONE;
