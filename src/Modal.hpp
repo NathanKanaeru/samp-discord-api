@@ -17,7 +17,7 @@
 // Label component which carries the visible label and optional description text.
 struct ModalRow
 {
-	ComponentId_t component;
+	ComponentId_t component = INVALID_COMPONENT_ID;
 	std::string   label;
 	std::string   description;
 };
@@ -42,7 +42,7 @@ public:
 	std::size_t GetRowCount() const { return m_Rows.size(); }
 
 private:
-	ModalId_t   m_ID;
+	ModalId_t   m_ID = INVALID_MODAL_ID;
 	std::string m_Title;
 	std::string m_CustomID;
 	std::vector<ModalRow> m_Rows;

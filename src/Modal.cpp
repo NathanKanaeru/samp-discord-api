@@ -1,6 +1,8 @@
 #include "Modal.hpp"
 #include "Logger.hpp"
 
+#include <limits>
+
 using json = nlohmann::json;
 
 namespace
@@ -64,6 +66,12 @@ bool Modal::Validate() const
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
 			"modal {}: custom_id must not be empty", m_ID);
+		return false;
+	}
+	if (m_CustomID.length() > 100)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"modal {}: custom_id is longer than the 100 char limit", m_ID);
 		return false;
 	}
 	if (m_Rows.empty())
@@ -141,7 +149,30 @@ json Modal::ToJson() const
 
 ModalId_t ModalManager::CreateModal(std::string title, std::string custom_id)
 {
-	ModalId_t id = m_NextModalID++;
+	// Monotonic pawn id, wrapping to a free-id scan instead of
+	// overflowing signed cell (audit-threading #12).
+	ModalId_t id = INVALID_MODAL_ID;
+	for (int attempt = 0; attempt < 2 && id == INVALID_MODAL_ID; ++attempt)
+	{
+		while (m_NextModalID > 0
+			&& m_NextModalID < std::numeric_limits<ModalId_t>::max())
+		{
+			ModalId_t const candidate = m_NextModalID++;
+			if (m_Modals.find(candidate) == m_Modals.end())
+			{
+				id = candidate;
+				break;
+			}
+		}
+		if (id == INVALID_MODAL_ID)
+			m_NextModalID = 1; // wrapped: reuse only ids that are free
+	}
+	if (id == INVALID_MODAL_ID)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create modal: no free pawn id");
+		return INVALID_MODAL_ID;
+	}
 	m_Modals.emplace(id, Modal_t(new Modal(id, std::move(title), std::move(custom_id))));
 	return id;
 }
@@ -157,11 +188,22 @@ bool ModalManager::AddModalInput(ModalId_t modal, std::string custom_id, TextInp
 			"modal {}: invalid modal id", modal);
 		return false;
 	}
+	// Check the row limit before creating the component so a rejected
+	// input does not leak an orphan component into ComponentManager.
+	if (m->GetRowCount() >= kMaxModalRows)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"modal {}: cannot add more than {} components",
+			modal, kMaxModalRows);
+		return false;
+	}
 
 	ComponentId_t comp_id = ComponentManager::Get()->CreateTextInput(
 		std::move(custom_id), style, std::move(label),
 		min_length, max_length, required,
 		std::move(value), std::move(placeholder));
+	if (comp_id == INVALID_COMPONENT_ID)
+		return false;
 
 	// Empty label / description -> goes through the V1 action-row path,
 	// preserving exact backward-compatible behaviour for old Pawn scripts.
@@ -185,7 +227,7 @@ Modal_t const& ModalManager::FindModal(ModalId_t id)
 {
 	static Modal_t invalid;
 	auto it = m_Modals.find(id);
-	if (it == m_Modals.end())
+	if (it == m_Modals.end() || !it->second)
 		return invalid;
 	return it->second;
 }

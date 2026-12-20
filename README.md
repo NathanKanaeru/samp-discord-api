@@ -19,8 +19,8 @@
 This fork is under a stability + full-coverage upgrade. Coverage is tracked
 honestly in [docs/API-COVERAGE.md](docs/API-COVERAGE.md): every Discord API
 v10 REST endpoint, gateway event, and intent is enumerated and marked
-present / partial / missing. Baseline (21 Dec 2026): **20.9%** of 349 target
-items (47 present, 52 partial, 250 missing; partial counts half). The goal
+present / partial / missing. Baseline (21 Dec 2026): **21.8%** of 349 target
+items (52 present, 48 partial, 249 missing; partial counts half). The goal
 is 100% — the number only moves when an item is implemented and the build is
 green. Build instructions and the verified Linux recipe live in
 [docs/BUILDING.md](docs/BUILDING.md).

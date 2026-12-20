@@ -10,6 +10,115 @@
 
 #include "fmt/format.h"
 
+#include <limits>
+#include <utility>
+
+
+namespace
+{
+// RAII for the m_CreatedChannelId slot (audit-threading #14): saves
+// the previous value and restores it on scope exit -- including when
+// the Pawn callback triggers another callback synchronously or an
+// exception escapes Execute() -- instead of blindly resetting to
+// INVALID and clobbering an outer callback's slot.
+struct ScopedCreatedChannelId
+{
+	ChannelId_t m_Previous;
+	explicit ScopedCreatedChannelId(ChannelId_t id) :
+		m_Previous(ChannelManager::Get()->GetCreatedGuildChannelId())
+	{
+		ChannelManager::Get()->SetCreatedGuildChannelId(id);
+	}
+	~ScopedCreatedChannelId()
+	{
+		ChannelManager::Get()->SetCreatedGuildChannelId(m_Previous);
+	}
+	ScopedCreatedChannelId(ScopedCreatedChannelId const &) = delete;
+	ScopedCreatedChannelId &operator=(ScopedCreatedChannelId const &) = delete;
+};
+
+// Same for the created-message slot, used by the SendMessage paths
+// below (the slot itself lives in MessageManager).
+struct ScopedCreatedMessageId
+{
+	MessageId_t m_Previous;
+	explicit ScopedCreatedMessageId(MessageId_t id) :
+		m_Previous(MessageManager::Get()->GetCreatedMessageId())
+	{
+		MessageManager::Get()->SetCreatedMessageId(id);
+	}
+	~ScopedCreatedMessageId()
+	{
+		MessageManager::Get()->SetCreatedMessageId(m_Previous);
+	}
+	ScopedCreatedMessageId(ScopedCreatedMessageId const &) = delete;
+	ScopedCreatedMessageId &operator=(ScopedCreatedMessageId const &) = delete;
+};
+
+// HTTP response log without dumping the full body and without paying
+// for redaction/truncation when DEBUG is off (audit-threading
+// #15/#16). Runs on the HTTP thread; Logger is thread-safe.
+void LogHttpResponse(char const *what, Http::Response const &response)
+{
+	if (!Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::DEBUG))
+		return;
+	Logger::Get()->Log(samplog_LogLevel::DEBUG,
+		"{}: status {}; body: {}; add: {}", what, response.status,
+		utils::TruncateForLog(utils::RedactSecrets(response.body)),
+		utils::TruncateForLog(response.additional_data));
+}
+
+// Shared tail of SendMessage/SendEmbeddedMessage. Runs on the HTTP
+// thread: it only parses (safely) and Dispatch()es; the cache
+// mutation and the Pawn callback run on the main thread
+// (audit-threading #2). The callback is ALWAYS scheduled -- on
+// failure (non-2xx, status 0, unparseable body, invalid message
+// JSON) with DCC_GetCreatedMessage() == INVALID_MESSAGE_ID -- so a
+// gamemode waiting for "message sent" is never left hanging
+// (audit-threading #13).
+void DispatchSendMessageResult(pawn_cb::Callback_t cb, Http::Response response)
+{
+	LogHttpResponse("channel message create response", response);
+
+	json msg_json;
+	bool ok = response.status / 100 == 2;
+	if (ok)
+	{
+		msg_json = utils::ParseJsonSafe(response.body);
+		ok = !msg_json.is_discarded() && msg_json.is_object();
+	}
+	if (!ok)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"channel message create failed: status {}", response.status);
+	}
+
+	// Move the parsed JSON into the dispatch instead of deep-copying
+	// it (audit-threading #15); on failure an empty object is moved
+	// and Create() is skipped entirely.
+	PawnDispatcher::Get()->Dispatch([cb, ok, msg_json = std::move(msg_json)]() mutable
+	{
+		MessageId_t msg = INVALID_MESSAGE_ID;
+		if (ok)
+			msg = MessageManager::Get()->Create(msg_json);
+
+		{
+			ScopedCreatedMessageId slot(msg);
+			cb->Execute();
+		}
+		// The callback may have deleted the message itself
+		// (DCC_DeleteInternalMessage) or made it persistent; check
+		// before dereferencing (audit-threading #9).
+		if (msg != INVALID_MESSAGE_ID)
+		{
+			Message_t const &created = MessageManager::Get()->Find(msg);
+			if (created && !created->Persistent())
+				MessageManager::Get()->Delete(msg);
+		}
+	});
+}
+} // namespace
+
 
 #undef SendMessage // Windows at its finest
 
@@ -19,15 +128,24 @@ Channel::Channel(ChannelId_t pawn_id, json const &data, GuildId_t guild_id) :
 {
 	std::underlying_type<Type>::type type;
 	if (!utils::TryGetJsonValue(data, type, "type")
-		|| !utils::TryGetJsonValue(data, m_Id, "id"))
+		|| !utils::TryGetJsonValue(data, m_Id, "id")
+		|| m_Id.empty())
 	{
-		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"invalid JSON: expected \"type\" and \"id\" in \"{}\"", data.dump());
+		// m_Valid stays false; AddChannel refuses to cache this
+		// object, so no half-built channel reaches a native.
+		if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"type\" and \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 		return;
 	}
 
 	m_Type = static_cast<Type>(type);
-	if (m_Type == Type::GUILD_TEXT || m_Type == Type::GUILD_VOICE || m_Type == Type::GUILD_CATEGORY)
+	m_Valid = true;
+	// Every non-DM type is a guild channel, including the newer
+	// thread/stage/forum types (10-16) that the old three-type check
+	// left with no guild and no name/topic.
+	if (m_Type != Type::DM && m_Type != Type::GROUP_DM)
 	{
 		if (guild_id != 0)
 		{
@@ -36,16 +154,32 @@ Channel::Channel(ChannelId_t pawn_id, json const &data, GuildId_t guild_id) :
 		else
 		{
 			std::string guild_id_str;
-			if (utils::TryGetJsonValue(data, guild_id_str, "guild_id"))
+			if (utils::TryGetJsonValue(data, guild_id_str, "guild_id")
+				&& !guild_id_str.empty())
 			{
 				Guild_t const &guild = GuildManager::Get()->FindGuildById(guild_id_str);
-				m_GuildId = guild->GetPawnId();
-				guild->AddChannel(pawn_id);
+				if (guild)
+				{
+					m_GuildId = guild->GetPawnId();
+					guild->AddChannel(pawn_id);
+				}
+				else
+				{
+					// CHANNEL_CREATE can arrive before its guild is
+					// cached. Keep the channel (FindChannelById must
+					// work) with an invalid guild instead of
+					// dereferencing an empty Guild_t
+					// (audit-threading #9).
+					Logger::Get()->Log(samplog_LogLevel::WARNING,
+						"channel '{}' belongs to uncached guild '{}'; "
+						"caching it without a guild", m_Id, guild_id_str);
+				}
 			}
-			else
+			else if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"guild_id\" in \"{}\"", data.dump());
+					"invalid JSON: expected \"guild_id\" in \"{}\"",
+					utils::DumpJsonForLog(data));
 			}
 		}
 		Update(data);
@@ -55,7 +189,8 @@ Channel::Channel(ChannelId_t pawn_id, json const &data, GuildId_t guild_id) :
 Channel::Channel(ChannelId_t pawn_id, Snowflake_t channel_id, Type type) :
 	m_PawnId(pawn_id),
 	m_Id(channel_id),
-	m_Type(type)
+	m_Type(type),
+	m_Valid(!channel_id.empty())
 {
 }
 
@@ -156,27 +291,7 @@ void Channel::SendMessage(std::string &&msg, pawn_cb::Callback_t &&cb, EmbedId_t
 	{
 		response_cb = [cb](Http::Response response)
 		{
-			Logger::Get()->Log(samplog_LogLevel::DEBUG,
-				"channel message create response: status {}; body: {}; add: {}",
-				response.status, response.body, response.additional_data);
-			if (response.status / 100 == 2) // success
-			{
-				auto msg_json = json::parse(response.body);
-				PawnDispatcher::Get()->Dispatch([cb, msg_json]() mutable
-				{
-					auto msg = MessageManager::Get()->Create(msg_json);
-					if (msg != INVALID_MESSAGE_ID)
-					{
-						MessageManager::Get()->SetCreatedMessageId(msg);
-						cb->Execute();
-						if (!MessageManager::Get()->Find(msg)->Persistent())
-						{
-							MessageManager::Get()->Delete(msg);
-						}
-						MessageManager::Get()->SetCreatedMessageId(INVALID_MESSAGE_ID);
-					}
-				});
-			}
+			DispatchSendMessageResult(cb, std::move(response));
 		};
 	}
 
@@ -238,7 +353,7 @@ void Channel::SetChannelNsfw(bool const is_nsfw)
 
 void Channel::SetChannelParentCategory(Channel_t const &parent)
 {
-	if (parent->GetType() != Type::GUILD_CATEGORY)
+	if (!parent || parent->GetType() != Type::GUILD_CATEGORY)
 		return;
 
 	json data = {
@@ -315,27 +430,7 @@ void Channel::SendEmbeddedMessage(const Embed_t & embed, std::string&& msg, pawn
 	{
 		response_cb = [cb](Http::Response response)
 		{
-			Logger::Get()->Log(samplog_LogLevel::DEBUG,
-				"channel message create response: status {}; body: {}; add: {}",
-				response.status, response.body, response.additional_data);
-			if (response.status / 100 == 2) // success
-			{
-				auto msg_json = json::parse(response.body);
-				PawnDispatcher::Get()->Dispatch([cb, msg_json]() mutable
-					{
-						auto msg = MessageManager::Get()->Create(msg_json);
-						if (msg != INVALID_MESSAGE_ID)
-						{
-							MessageManager::Get()->SetCreatedMessageId(msg);
-							cb->Execute();
-							if (!MessageManager::Get()->Find(msg)->Persistent())
-							{
-								MessageManager::Get()->Delete(msg);
-							}
-							MessageManager::Get()->SetCreatedMessageId(INVALID_MESSAGE_ID);
-						}
-					});
-			}
+			DispatchSendMessageResult(cb, std::move(response));
 		};
 	}
 
@@ -349,8 +444,15 @@ void ChannelManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::CHANNEL_CREATE, [](json const &data)
 	{
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		// One copy out of the handler argument (the signature is
+		// json const&), then moved into the dispatch -- previously
+		// the capture deep-copied it a second time
+		// (audit-threading #15). Cache mutation + forward stay on
+		// the main thread, in the original order.
+		json payload = data;
+		PawnDispatcher::Get()->Dispatch([payload = std::move(payload)]() mutable
 		{
+			json const &data = payload;
 			auto const channel_id = ChannelManager::Get()->AddChannel(data);
 			if (channel_id == INVALID_CHANNEL_ID)
 				return;
@@ -363,15 +465,22 @@ void ChannelManager::Initialize()
 	
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::CHANNEL_UPDATE, [](json const &data)
 	{
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		// Extract the id on the WebSocket thread; only the fields
+		// Update()/UpdateParentChannel() read travel to the main
+		// thread, moved rather than deep-copied per capture.
+		Snowflake_t sfid;
+		if (!utils::TryGetJsonValue(data, sfid, "id") || sfid.empty())
 		{
-			Snowflake_t sfid;
-			if (!utils::TryGetJsonValue(data, sfid, "id"))
-			{
+			if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"id\" in \"{}\"", data.dump());
-				return;
-			}
+					"invalid JSON: expected \"id\" in \"{}\"",
+					utils::DumpJsonForLog(data));
+			return;
+		}
+		json payload = data;
+		PawnDispatcher::Get()->Dispatch([sfid, payload = std::move(payload)]() mutable
+		{
+			json const &data = payload;
 
 			Channel_t const &channel = ChannelManager::Get()->FindChannelById(sfid);
 			if (!channel)
@@ -402,16 +511,30 @@ void ChannelManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [this](json const &data)
 	{
+		// READY runs on the WebSocket thread; AddChannel mutates the
+		// cache, so it is dispatched to the main thread
+		// (audit-threading #2). Only the private_channels array is
+		// copied out of the (large) READY payload, and that copy is
+		// moved into the dispatch. m_Initialized is atomic and is
+		// still bumped here, so IsInitialized() timing is unchanged;
+		// the dispatched adds are queued before any later gateway
+		// event's dispatch, preserving order.
 		static const char *PRIVATE_CHANNEL_KEY = "private_channels";
 		if (utils::IsValidJson(data, PRIVATE_CHANNEL_KEY, json::value_t::array))
 		{
-			for (auto const &c : data.at(PRIVATE_CHANNEL_KEY))
-				AddChannel(c);
+			json private_channels = data.at(PRIVATE_CHANNEL_KEY);
+			PawnDispatcher::Get()->Dispatch(
+				[private_channels = std::move(private_channels)]() mutable
+			{
+				for (auto const &c : private_channels)
+					ChannelManager::Get()->AddChannel(c);
+			});
 		}
-		else
+		else if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"{}\" in \"{}\"", PRIVATE_CHANNEL_KEY, data.dump());
+				"invalid JSON: expected \"{}\" in \"{}\"",
+				PRIVATE_CHANNEL_KEY, utils::DumpJsonForLog(data));
 		}
 		m_Initialized++;
 	});
@@ -425,6 +548,9 @@ bool ChannelManager::IsInitialized()
 bool ChannelManager::CreateGuildChannel(Guild_t const &guild,
 	std::string const &name, Channel::Type type, pawn_cb::Callback_t &&cb)
 {
+	if (!guild)
+		return false;
+
 	json data = {
 		{ "name", name },
 		{ "type", static_cast<int>(type) }
@@ -437,57 +563,134 @@ bool ChannelManager::CreateGuildChannel(Guild_t const &guild,
 		return false;
 	}
 
+	// Capture the guild pawn id now (main thread); the HTTP callback
+	// must not touch the guild/channel caches from the HTTP thread
+	// (audit-threading #2), it only parses and Dispatch()es.
+	GuildId_t const guild_id = guild->GetPawnId();
 	Network::Get()->Http().Post(fmt::format("/guilds/{:s}/channels", guild->GetId()), json_str,
-		[this, cb](Http::Response r)
+		[cb, guild_id](Http::Response r)
 	{
-		Logger::Get()->Log(samplog_LogLevel::DEBUG,
-			"channel create response: status {}; body: {}; add: {}",
-			r.status, r.body, r.additional_data);
-		if (r.status / 100 == 2) // success
+		LogHttpResponse("channel create response", r);
+
+		json channel_json;
+		bool ok = r.status / 100 == 2;
+		if (ok)
 		{
-			auto const channel_id = ChannelManager::Get()->AddChannel(json::parse(r.body));
-			if (channel_id == INVALID_CHANNEL_ID)
-				return;
+			channel_json = utils::ParseJsonSafe(r.body);
+			ok = !channel_json.is_discarded() && channel_json.is_object();
+		}
+		if (!ok)
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"guild channel create failed: status {}", r.status);
+		}
+
+		if (!cb && !ok)
+			return; // nobody to notify and nothing to cache
+
+		// Cache mutation + callback on the main thread. The
+		// callback is always scheduled when one was given: on
+		// failure DCC_GetCreatedGuildChannel() reads
+		// INVALID_CHANNEL_ID instead of the callback never firing
+		// (audit-threading #13). Without a callback a successful
+		// create is still cached, as before.
+		PawnDispatcher::Get()->Dispatch(
+			[cb, guild_id, ok, channel_json = std::move(channel_json)]() mutable
+		{
+			ChannelId_t channel_id = INVALID_CHANNEL_ID;
+			if (ok)
+			{
+				channel_id = ChannelManager::Get()->AddChannel(channel_json, guild_id);
+				// Passing guild_id to AddChannel skips the ctor's
+				// guild-list registration, so do it here (main
+				// thread; Guild::AddChannel de-duplicates).
+				Guild_t const &guild = GuildManager::Get()->FindGuild(guild_id);
+				if (guild && channel_id != INVALID_CHANNEL_ID)
+					guild->AddChannel(channel_id);
+			}
 
 			if (cb)
 			{
-				PawnDispatcher::Get()->Dispatch([=]()
-				{
-					m_CreatedChannelId = channel_id;
-					cb->Execute();
-					m_CreatedChannelId = INVALID_CHANNEL_ID;
-				});
+				ScopedCreatedChannelId slot(channel_id);
+				cb->Execute();
 			}
-		}
+		});
 	});
 
+	return true;
+}
+
+ChannelId_t ChannelManager::AllocateChannelId()
+{
+	ChannelId_t id = m_NextChannelId;
+	while (id == INVALID_CHANNEL_ID || m_Channels.find(id) != m_Channels.end())
+		id = (id == std::numeric_limits<ChannelId_t>::max()) ? 1 : id + 1;
+	m_NextChannelId = (id == std::numeric_limits<ChannelId_t>::max()) ? 1 : id + 1;
+	return id;
+}
+
+bool ChannelManager::EraseChannel(ChannelId_t id)
+{
+	auto it = m_Channels.find(id);
+	if (it == m_Channels.end())
+		return false;
+
+	if (!it->second)
+	{
+		m_Channels.erase(it);
+		return true;
+	}
+	auto index_it = m_ChannelIndex.find(it->second->GetId());
+	if (index_it != m_ChannelIndex.end() && index_it->second == id)
+		m_ChannelIndex.erase(index_it);
+	m_Channels.erase(it);
 	return true;
 }
 
 ChannelId_t ChannelManager::AddChannel(json const &data, GuildId_t guild_id/* = 0*/)
 {
 	Snowflake_t sfid;
-	if (!utils::TryGetJsonValue(data, sfid, "id"))
+	if (!utils::TryGetJsonValue(data, sfid, "id") || sfid.empty())
 	{
-		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"invalid JSON: expected \"id\" in \"{}\"", data.dump());
+		if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 		return INVALID_CHANNEL_ID;
 	}
 
 	Channel_t const& channel = FindChannelById(sfid);
 	if (channel)
+	{
+		// A channel cached before its guild (CHANNEL_CREATE racing
+		// GUILD_CREATE) gets its guild backfilled when the guild
+		// later re-adds it with a known guild id.
+		if (guild_id != INVALID_GUILD_ID
+			&& channel->GetGuildId() == INVALID_GUILD_ID)
+			channel->m_GuildId = guild_id;
 		return channel->GetPawnId(); // channel already exists
+	}
 
-	ChannelId_t id = 1;
-	while (m_Channels.find(id) != m_Channels.end())
-		++id;
+	ChannelId_t id = AllocateChannelId();
 
-	if (!m_Channels.emplace(id, Channel_t(new Channel(id, data, guild_id))).second)
+	Channel_t created(new Channel(id, data, guild_id));
+	if (!created->IsValid())
+	{
+		// Invalid JSON (missing/invalid type or id): do not cache a
+		// half-built channel. The allocated pawn id is simply
+		// skipped -- ids are monotonic, gaps are harmless.
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create channel: invalid channel JSON for id '{}'", sfid);
+		return INVALID_CHANNEL_ID;
+	}
+
+	if (!m_Channels.emplace(id, std::move(created)).second)
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
 			"can't create channel: duplicate key '{}'", id);
 		return INVALID_CHANNEL_ID;
 	}
+	m_ChannelIndex[sfid] = id;
 
 	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully added channel with id '{}'", id);
 	return id;
@@ -496,10 +699,12 @@ ChannelId_t ChannelManager::AddChannel(json const &data, GuildId_t guild_id/* = 
 ChannelId_t ChannelManager::AddDMChannel(json const& data)
 {
 	Snowflake_t sfid;
-	if (!utils::TryGetJsonValue(data, sfid, "channel_id"))
+	if (!utils::TryGetJsonValue(data, sfid, "channel_id") || sfid.empty())
 	{
-		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"invalid JSON: expected \"channel_id\" in \"{}\"", data.dump());
+		if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"channel_id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 		return INVALID_CHANNEL_ID;
 	}
 
@@ -507,9 +712,7 @@ ChannelId_t ChannelManager::AddDMChannel(json const& data)
 	if (channel)
 		return channel->GetPawnId(); // channel already exists
 
-	ChannelId_t id = 1;
-	while (m_Channels.find(id) != m_Channels.end())
-		++id;
+	ChannelId_t id = AllocateChannelId();
 
 	if (!m_Channels.emplace(id, Channel_t(new Channel(id, sfid, Channel::Type::DM))).second)
 	{
@@ -517,6 +720,7 @@ ChannelId_t ChannelManager::AddDMChannel(json const& data)
 			"can't create channel: duplicate key '{}'", id);
 		return INVALID_CHANNEL_ID;
 	}
+	m_ChannelIndex[sfid] = id;
 
 	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully added channel with id '{}'", id);
 	return id;
@@ -524,17 +728,22 @@ ChannelId_t ChannelManager::AddDMChannel(json const& data)
 
 void ChannelManager::DeleteChannel(json const &data)
 {
+	// Called from the CHANNEL_DELETE gateway handler (WebSocket
+	// thread): extract the id here, mutate the cache and call the
+	// forward on the main thread, forward-before-erase as before.
 	Snowflake_t sfid;
-	if (!utils::TryGetJsonValue(data, sfid, "id"))
+	if (!utils::TryGetJsonValue(data, sfid, "id") || sfid.empty())
 	{
-		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"invalid JSON: expected \"id\" in \"{}\"", data.dump());
+		if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 		return;
 	}
 
-	PawnDispatcher::Get()->Dispatch([this, sfid]()
+	PawnDispatcher::Get()->Dispatch([sfid]()
 	{
-		Channel_t const &channel = FindChannelById(sfid);
+		Channel_t const &channel = ChannelManager::Get()->FindChannelById(sfid);
 		if (!channel)
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -542,15 +751,24 @@ void ChannelManager::DeleteChannel(json const &data)
 			return;
 		}
 
+		ChannelId_t const pawn_id = channel->GetPawnId();
+		GuildId_t const guild_id = channel->GetGuildId();
+
 		// forward DCC_OnChannelDelete(DCC_Channel:channel);
 		pawn_cb::Error error;
-		pawn_cb::Callback::CallFirst(error, "DCC_OnChannelDelete", channel->GetPawnId());
+		pawn_cb::Callback::CallFirst(error, "DCC_OnChannelDelete", pawn_id);
 
-		Guild_t const &guild = GuildManager::Get()->FindGuild(channel->GetGuildId());
+		// The forward may have removed the channel already; only
+		// touch the guild list / cache if it is still there
+		// (audit-threading #9).
+		if (!ChannelManager::Get()->FindChannel(pawn_id))
+			return;
+
+		Guild_t const &guild = GuildManager::Get()->FindGuild(guild_id);
 		if (guild)
-			guild->RemoveChannel(channel->GetPawnId());
+			guild->RemoveChannel(pawn_id);
 
-		m_Channels.erase(channel->GetPawnId());
+		ChannelManager::Get()->EraseChannel(pawn_id);
 	});
 
 }
@@ -570,7 +788,7 @@ Channel_t const &ChannelManager::FindChannelByName(std::string const &name)
 	for (auto const &c : m_Channels)
 	{
 		Channel_t const &channel = c.second;
-		if (channel->GetName().compare(name) == 0)
+		if (channel && channel->GetName().compare(name) == 0)
 			return channel;
 	}
 	return invalid_channel;
@@ -579,11 +797,19 @@ Channel_t const &ChannelManager::FindChannelByName(std::string const &name)
 Channel_t const &ChannelManager::FindChannelById(Snowflake_t const &sfid)
 {
 	static Channel_t invalid_channel;
-	for (auto const &c : m_Channels)
+	auto index_it = m_ChannelIndex.find(sfid);
+	if (index_it == m_ChannelIndex.end())
+		return invalid_channel;
+
+	auto it = m_Channels.find(index_it->second);
+	if (it == m_Channels.end() || !it->second
+		|| it->second->GetId().compare(sfid) != 0)
 	{
-		Channel_t const &channel = c.second;
-		if (channel->GetId().compare(sfid) == 0)
-			return channel;
+		// Stale index entry (should not happen; erase keeps the
+		// index in sync). Self-heal instead of returning a channel
+		// whose snowflake does not match.
+		m_ChannelIndex.erase(index_it);
+		return invalid_channel;
 	}
-	return invalid_channel;
+	return it->second;
 }

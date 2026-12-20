@@ -15,6 +15,16 @@ public OnGameModeInit()
     DCC_CreateCommand(cmd_name, cmd_desc, "OnTestCommand");
     DCC_AddCommandOption("ping", "Send a ping embed", DCC_OPTION_BOOLEAN, false);
     
+    // Intents this gamemode needs: guild/channel cache, guild messages
+    // (the "!test-ping" handler) and their content. The plugin reads the
+    // mask before the gamemode loads, so set DCC_BOT_INTENTS (or
+    // discord_bot_intents in server.cfg) to this value; without it the
+    // plugin requests DCC_INTENT_ALL. MESSAGE_CONTENT is privileged and
+    // must also be enabled in the Discord Developer Portal.
+    new intents = DCC_INTENT_GUILDS | DCC_INTENT_GUILD_MESSAGES
+        | DCC_INTENT_MESSAGE_CONTENT | DCC_INTENT_DIRECT_MESSAGES;
+    printf("[DCC-Test] Recommended DCC_BOT_INTENTS for this gamemode: %d", intents);
+
     printf("[DCC-Test] Gamemode started! Make sure to set DCC_BOT_TOKEN environment variable.");
     return 1;
 }

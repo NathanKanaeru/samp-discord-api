@@ -8,25 +8,64 @@
 #include "utils.hpp"
 
 #include <unordered_map>
+#include <limits>
+#include <utility>
 
+
+// Thread model (audit-threading #2): the guild/role caches are only
+// mutated and read on the main SA-MP thread. Gateway handlers below
+// extract/validate fields on the WebSocket thread and Dispatch() the
+// cache mutation + Pawn forward; the CreateGuildRole HTTP callback
+// parses on the HTTP thread and Dispatch()es likewise. Dispatched
+// lambdas re-resolve managers via Peek() instead of capturing a raw
+// `this`, so work queued before a teardown/rebuild cannot touch a
+// destroyed manager (and never resurrects one via Get()).
+
+namespace
+{
+	// RAII for the m_CreatedRoleId slot (audit-threading #14): saves
+	// the previous value and restores it on scope exit, including
+	// when the Pawn callback throws or re-enters, instead of blindly
+	// resetting to INVALID.
+	struct CreatedRoleIdGuard
+	{
+		RoleId_t &slot;
+		RoleId_t previous;
+		CreatedRoleIdGuard(RoleId_t &slot_, RoleId_t value) :
+			slot(slot_), previous(slot_)
+		{
+			slot = value;
+		}
+		~CreatedRoleIdGuard()
+		{
+			slot = previous;
+		}
+		CreatedRoleIdGuard(CreatedRoleIdGuard const &) = delete;
+		CreatedRoleIdGuard &operator=(CreatedRoleIdGuard const &) = delete;
+	};
+}
 
 Guild::Guild(GuildId_t pawn_id, json const &data) :
 	m_PawnId(pawn_id)
 {
-	if (!utils::TryGetJsonValue(data, m_Id, "id"))
+	if (!utils::TryGetJsonString(data, "id", m_Id)
+		|| !utils::IsValidSnowflake(m_Id))
 	{
+		m_Id.clear();
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"invalid JSON: expected \"id\" in \"{}\"", data.dump());
+			"invalid JSON: expected snowflake \"id\" in \"{}\"",
+			utils::DumpJsonForLog(data));
 		return;
 	}
 
 	Update(data);
 
-	if (utils::IsValidJson(data, "channels", json::value_t::array))
+	if (utils::IsValidJson(data, "channels", json::value_t::array)
+		&& ChannelManager::Peek() != nullptr)
 	{
 		for (auto &c : data["channels"])
 		{
-			auto const channel_id = ChannelManager::Get()->AddChannel(c, pawn_id);
+			auto const channel_id = ChannelManager::Peek()->AddChannel(c, pawn_id);
 			if (channel_id == INVALID_CHANNEL_ID)
 				continue;
 
@@ -37,26 +76,29 @@ Guild::Guild(GuildId_t pawn_id, json const &data) :
 		for (auto &c : data["channels"])
 		{
 			Snowflake_t id;
-			if (!utils::TryGetJsonValue(c, id, "id"))
+			if (!utils::TryGetJsonString(c, "id", id))
 			{
-				Logger::Get()->Log(samplog_LogLevel::ERROR, "invalid JSON: expected \"id\" in \"{}\"", c.dump());
-				break;
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"invalid JSON: expected \"id\" in \"{}\"",
+					utils::DumpJsonForLog(c));
+				continue;
 			}
 
-			auto const &channel = ChannelManager::Get()->FindChannelById(id);
+			auto const &channel = ChannelManager::Peek()->FindChannelById(id);
 			if (channel)
 			{
 				if (channel->GetType() == Channel::Type::GUILD_CATEGORY)
 					continue;
 
 				Snowflake_t parent_id;
-				utils::TryGetJsonValue(c, parent_id, "parent_id");
+				utils::TryGetJsonString(c, "parent_id", parent_id);
 				channel->UpdateParentChannel(parent_id);
 			}
 		}
 	}
 
-	if (utils::IsValidJson(data, "members", json::value_t::array))
+	if (utils::IsValidJson(data, "members", json::value_t::array)
+		&& UserManager::Peek() != nullptr)
 	{
 		for (auto &m : data["members"])
 		{
@@ -66,21 +108,25 @@ Guild::Guild(GuildId_t pawn_id, json const &data) :
 				// to be invalid too, and we don't want to spam an error message
 				// for every single element in this array
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"user\" in \"{}\"", m.dump());
-				break;
+					"invalid JSON: expected \"user\" in \"{}\"",
+					utils::DumpJsonForLog(m));
+				continue;
 			}
 
 			Member member;
-			member.UserId = UserManager::Get()->AddUser(m["user"]);
+			member.UserId = UserManager::Peek()->AddUser(m["user"]);
+			if (member.UserId == INVALID_USER_ID)
+				continue; // never cache a member without a user (#9)
 			member.Update(m);
 			AddMember(std::move(member));
 		}
 
-		unsigned int member_count;
-		if (!utils::TryGetJsonValue(data, member_count, "member_count")
+		std::uint64_t member_count = 0;
+		if (!utils::TryGetJsonUInt(data, "member_count", member_count)
 			|| member_count != m_Members.size())
 		{
-			Network::Get()->WebSocket().RequestGuildMembers(m_Id);
+			if (Network::Peek() != nullptr)
+				Network::Peek()->WebSocket().RequestGuildMembers(m_Id);
 		}
 	}
 
@@ -89,26 +135,34 @@ Guild::Guild(GuildId_t pawn_id, json const &data) :
 		for (auto &v : data["voice_states"])
 		{
 			Snowflake_t channel_id;
-			if (!utils::TryGetJsonValue(v, channel_id, "channel_id"))
+			json const *channel_json = utils::FindJsonValue(v, "channel_id");
+			if (channel_json != nullptr && channel_json->is_null())
+				continue; // not in a voice channel
+			if (!utils::TryGetJsonString(v, "channel_id", channel_id))
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"channel.id\" in \"{}\"", v.dump());
-				break;
+					"invalid JSON: expected \"channel.id\" in \"{}\"",
+					utils::DumpJsonForLog(v));
+				continue;
 			}
 			
 			Snowflake_t user_id;
-			if (!utils::TryGetJsonValue(v, user_id, "user_id"))
+			if (!utils::TryGetJsonString(v, "user_id", user_id))
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"user.id\" in \"{}\"", v.dump());
-				break;
+					"invalid JSON: expected \"user.id\" in \"{}\"",
+					utils::DumpJsonForLog(v));
+				continue;
 			}
 
-			Channel_t const &channel = ChannelManager::Get()->FindChannelById(channel_id);			
-						
+			if (ChannelManager::Peek() == nullptr
+				|| UserManager::Peek() == nullptr)
+				break;
+			Channel_t const &channel = ChannelManager::Peek()->FindChannelById(channel_id);
+
 			for (auto &m : m_Members)
 			{
-				User_t const &user = UserManager::Get()->FindUser(m.UserId);
+				User_t const &user = UserManager::Peek()->FindUser(m.UserId);
 				if (user && user->GetId() == user_id)
 				{
 					m.UpdateVoiceChannel(channel ? channel->GetPawnId() : INVALID_CHANNEL_ID);
@@ -125,25 +179,28 @@ Guild::Guild(GuildId_t pawn_id, json const &data) :
 			Snowflake_t userid;
 			if (!utils::TryGetJsonValue(p, userid, "user", "id"))
 			{
-				// see above on why we break here
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"user.id\" in \"{}\"", p.dump());
-				break;
+					"invalid JSON: expected \"user.id\" in \"{}\"",
+					utils::DumpJsonForLog(p));
+				continue;
 			}
 
 			std::string status;
-			if (!utils::TryGetJsonValue(p, status, "status"))
+			if (!utils::TryGetJsonString(p, "status", status))
 			{
-				// see above on why we break here
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"status\" in \"{}\"", p.dump());
-				break;
+					"invalid JSON: expected \"status\" in \"{}\"",
+					utils::DumpJsonForLog(p));
+				continue;
 			}
 
+			if (UserManager::Peek() == nullptr)
+				break;
 			for (auto &m : m_Members)
 			{
-				User_t const &user = UserManager::Get()->FindUser(m.UserId);
-				assert(user);
+				User_t const &user = UserManager::Peek()->FindUser(m.UserId);
+				if (!user) // audit-threading #9: was assert()+deref
+					continue;
 				if (user->GetId() == userid)
 				{
 					m.UpdatePresence(status);
@@ -162,15 +219,18 @@ void Guild::Member::Update(json const &data)
 		Roles.clear();
 		for (auto &mr : data["roles"])
 		{
-			if (!mr.is_string())
+			Snowflake_t sfid;
+			if (!utils::TryGetJsonValue(mr, sfid))
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: not a string: \"{}\"", mr.dump());
-				break;
+					"invalid JSON: not a string: \"{}\"",
+					utils::DumpJsonForLog(mr));
+				continue;
 			}
 
-			Snowflake_t sfid = mr.get<std::string>();
-			Role_t const &role = RoleManager::Get()->FindRoleById(sfid);
+			if (RoleManager::Peek() == nullptr)
+				break;
+			Role_t const &role = RoleManager::Peek()->FindRoleById(sfid);
 			if (role)
 			{
 				Roles.push_back(role->GetPawnId());
@@ -183,16 +243,16 @@ void Guild::Member::Update(json const &data)
 		}
 	}
 
-	if (data.find("nick") != data.end())
+	if (json const *nick_json = utils::FindJsonValue(data, "nick"))
 	{
-		auto &nick_json = data["nick"];
-		if (nick_json.is_string())
-			Nickname = data["nick"].get<std::string>();
-		else if (nick_json.is_null())
+		if (nick_json->is_string())
+			utils::TryGetJsonValue(*nick_json, Nickname);
+		else if (nick_json->is_null())
 			Nickname.clear();
 		else
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: invalid datatype for \"nick\" in \"{}\"", data.dump());
+				"invalid JSON: invalid datatype for \"nick\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 	}
 }
 
@@ -203,10 +263,15 @@ void Guild::Member::UpdatePresence(std::string const &status)
 		{ "idle", Member::PresenceStatus::IDLE },
 		{ "dnd", Member::PresenceStatus::DO_NOT_DISTURB },
 		{ "online", Member::PresenceStatus::ONLINE },
-		{ "offline", Member::PresenceStatus::OFFLINE }
+		{ "offline", Member::PresenceStatus::OFFLINE },
+		{ "invisible", Member::PresenceStatus::OFFLINE }
 	};
 
-	Status = status_map.at(status);
+	// find(), not at(): an unknown status string from Discord must
+	// not throw std::out_of_range into the dispatcher (audit #8).
+	auto const it = status_map.find(status);
+	Status = (it != status_map.end())
+		? it->second : Member::PresenceStatus::INVALID;
 }
 
 void Guild::Member::UpdateVoiceChannel(ChannelId_t const &Channel)
@@ -252,33 +317,43 @@ void Guild::UpdateMemberVoiceChannel(UserId_t user_id, ChannelId_t const &channe
 
 void Guild::Update(json const &data)
 {
-	utils::TryGetJsonValue(data, m_Name, "name");
+	utils::TryGetJsonString(data, "name", m_Name, m_Name);
 
-	utils::TryGetJsonValue(data, m_OwnerId, "owner_id");
+	utils::TryGetJsonString(data, "owner_id", m_OwnerId, m_OwnerId);
 
-	if (utils::IsValidJson(data, "roles", json::value_t::array))
+	if (utils::IsValidJson(data, "roles", json::value_t::array)
+		&& RoleManager::Peek() != nullptr)
 	{
 		for (auto &r : data["roles"])
 		{
 			std::string role_id;
-			if (!utils::TryGetJsonValue(r, role_id, "id"))
+			if (!utils::TryGetJsonString(r, "id", role_id))
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"id\" in \"{}\"", r.dump());
-				break;
+					"invalid JSON: expected \"id\" in \"{}\"",
+					utils::DumpJsonForLog(r));
+				continue;
 			}
 
-			auto const &role = RoleManager::Get()->FindRoleById(role_id);
+			auto const &role = RoleManager::Peek()->FindRoleById(role_id);
 			if (role)
+			{
 				role->Update(r);
+				// Also (re)attach to this guild: after a rebuild the
+				// role may be cached while this guild's list is not
+				// (audit-threading #6). AddRole dedupes.
+				AddRole(role->GetPawnId());
+			}
 			else
-				m_Roles.push_back(RoleManager::Get()->AddRole(r));
+				AddRole(RoleManager::Peek()->AddRole(r));
 		}
 	}
 }
 
 void Guild::SetGuildName(std::string const &name)
 {
+	if (m_Id.empty())
+		return;
 	json data = {
 		{ "name", name }
 	};
@@ -287,11 +362,15 @@ void Guild::SetGuildName(std::string const &name)
 	if (!utils::TryDumpJson(data, json_str))
 		Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Patch(fmt::format("/guilds/{:s}", GetId()), json_str);
 }
 
 void Guild::SetMemberNickname(User_t const &user, std::string const &nickname)
 {
+	if (!user || m_Id.empty())
+		return;
 	json data = {
 		{ "nick", nickname }
 	};
@@ -303,12 +382,16 @@ void Guild::SetMemberNickname(User_t const &user, std::string const &nickname)
 	if (m_MembersSet.count(user->GetPawnId()) == 0)
 		return;
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Patch(fmt::format(
 		"/guilds/{:s}/members/{:s}", GetId(), user->GetId()), json_str);
 }
 
 void Guild::SetMemberVoiceChannel(User_t const &user, Snowflake_t const &channel_id)
 {
+	if (!user || m_Id.empty())
+		return;
 	json data = {
 		{ "channel_id", channel_id }
 	};
@@ -326,57 +409,84 @@ void Guild::SetMemberVoiceChannel(User_t const &user, Snowflake_t const &channel
 	}
 	
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Patch(fmt::format(
 		"/guilds/{:s}/members/{:s}", GetId(), user->GetId()), json_str);
 }
 
 void Guild::AddMemberRole(User_t const &user, Role_t const &role)
 {
+	if (!user || !role || m_Id.empty())
+		return;
 	if (m_MembersSet.count(user->GetPawnId()) == 0)
 		return;
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Put(fmt::format(
 		"/guilds/{:s}/members/{:s}/roles/{:s}", GetId(), user->GetId(), role->GetId()));
 }
 
 void Guild::RemoveMemberRole(User_t const &user, Role_t const &role)
 {
+	if (!user || !role || m_Id.empty())
+		return;
 	if (m_MembersSet.count(user->GetPawnId()) == 0)
 		return;
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Delete(fmt::format(
 		"/guilds/{:s}/members/{:s}/roles/{:s}", GetId(), user->GetId(), role->GetId()));
 }
 
 void Guild::KickMember(User_t const &user)
 {
+	if (!user || m_Id.empty())
+		return;
 	if (m_MembersSet.count(user->GetPawnId()) == 0)
 		return;
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Delete(fmt::format(
 		"/guilds/{:s}/members/{:s}", GetId(), user->GetId()));
 }
 
 void Guild::CreateMemberBan(User_t const &user, std::string const &reason)
 {
+	if (!user || m_Id.empty())
+		return;
 	if (m_MembersSet.count(user->GetPawnId()) == 0)
 		return;
 
+	// reason is free text from Pawn: percent-encode it so it cannot
+	// inject extra query parameters / CRLF into the request target.
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Put(fmt::format(
-		"/guilds/{:s}/bans/{:s}?reason={:s}", GetId(), user->GetId(), reason));
+		"/guilds/{:s}/bans/{:s}?reason={:s}", GetId(), user->GetId(),
+		utils::UrlEncodePathSegment(reason)));
 }
 
 void Guild::RemoveMemberBan(User_t const &user)
 {
+	if (!user || m_Id.empty())
+		return;
 	if (m_MembersSet.count(user->GetPawnId()) == 0)
 		return;
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Delete(fmt::format(
 		"/guilds/{:s}/bans/{:s}", GetId(), user->GetId()));
 }
 
 void Guild::SetRolePosition(Role_t const &role, int position)
 {
+	if (!role || m_Id.empty())
+		return;
 	json data = {
 		{
 			{ "id", role->GetId() },
@@ -388,6 +498,8 @@ void Guild::SetRolePosition(Role_t const &role, int position)
 	if (!utils::TryDumpJson(data, json_str))
 		Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Patch(fmt::format(
 		"/guilds/{:s}/roles", GetId()), json_str);
 }
@@ -395,6 +507,8 @@ void Guild::SetRolePosition(Role_t const &role, int position)
 template<typename T>
 void GuildModifyRole(Guild *guild, Role_t const &role, const char *name, T value)
 {
+	if (guild == nullptr || !role || guild->GetId().empty())
+		return;
 	json data = {
 		{ name, value },
 	};
@@ -403,6 +517,8 @@ void GuildModifyRole(Guild *guild, Role_t const &role, const char *name, T value
 	if (!utils::TryDumpJson(data, json_str))
 		Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
 
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Patch(fmt::format(
 		"/guilds/{:s}/roles/{:s}", guild->GetId(), role->GetId()), json_str);
 }
@@ -414,7 +530,9 @@ void Guild::SetRoleName(Role_t const &role, std::string const &name)
 
 void Guild::SetRolePermissions(Role_t const &role, unsigned long long permissions)
 {
-	GuildModifyRole(this, role, "permissions", permissions);
+	// Discord API v10 expects permissions as a string, not a number.
+	GuildModifyRole(this, role, "permissions",
+		std::to_string(permissions));
 }
 
 void Guild::SetRoleColor(Role_t const &role, unsigned int color)
@@ -434,63 +552,149 @@ void Guild::SetRoleMentionable(Role_t const &role, bool mentionable)
 
 void Guild::DeleteRole(Role_t const &role)
 {
+	if (!role || m_Id.empty())
+		return;
+	if (Network::Peek() == nullptr)
+		return;
 	Network::Get()->Http().Delete(fmt::format(
 		"/guilds/{:s}/roles/{:s}", GetId(), role->GetId()));
 }
 
 
+Guild::Member const &Guild::FindMember(Snowflake_t const &member)
+{
+	static Member const invalid_member;
+	if (UserManager::Peek() == nullptr)
+		return invalid_member;
+	User_t const &user = UserManager::Peek()->FindUserById(member);
+	if (!user)
+		return invalid_member;
+	for (auto const &m : m_Members)
+	{
+		if (m.UserId == user->GetPawnId())
+			return m;
+	}
+	return invalid_member;
+}
+
+void GuildManager::DrainPendingGuildCreates()
+{
+	// Serialized so the dispatcher drain and an IsInitialized() drain
+	// can never apply guild creates concurrently; the pending queue
+	// itself is only locked for the swap, so the WebSocket thread
+	// enqueueing the next GUILD_CREATE is not blocked by a big guild.
+	std::lock_guard<std::mutex> drain_lock(m_DrainMutex);
+	for (;;)
+	{
+		std::deque<json> batch;
+		{
+			std::lock_guard<std::mutex> lock(m_PendingMutex);
+			batch.swap(m_PendingGuildCreates);
+		}
+		if (batch.empty())
+			break;
+		for (auto &data : batch)
+		{
+			AddGuild(data);
+			// Count every initial GUILD_CREATE, even one for an
+			// already-cached guild after a reconnect: READY counted
+			// it in m_InitValue.
+			m_Initialized++;
+		}
+	}
+	if (m_Initialized.load() >= m_InitValue.load())
+		m_IsInitialized = true;
+}
+
 void GuildManager::Initialize()
 {
-	assert(m_Initialized != m_InitValue);
+	// Idempotent: a second Initialize() on the same instance must not
+	// register every gateway handler twice (audit-threading #6).
+	if (m_HandlersRegistered.exchange(true))
+		return;
 
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [this](json const &data)
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [](json const &data)
 	{
+		GuildManager *manager = GuildManager::Peek();
+		if (manager == nullptr)
+			return;
 		if (!utils::IsValidJson(data, "guilds", json::value_t::array))
 		{
 			Logger::Get()->Log(samplog_LogLevel::FATAL,
-				"invalid JSON: expected \"guilds\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guilds\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		m_InitValue += data["guilds"].size();
-		m_Initialized++;
+		// Atomics only: safe on the WebSocket thread.
+		manager->m_InitValue += static_cast<unsigned int>(data["guilds"].size());
+		manager->m_Initialized++;
 	});
 
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_CREATE, [this](json const &data)
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_CREATE, [](json const &data)
 	{
-		if (!m_IsInitialized)
+		GuildManager *manager = GuildManager::Peek();
+		if (manager == nullptr)
+			return;
+		if (!manager->m_IsInitialized.load())
 		{
-			AddGuild(data);
-			m_Initialized++;
+			// Initial guilds: enqueue only; the cache mutation runs
+			// on the main thread in DrainPendingGuildCreates(),
+			// reached via the dispatcher once ProcessTick runs, or
+			// via IsInitialized() while Load() blocks the main
+			// thread waiting for exactly these guilds.
+			{
+				std::lock_guard<std::mutex> lock(manager->m_PendingMutex);
+				manager->m_PendingGuildCreates.push_back(data);
+			}
+			if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+			{
+				dispatcher->Dispatch([]()
+				{
+					if (GuildManager *mgr = GuildManager::Peek())
+						mgr->DrainPendingGuildCreates();
+				});
+			}
 		}
 		else
 		{
-			PawnDispatcher::Get()->Dispatch([data]() mutable
+			if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
 			{
-				auto const guild_id = GuildManager::Get()->AddGuild(data);
-				if (guild_id == INVALID_GUILD_ID)
-					return;
+				dispatcher->Dispatch([data]() mutable
+				{
+					GuildManager *mgr = GuildManager::Peek();
+					if (mgr == nullptr)
+						return;
+					auto const guild_id = mgr->AddGuild(data);
+					if (guild_id == INVALID_GUILD_ID)
+						return;
 
-				// forward DCC_OnGuildCreate(DCC_Guild:guild);
-				pawn_cb::Error error;
-				pawn_cb::Callback::CallFirst(error, "DCC_OnGuildCreate", guild_id);
-			});
+					// forward DCC_OnGuildCreate(DCC_Guild:guild);
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error, "DCC_OnGuildCreate", guild_id);
+				});
+			}
 		}
 	});
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_DELETE, [](json const &data)
 	{
 		Snowflake_t sfid;
-		if (!utils::TryGetJsonValue(data, sfid, "id"))
+		if (!utils::TryGetJsonString(data, "id", sfid))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([sfid]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([sfid]() mutable
 		{
-			Guild_t const &guild = GuildManager::Get()->FindGuildById(sfid);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			Guild_t const &guild = mgr->FindGuildById(sfid);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::WARNING,
@@ -498,27 +702,38 @@ void GuildManager::Initialize()
 				return;
 			}
 
+			GuildId_t const guild_pawn_id = guild->GetPawnId();
 			// forward DCC_OnGuildDelete(DCC_Guild:guild);
 			pawn_cb::Error error;
-			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildDelete", guild->GetPawnId());
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildDelete", guild_pawn_id);
 
-			GuildManager::Get()->DeleteGuild(guild);
+			if (GuildManager *mgr_after = GuildManager::Peek())
+			{
+				auto const &guild_after = mgr_after->FindGuildById(sfid);
+				if (guild_after && guild_after->GetPawnId() == guild_pawn_id)
+					mgr_after->DeleteGuild(guild_after);
+			}
 		});
 	});
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_UPDATE, [](json const &data)
 	{
 		Snowflake_t sfid;
-		if (!utils::TryGetJsonValue(data, sfid, "id"))
+		if (!utils::TryGetJsonString(data, "id", sfid))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data, sfid]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([data, sfid]() mutable
 		{
-			Guild_t const &guild = GuildManager::Get()->FindGuildById(sfid);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			Guild_t const &guild = mgr->FindGuildById(sfid);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -536,31 +751,37 @@ void GuildManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_MEMBER_ADD, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"user", json::value_t::object,
-			"roles", json::value_t::array))
+		Snowflake_t guild_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::IsValidJson(data,
+				"user", json::value_t::object,
+				"roles", json::value_t::array))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\", \"user\" and \"roles\" " \
-				"in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\", \"user\" and \"roles\" "
+				"in \"{}\"", utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([data, guild_id]() mutable
 		{
-			Snowflake_t sfid = data["guild_id"].get<std::string>();
-			auto const &guild = GuildManager::Get()->FindGuildById(sfid);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || UserManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"can't add guild member: guild id \"{}\" not cached", sfid);
+					"can't add guild member: guild id \"{}\" not cached", guild_id);
 				return;
 			}
 
-			Guild::Member member;
 			// returns correct user if he already exists
-			auto const userid = UserManager::Get()->AddUser(data["user"]);
+			auto const userid = UserManager::Peek()->AddUser(data["user"]);
+			if (userid == INVALID_USER_ID)
+				return;
+			Guild::Member member;
 			member.UserId = userid;
 			member.Update(data);
 
@@ -574,19 +795,23 @@ void GuildManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_MEMBER_REMOVE, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"user", "id", json::value_t::string))
+		Snowflake_t guild_id, user_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonValue(data, user_id, "user", "id"))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\" and \"user.id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\" and \"user.id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([guild_id, user_id]() mutable
 		{
-			Snowflake_t guild_id = data["guild_id"].get<std::string>();
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || UserManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -594,8 +819,7 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			Snowflake_t user_id = data["user"]["id"].get<std::string>();
-			auto const &user = UserManager::Get()->FindUserById(user_id);
+			auto const &user = UserManager::Peek()->FindUserById(user_id);
 			if (!user)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -603,29 +827,40 @@ void GuildManager::Initialize()
 				return;
 			}
 
+			GuildId_t const guild_pawn_id = guild->GetPawnId();
+			UserId_t const user_pawn_id = user->GetPawnId();
 			// forward DCC_OnGuildMemberRemove(DCC_Guild:guild, DCC_User:user);
 			pawn_cb::Error error;
-			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildMemberRemove", guild->GetPawnId(), user->GetPawnId());
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildMemberRemove", guild_pawn_id, user_pawn_id);
 
-			guild->RemoveMember(user->GetPawnId());
+			if (GuildManager *mgr_after = GuildManager::Peek())
+			{
+				auto const &guild_after = mgr_after->FindGuildById(guild_id);
+				if (guild_after)
+					guild_after->RemoveMember(user_pawn_id);
+			}
 		});
 	});
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_MEMBER_UPDATE, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"user", "id", json::value_t::string))
+		Snowflake_t guild_id, user_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonValue(data, user_id, "user", "id"))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\" and \"user.id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\" and \"user.id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([data, guild_id, user_id]() mutable
 		{
-			Snowflake_t guild_id = data["guild_id"].get<std::string>();
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || UserManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -633,8 +868,7 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			Snowflake_t user_id = data["user"]["id"].get<std::string>();
-			auto const &user = UserManager::Get()->FindUserById(user_id);
+			auto const &user = UserManager::Peek()->FindUserById(user_id);
 			if (!user)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -643,7 +877,8 @@ void GuildManager::Initialize()
 			}
 
 			guild->UpdateMember(user->GetPawnId(), data);
-			user->Update(data["user"]);
+			if (utils::IsValidJson(data, "user", json::value_t::object))
+				user->Update(data["user"]);
 			// forward DCC_OnGuildMemberUpdate(DCC_Guild:guild, DCC_User:user);
 			pawn_cb::Error error;
 			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildMemberUpdate", guild->GetPawnId(), user->GetPawnId());
@@ -652,19 +887,23 @@ void GuildManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_ROLE_CREATE, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"role", json::value_t::object))
+		Snowflake_t guild_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::IsValidJson(data, "role", json::value_t::object))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\" and \"role\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\" and \"role\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([data, guild_id]() mutable
 		{
-			Snowflake_t guild_id = data["guild_id"].get<std::string>();
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || RoleManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -672,7 +911,9 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			auto const role = RoleManager::Get()->AddRole(data["role"]);
+			auto const role = RoleManager::Peek()->AddRole(data["role"]);
+			if (role == INVALID_ROLE_ID)
+				return;
 			guild->AddRole(role);
 
 			// forward DCC_OnGuildRoleCreate(DCC_Guild:guild, DCC_Role:role);
@@ -683,19 +924,23 @@ void GuildManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_ROLE_DELETE, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"role_id", json::value_t::string))
+		Snowflake_t guild_id, role_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonString(data, "role_id", role_id))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\" and \"role_id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\" and \"role_id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([guild_id, role_id]() mutable
 		{
-			Snowflake_t guild_id = data["guild_id"].get<std::string>();
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || RoleManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -703,8 +948,7 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			Snowflake_t role_id = data["role_id"].get<std::string>();
-			auto const &role = RoleManager::Get()->FindRoleById(role_id);
+			auto const &role = RoleManager::Peek()->FindRoleById(role_id);
 			if (!role)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -712,30 +956,44 @@ void GuildManager::Initialize()
 				return;
 			}
 
+			RoleId_t const role_pawn_id = role->GetPawnId();
 			// forward DCC_OnGuildRoleDelete(DCC_Guild:guild, DCC_Role:role);
 			pawn_cb::Error error;
-			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildRoleDelete", guild->GetPawnId(), role->GetPawnId());
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildRoleDelete", guild->GetPawnId(), role_pawn_id);
 
-			guild->RemoveRole(role->GetPawnId());
-			RoleManager::Get()->RemoveRole(role);
+			// The callback may have deleted the guild/role already;
+			// re-resolve instead of using references across it (#9).
+			GuildManager *mgr_after = GuildManager::Peek();
+			if (mgr_after == nullptr || RoleManager::Peek() == nullptr)
+				return;
+			auto const &guild_after = mgr_after->FindGuildById(guild_id);
+			if (guild_after)
+				guild_after->RemoveRole(role_pawn_id);
+			auto const &role_after = RoleManager::Peek()->FindRoleById(role_id);
+			if (role_after)
+				RoleManager::Peek()->RemoveRole(role_after);
 		});
 	});
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_ROLE_UPDATE, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"role", "id", json::value_t::string))
+		Snowflake_t guild_id, role_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonValue(data, role_id, "role", "id"))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\" and \"role.id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\" and \"role.id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([data, guild_id, role_id]() mutable
 		{
-			Snowflake_t guild_id = data["guild_id"].get<std::string>();
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || RoleManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -743,8 +1001,7 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			Snowflake_t role_id = data["role"]["id"].get<std::string>();
-			auto const &role = RoleManager::Get()->FindRoleById(role_id);
+			auto const &role = RoleManager::Peek()->FindRoleById(role_id);
 			if (!role)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -762,33 +1019,29 @@ void GuildManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::PRESENCE_UPDATE, [](json const &data)
 	{
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		// Extract the three needed fields on the WebSocket thread
+		// instead of deep-copying the whole payload (audit #15).
+		if (utils::FindJsonValue(data, "guild_id") == nullptr)
+			return; // DM presence: no guild member to update
+		Snowflake_t guild_id, user_id;
+		std::string status;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonValue(data, user_id, "user", "id")
+			|| !utils::TryGetJsonString(data, "status", status))
 		{
-			std::string guild_id;
-			if (!utils::TryGetJsonValue(data, guild_id, "guild_id"))
-			{
-				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"guild_id\" in \"{}\"", data.dump());
-				return;
-			}
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"guild_id\", \"user.id\" and "
+				"\"status\" in \"{}\"", utils::DumpJsonForLog(data));
+			return;
+		}
 
-			std::string user_id;
-			if (!utils::TryGetJsonValue(data, user_id, "user", "id"))
-			{
-				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"user.id\" in \"{}\"", data.dump());
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([guild_id, user_id, status]() mutable
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || UserManager::Peek() == nullptr)
 				return;
-			}
-
-			std::string status;
-			if (!utils::TryGetJsonValue(data, status, "status"))
-			{
-				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"invalid JSON: expected \"status\" in \"{}\"", data.dump());
-				return;
-			}
-
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -796,7 +1049,7 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			auto const &user = UserManager::Get()->FindUserById(user_id);
+			auto const &user = UserManager::Peek()->FindUserById(user_id);
 			if (!user)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -815,22 +1068,29 @@ void GuildManager::Initialize()
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_MEMBERS_CHUNK, [](json const &data)
 	{
 		Snowflake_t guild_id;
-		if (!utils::TryGetJsonValue(data, guild_id, "guild_id"))
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\" in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
 			return;
 		}
 
 		if (!utils::IsValidJson(data, "members", json::value_t::array))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected array \"members\" in \"{}\"", data.dump());
+				"invalid JSON: expected array \"members\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([guild_id, data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([guild_id, data]() mutable
 		{
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || UserManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -842,17 +1102,17 @@ void GuildManager::Initialize()
 			{
 				if (!utils::IsValidJson(m, "user", json::value_t::object))
 				{
-					// we break here because all other array entries are likely
-					// to be invalid too, and we don't want to spam an error message
-					// for every single element in this array
 					Logger::Get()->Log(samplog_LogLevel::ERROR,
-						"invalid JSON: expected \"user\" in \"{}\"", m.dump());
-					break;
+						"invalid JSON: expected \"user\" in \"{}\"",
+						utils::DumpJsonForLog(m));
+					continue;
 				}
 
-				Guild::Member member;
 				// returns correct user if he already exists
-				auto const userid = UserManager::Get()->AddUser(m["user"]);
+				auto const userid = UserManager::Peek()->AddUser(m["user"]);
+				if (userid == INVALID_USER_ID)
+					continue;
+				Guild::Member member;
 				member.UserId = userid;
 				member.Update(m);
 
@@ -863,20 +1123,28 @@ void GuildManager::Initialize()
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::VOICE_STATE_UPDATE, [](json const &data)
 	{
-		if (!utils::IsValidJson(data,
-			"guild_id", json::value_t::string,
-			"user_id", json::value_t::string,
-			"channel_id", json::value_t::string, json::value_t::null))
+		Snowflake_t guild_id, user_id, channel_id;
+		json const *channel_json = utils::FindJsonValue(data, "channel_id");
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonString(data, "user_id", user_id)
+			|| channel_json == nullptr
+			|| (!channel_json->is_null()
+				&& !utils::TryGetJsonString(data, "channel_id", channel_id)))
 		{
 			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"invalid JSON: expected \"guild_id\", \"user_id\" and \"channel_id\"in \"{}\"", data.dump());
+				"invalid JSON: expected \"guild_id\", \"user_id\" and "
+				"\"channel_id\" in \"{}\"", utils::DumpJsonForLog(data));
 			return;
 		}
 
-		PawnDispatcher::Get()->Dispatch([data]() mutable
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		dispatcher->Dispatch([guild_id, user_id, channel_id]() mutable
 		{
-			Snowflake_t const &guild_id = data["guild_id"];
-			auto const &guild = GuildManager::Get()->FindGuildById(guild_id);
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr || UserManager::Peek() == nullptr
+				|| ChannelManager::Peek() == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -884,32 +1152,30 @@ void GuildManager::Initialize()
 				return;
 			}
 
-			Snowflake_t const &user_id = data["user_id"];
-			auto const &user = UserManager::Get()->FindUserById(user_id);
+			auto const &user = UserManager::Peek()->FindUserById(user_id);
 			if (!user)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
 					"can't update guild member voice channel: user id \"{}\" not cached", user_id);
 				return;
 			}
-			
-			auto const &channel_id = data["channel_id"];
-			ChannelId_t channel_PawnId = INVALID_CHANNEL_ID;			
-			if (!channel_id.is_null()) // User joined voice channel, thus check if channel is cached and get its pawnId
+
+			ChannelId_t channel_pawn_id = INVALID_CHANNEL_ID;
+			if (!channel_id.empty()) // joined a voice channel
 			{
-				auto const &channel = ChannelManager::Get()->FindChannelById(channel_id);
+				auto const &channel = ChannelManager::Peek()->FindChannelById(channel_id);
 				if (!channel)
 				{
 					Logger::Get()->Log(samplog_LogLevel::ERROR,
-						"can't update guild member voice channel: channel id \"{}\" not cached", channel_id.get<Snowflake_t>());
+						"can't update guild member voice channel: channel id \"{}\" not cached", channel_id);
 					return;
 				}
-				channel_PawnId = channel->GetPawnId();
+				channel_pawn_id = channel->GetPawnId();
 			}
-			guild->UpdateMemberVoiceChannel(user->GetPawnId(), channel_PawnId);
+			guild->UpdateMemberVoiceChannel(user->GetPawnId(), channel_pawn_id);
 
 			pawn_cb::Error error;
-			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildMemberVoiceUpdate", guild->GetPawnId(), user->GetPawnId(), channel_PawnId);
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildMemberVoiceUpdate", guild->GetPawnId(), user->GetPawnId(), channel_pawn_id);
 		});
 	});
 	// TODO: events
@@ -917,15 +1183,58 @@ void GuildManager::Initialize()
 
 bool GuildManager::IsInitialized()
 {
-	if (!m_IsInitialized && m_Initialized == m_InitValue)
+	if (m_IsInitialized.load())
+		return true;
+
+	// Apply any initial GUILD_CREATE payloads queued by the
+	// WebSocket thread. During Load() the main thread blocks in
+	// WaitForInitialization() polling this function before
+	// ProcessTick() ever runs, so draining here is what lets
+	// initialization complete without mutating the cache on the
+	// network thread. (The retry thread also polls this; draining
+	// is serialized by m_DrainMutex and no scripts are loaded on
+	// that path.)
+	DrainPendingGuildCreates();
+
+	// >=, not ==: a repeated READY on reconnect raises both counters
+	// and must not make the target unreachable (audit #18). Once
+	// true, the flag latches.
+	if (m_Initialized.load() >= m_InitValue.load())
 		m_IsInitialized = true;
 
-	return m_IsInitialized;
+	return m_IsInitialized.load();
 }
 
 bool GuildManager::CreateGuildRole(Guild_t const &guild,
 	std::string const &name, pawn_cb::Callback_t &&cb)
 {
+	// Synchronous failure still schedules the callback (with
+	// INVALID created id): the native ignores our return value, so
+	// returning false alone would leave Pawn waiting (#13).
+	auto const schedule_failure = [&cb]()
+	{
+		if (!cb)
+			return;
+		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
+		{
+			dispatcher->Dispatch([cb]() mutable
+			{
+				GuildManager *mgr = GuildManager::Peek();
+				if (mgr == nullptr)
+					return;
+				CreatedRoleIdGuard guard(mgr->m_CreatedRoleId,
+					INVALID_ROLE_ID);
+				cb->Execute();
+			});
+		}
+	};
+
+	if (!guild || guild->GetId().empty() || Network::Peek() == nullptr)
+	{
+		schedule_failure();
+		return false;
+	}
+
 	json data = {
 		{ "name", name }
 	};
@@ -934,55 +1243,108 @@ bool GuildManager::CreateGuildRole(Guild_t const &guild,
 	if (!utils::TryDumpJson(data, json_str))
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+		schedule_failure();
 		return false;
 	}
 
-	auto guild_id = guild->GetPawnId();
-	Network::Get()->Http().Post(fmt::format("/guilds/{:s}/roles", guild->GetId()), json_str,
-		[this, cb, guild_id](Http::Response r)
+	GuildId_t const guild_id = guild->GetPawnId();
+	Snowflake_t const guild_sfid = guild->GetId();
+	Network::Get()->Http().Post(fmt::format("/guilds/{:s}/roles", guild_sfid), json_str,
+		[cb, guild_id, guild_sfid](Http::Response r) mutable
 	{
-		Logger::Get()->Log(samplog_LogLevel::DEBUG,
-			"role create response: status {}; body: {}; add: {}",
-			r.status, r.body, r.additional_data);
-		if (r.status / 100 == 2) // success
-		{
-			auto const &guild = GuildManager::Get()->FindGuild(guild_id);
-			if (!guild)
-			{
-				Logger::Get()->Log(samplog_LogLevel::ERROR, "lost cached guild between network calls");
-				return;
-			}
+		// HTTP thread: parse only. Cache mutation and the Pawn
+		// callback run on the main thread via the dispatcher
+		// (audit-threading #2). The callback is scheduled on
+		// failure too, with GetCreatedRoleChannelId() == INVALID,
+		// instead of leaving Pawn waiting forever (#13, S-5).
+		DCC_LOG_DEBUG("role create response: status {}; body: {}",
+			r.status, utils::TruncateForLog(
+				utils::RedactSecrets(r.body)));
 
-			auto const role = RoleManager::Get()->AddRole(json::parse(r.body));
-			guild->AddRole(role);
+		json role_json;
+		bool const success = (r.status / 100 == 2)
+			&& !(role_json = utils::ParseJsonSafe(r.body)).is_discarded()
+			&& role_json.is_object();
+		if (!success)
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"can't create guild role: HTTP status {}", r.status);
+		}
+
+		if (!cb && !success)
+			return;
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher == nullptr)
+			return;
+		bool const queued = dispatcher->Dispatch(
+			[cb, guild_id, guild_sfid, success, role_json]() mutable
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+
+			RoleId_t created_role_id = INVALID_ROLE_ID;
+			if (success && RoleManager::Peek() != nullptr)
+			{
+				auto const &guild = mgr->FindGuild(guild_id);
+				if (!guild || guild->GetId() != guild_sfid)
+				{
+					Logger::Get()->Log(samplog_LogLevel::ERROR,
+						"lost cached guild between network calls");
+				}
+				else
+				{
+					created_role_id = RoleManager::Peek()->AddRole(role_json);
+					if (created_role_id != INVALID_ROLE_ID)
+						guild->AddRole(created_role_id);
+				}
+			}
 
 			if (cb)
 			{
-				PawnDispatcher::Get()->Dispatch([=]()
-				{
-					m_CreatedRoleId = role;
-					cb->Execute();
-					m_CreatedRoleId = INVALID_ROLE_ID;
-				});
+				CreatedRoleIdGuard guard(mgr->m_CreatedRoleId,
+					created_role_id);
+				cb->Execute();
 			}
+		});
+		if (!queued)
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"can't create guild role: dispatcher queue full/stopped, "
+				"callback dropped");
 		}
 	});
 
 	return true;
 }
 
+GuildId_t GuildManager::AllocateGuildId()
+{
+	// Monotonic counter (audit-threading #12), same scheme as roles.
+	for (;;)
+	{
+		GuildId_t const id = m_NextGuildId;
+		m_NextGuildId = (m_NextGuildId == std::numeric_limits<GuildId_t>::max())
+			? 1 : static_cast<GuildId_t>(m_NextGuildId + 1);
+		if (id != INVALID_GUILD_ID && m_Guilds.find(id) == m_Guilds.end())
+			return id;
+	}
+}
+
 GuildId_t GuildManager::AddGuild(json const &data)
 {
 	Snowflake_t sfid;
-	if (!utils::TryGetJsonValue(data, sfid, "id"))
+	if (!utils::TryGetJsonString(data, "id", sfid)
+		|| !utils::IsValidSnowflake(sfid))
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"invalid JSON: expected \"id\" in \"{}\"", data.dump());
+			"invalid JSON: expected snowflake \"id\" in \"{}\"",
+			utils::DumpJsonForLog(data));
 		return INVALID_GUILD_ID;
 	}
 
-	auto const &guild = FindGuildById(sfid);
-	if (guild)
+	auto const &existing = FindGuildById(sfid);
+	if (existing)
 	{
 		// guild already exists
 		// we don't log an error here because this function can be called on
@@ -990,16 +1352,15 @@ GuildId_t GuildManager::AddGuild(json const &data)
 		return INVALID_GUILD_ID;
 	}
 
-	GuildId_t id = 1;
-	while (m_Guilds.find(id) != m_Guilds.end())
-		++id;
-
-	if (!m_Guilds.emplace(id, Guild_t(new Guild(id, data))).second)
+	GuildId_t const id = AllocateGuildId();
+	auto const inserted = m_Guilds.emplace(id, Guild_t(new Guild(id, data)));
+	if (!inserted.second || !inserted.first->second)
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
 			"can't create guild: duplicate key '{}'", id);
 		return INVALID_GUILD_ID;
 	}
+	m_GuildIndex[sfid] = id;
 
 	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully created guild with id '{}'", id);
 	return id;
@@ -1007,6 +1368,12 @@ GuildId_t GuildManager::AddGuild(json const &data)
 
 void GuildManager::DeleteGuild(Guild_t const &guild)
 {
+	if (!guild)
+		return;
+	auto const index_it = m_GuildIndex.find(guild->GetId());
+	if (index_it != m_GuildIndex.end()
+		&& index_it->second == guild->GetPawnId())
+		m_GuildIndex.erase(index_it);
 	m_Guilds.erase(guild->GetPawnId());
 }
 
@@ -1034,7 +1401,7 @@ Guild_t const &GuildManager::FindGuildByName(std::string const &name)
 	for (auto const &g : m_Guilds)
 	{
 		Guild_t const &guild = g.second;
-		if (guild->GetName().compare(name) == 0)
+		if (guild && guild->GetName() == name)
 			return guild;
 	}
 	return invalid_guild;
@@ -1043,11 +1410,23 @@ Guild_t const &GuildManager::FindGuildByName(std::string const &name)
 Guild_t const &GuildManager::FindGuildById(Snowflake_t const &sfid)
 {
 	static Guild_t invalid_guild;
+	auto const index_it = m_GuildIndex.find(sfid);
+	if (index_it != m_GuildIndex.end())
+	{
+		auto const it = m_Guilds.find(index_it->second);
+		if (it != m_Guilds.end() && it->second
+			&& it->second->GetId() == sfid)
+			return it->second;
+		m_GuildIndex.erase(index_it); // stale entry: self-heal below
+	}
 	for (auto const &g : m_Guilds)
 	{
 		Guild_t const &guild = g.second;
-		if (guild->GetId().compare(sfid) == 0)
+		if (guild && guild->GetId() == sfid)
+		{
+			m_GuildIndex[sfid] = g.first;
 			return guild;
+		}
 	}
 	return invalid_guild;
 }

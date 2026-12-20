@@ -17,7 +17,7 @@ static CommandInteractionOption_t InvalidCommandInteractionChildOption;
 
 struct CommandInteractionOption
 {
-	COMMAND_OPTION_TYPE m_Type;
+	COMMAND_OPTION_TYPE m_Type = COMMAND_OPTION_TYPE::OPTION_INVALID;
 	std::string m_Name;
 	std::string m_FullName;
 	std::string m_Value;
@@ -59,6 +59,10 @@ public:
 	}
 
 	CommandInteractionOption const * GetOption(std::size_t offset) const;
+	// False when the gateway payload lacked a usable id/token; such an
+	// interaction must not be handed to Pawn callbacks.
+	bool IsValid() const { return m_Valid; }
+	UserId_t GetUserID() const { return m_InteractionUser; }
 	nlohmann::json const& GetInteractionData() const { return m_InteractionJson; }
 
 	void SendEmbed(EmbedId_t embedid, const std::string message = "", std::vector<ActionRowId_t> const &rows = {}, bool ephemeral = false);
@@ -66,16 +70,22 @@ public:
 	void SendModal(ModalId_t modalid);
 
 private:
-	CommandInteractionId_t m_ID;
+	// Depth-capped worker for ParseOption (nested sub-command options
+	// come from the network; unbounded recursion is a stack risk).
+	void ParseOptionDepth(nlohmann::json const& option_json,
+		std::string const& guildid, std::string const& parent_path, int depth);
+
+	CommandInteractionId_t m_ID = INVALID_COMMAND_INTERACTION_ID;
 	Snowflake_t m_IDSnowflake;
 	Snowflake_t m_Token;
 	json m_InteractionJson;
-	ChannelId_t m_Channel;
-	GuildId_t m_Guild = 0;
-	UserId_t m_InteractionUser;
+	ChannelId_t m_Channel = INVALID_CHANNEL_ID;
+	GuildId_t m_Guild = INVALID_GUILD_ID;
+	UserId_t m_InteractionUser = INVALID_USER_ID;
 	std::vector<CommandInteractionOption_t> m_InteractionOptions;
 	std::vector<UserId_t> m_Mentions;
 	bool m_Responded = false;
+	bool m_Valid = false;
 };
 
 class CommandInteractionManager : public Singleton<CommandInteractionManager>
@@ -87,6 +97,8 @@ private:
 
 private:
 	std::map<CommandInteractionId_t, CommandInteraction_t> m_Interactions;
+	// Monotonic pawn ids (audit-threading #12), main thread only.
+	CommandInteractionId_t m_NextInteractionId = 1;
 public:
 	CommandInteraction_t const& FindCommandInteraction(CommandInteractionId_t interaction);
 	CommandInteractionId_t AddCommandInteraction(UserId_t user, nlohmann::json const& interaction_json);

@@ -910,6 +910,7 @@ void WebSocket::OnRead(std::uint64_t generation,
 						__WS_EVENT_MAP_PAIR(AUTO_MODERATION_RULE_DELETE),
 						__WS_EVENT_MAP_PAIR(AUTO_MODERATION_ACTION_EXECUTION),
 						__WS_EVENT_MAP_PAIR(INTERACTION_CREATE),
+					__WS_EVENT_MAP_PAIR(USER_UPDATE),
 					};
 #undef __WS_EVENT_MAP_PAIR
 
@@ -1386,7 +1387,7 @@ void WebSocket::UpdateStatus(std::string const &status,
 		{ "op", 3 },
 		{ "d", {
 			{ "since", nullptr },
-			{ "game", nullptr },
+			{ "activities", json::array() },
 			{ "status", status },
 			{ "afk", false },
 		} }
@@ -1394,10 +1395,12 @@ void WebSocket::UpdateStatus(std::string const &status,
 
 	if (!activity_name.empty())
 	{
-		payload.at("d").at("game") = {
-			{ "name", activity_name },
-			{ "type", 0 }
-		};
+		payload.at("d").at("activities") = json::array({
+			{
+				{ "name", activity_name },
+				{ "type", 0 }
+			}
+		});
 	}
 
 	std::string data = payload.dump();

@@ -8,6 +8,9 @@
 #include <atomic>
 #include <vector>
 #include <unordered_set>
+#include <unordered_map>
+#include <deque>
+#include <mutex>
 
 #include <json.hpp>
 
@@ -29,10 +32,10 @@ public:
 			OFFLINE = 4
 		};
 
-		UserId_t UserId;
+		UserId_t UserId = INVALID_USER_ID;
 		std::string Nickname;
 		std::vector<RoleId_t> Roles;
-		PresenceStatus Status;
+		PresenceStatus Status = PresenceStatus::INVALID;
 		ChannelId_t VoiceChannel = INVALID_CHANNEL_ID;
 
 
@@ -99,6 +102,11 @@ public:
 
 	inline void AddChannel(ChannelId_t id)
 	{
+		if (id == INVALID_CHANNEL_ID)
+			return;
+		for (auto const existing : m_Channels)
+			if (existing == id)
+				return;
 		m_Channels.push_back(id);
 	}
 	inline void RemoveChannel(ChannelId_t id)
@@ -115,6 +123,8 @@ public:
 
 	inline void AddMember(Member &&member)
 	{
+		if (member.UserId == INVALID_USER_ID)
+			return;
 		if (m_MembersSet.count(member.UserId) == 1)
 			return;
 		m_MembersSet.insert(member.UserId);
@@ -138,6 +148,11 @@ public:
 
 	inline void AddRole(RoleId_t id)
 	{
+		if (id == INVALID_ROLE_ID)
+			return;
+		for (auto const existing : m_Roles)
+			if (existing == id)
+				return;
 		m_Roles.push_back(id);
 	}
 	inline void RemoveRole(RoleId_t id)
@@ -189,11 +204,31 @@ private:
 	std::atomic<bool> m_IsInitialized{ false };
 
 	std::map<GuildId_t, Guild_t> m_Guilds; //PAWN guild-id to actual guild map
+	// Secondary index snowflake -> PAWN id for FindGuildById
+	// (audit-threading #15). Kept in sync by AddGuild/DeleteGuild;
+	// only touched on the main thread like m_Guilds.
+	std::unordered_map<Snowflake_t, GuildId_t> m_GuildIndex;
+	// Monotonic PAWN id source (audit-threading #12): ids are not
+	// reused until the counter wraps past the positive cell range.
+	GuildId_t m_NextGuildId = 1;
 	RoleId_t m_CreatedRoleId = INVALID_ROLE_ID;
+
+	std::atomic<bool> m_HandlersRegistered{ false };
+	// GUILD_CREATE payloads that arrived before initialization
+	// finished. The WebSocket thread only enqueues here (mutex);
+	// the cache mutation itself happens in
+	// DrainPendingGuildCreates() on the main thread (via
+	// PawnDispatcher, or via IsInitialized() while Load() blocks
+	// the main thread before ProcessTick starts).
+	std::deque<json> m_PendingGuildCreates;
+	std::mutex m_PendingMutex;
+	std::mutex m_DrainMutex;
 
 private:
 	GuildId_t AddGuild(json const &data);
 	void DeleteGuild(Guild_t const &guild);
+	void DrainPendingGuildCreates();
+	GuildId_t AllocateGuildId();
 
 public:
 	void Initialize();

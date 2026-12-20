@@ -155,6 +155,14 @@ if(UNIX)
 	
 	set_target_properties(discord-connector PROPERTIES
 		INSTALL_RPATH "$ORIGIN/..:$ORIGIN/")
+
+	# Export only the SA-MP plugin entry points (same list as plugin.def on
+	# Windows); statically linked OpenSSL/fmt symbols stay local, which
+	# shrinks the dynamic symbol table and avoids symbol interposition.
+	target_link_options(discord-connector PRIVATE
+		"LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+	set_property(TARGET discord-connector APPEND PROPERTY
+		LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 endif()
 
 # increase warning levels

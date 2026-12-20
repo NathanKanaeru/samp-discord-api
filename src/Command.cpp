@@ -10,6 +10,79 @@
 #include "User.hpp"
 #include "Role.hpp"
 
+#include <limits>
+#include <memory>
+
+
+// Threading model (audit-threading #2): the command/interaction/user
+// caches are only mutated on the main thread. Gateway handlers run on
+// the WebSocket thread and HTTP completions on the HTTP thread; both
+// validate/extract/parse there and Dispatch() the mutation + Pawn
+// callback to the main thread. No async lambda captures a raw `this`
+// or a Command*; singletons are re-fetched and objects re-found by
+// pawn id on the main thread, so a deleted command cannot be touched
+// by a late HTTP response.
+
+namespace
+{
+	// RAII slot for DCC_GetCurrentInteraction()-style access: restores
+	// the previous value instead of blindly resetting to INVALID, so
+	// nested callbacks cannot clobber each other (audit-threading #14).
+	struct CurrentInteractionSlot
+	{
+		CommandInteractionId_t m_Previous;
+		explicit CurrentInteractionSlot(CommandInteractionId_t id) :
+			m_Previous(CommandInteractionManager::Get()->m_CurrentInteractionID)
+		{
+			CommandInteractionManager::Get()->m_CurrentInteractionID = id;
+		}
+		~CurrentInteractionSlot()
+		{
+			CommandInteractionManager::Get()->m_CurrentInteractionID = m_Previous;
+		}
+		CurrentInteractionSlot(CurrentInteractionSlot const &) = delete;
+		CurrentInteractionSlot &operator=(CurrentInteractionSlot const &) = delete;
+	};
+
+	// State of the READY -> fetch application -> fetch commands chain.
+	// Only ever touched inside dispatched (main-thread) lambdas; HTTP
+	// callbacks merely parse and dispatch. Held by shared_ptr so the
+	// chain survives independently of any manager instance.
+	struct CommandInitState
+	{
+		json global_commands; // parsed array, once received
+		bool have_global = false;
+		int pending_guilds = 0;
+		bool finished = false;
+	};
+
+	void MaybeFinishCommandInit(std::shared_ptr<CommandInitState> const &state)
+	{
+		if (state->finished || !state->have_global || state->pending_guilds > 0)
+			return;
+		state->finished = true;
+
+		if (state->global_commands.is_array())
+		{
+			for (auto const &command : state->global_commands)
+				CommandManager::Get()->ParseCommandCreationData(
+					const_cast<json &>(command));
+		}
+		CommandManager::Get()->MarkInitialized();
+	}
+
+	// Extract the invoking user object from an interaction payload.
+	// Guild interactions carry member.user, DM interactions carry user.
+	bool ExtractInteractionUser(json const &data, json &user_json)
+	{
+		json member;
+		if (utils::TryGetJsonObject(data, "member", member)
+			&& utils::TryGetJsonObject(member, "user", user_json))
+			return true;
+		return utils::TryGetJsonObject(data, "user", user_json);
+	}
+}
+
 Command::Command(Snowflake_t const& id, std::string const& name, std::string const& description, GuildId_t guild) :
 	m_ID(id),
 	m_Name(name),
@@ -35,7 +108,8 @@ nlohmann::json Command::DumpToJson()
 		dump_json["options"] = json::array();
 		for (auto& option : m_Options)
 		{
-			DumpOptionToJson(option.second, dump_json);
+			if (option.second)
+				DumpOptionToJson(option.second, dump_json);
 		}
 	}
 	return dump_json;
@@ -43,27 +117,61 @@ nlohmann::json Command::DumpToJson()
 
 void Command::DumpOptionToJson(CommandOption_t& option, nlohmann::json& command_json)
 {
+	if (!option)
+		return;
+	if (!command_json.is_object())
+		return;
+	if (command_json.find("options") == command_json.end()
+		|| !command_json["options"].is_array())
+		command_json["options"] = json::array();
+
 	json option_json = json::object();
-	option_json["type"] = option->GetType();
+	option_json["type"] = static_cast<int>(option->GetType());
 	option_json["name"] = option->GetName();
 	option_json["description"] = option->GetDescription();
 	option_json["required"] = option->IsRequired();
-	
+
 	if (option->GetChildOptions().size())
 	{
 		option_json["options"] = json::array();
 		for (auto & options : option->GetChildOptions())
 		{
-			DumpOptionToJson(options.second, option_json);
+			if (options.second)
+				DumpOptionToJson(options.second, option_json);
 		}
 	}
 
-	command_json.at("options") += option_json;
+	command_json["options"].push_back(option_json);
 }
 
 void Command::HandleNewCreation()
 {
 	std::string api;
+	Snowflake_t const app_id = ThisBot::Get()->GetApplicationID();
+	if (app_id.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create command '{}': application id not known yet", m_Name);
+		return;
+	}
+
+	if (GetGuild() != INVALID_GUILD_ID)
+	{
+		Guild_t const &guild = GuildManager::Get()->FindGuild(GetGuild());
+		if (!guild || guild->GetId().empty())
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"can't create command '{}': guild {} not cached",
+				m_Name, GetGuild());
+			return;
+		}
+		api = fmt::format("/applications/{:s}/guilds/{:s}/commands", app_id, guild->GetId());
+	}
+	else
+	{
+		api = fmt::format("/applications/{:s}/commands", app_id);
+	}
+
 	auto data = DumpToJson();
 	std::string json_str;
 	if (!utils::TryDumpJson(data, json_str))
@@ -72,53 +180,48 @@ void Command::HandleNewCreation()
 		return;
 	}
 
-	if (GetGuild() != INVALID_GUILD_ID)
+	// Capture values, not `this`: the command may be deleted before
+	// Discord answers. It is re-found by pawn id on the main thread.
+	CommandId_t const pawn_id = m_PawnId;
+	std::string const name = m_Name;
+	GuildId_t const guild_id = m_Guild;
+	Network::Get()->Http().Post(api, json_str,
+		[pawn_id, name, guild_id](Http::Response r)
 	{
-		api = fmt::format("/applications/{:s}/guilds/{:s}/commands", ThisBot::Get()->GetApplicationID(), GuildManager::Get()->FindGuild(GetGuild())->GetId());
-	}
-	else
-	{
-		api = fmt::format("/applications/{:s}/commands", ThisBot::Get()->GetApplicationID());
-	}
-
-	Network::Get()->Http().Post(api, json_str, [this](Http::Response r)
-	{
-		if (r.status == 201)
+		// HTTP thread: parse + validate only.
+		Snowflake_t command_id;
+		bool const ok = (r.status / 100 == 2)
+			&& utils::TryGetJsonString(
+				utils::ParseJsonSafe(r.body), "id", command_id)
+			&& utils::IsValidSnowflake(command_id);
+		if (!ok)
 		{
-			Logger::Get()->Log(samplog_LogLevel::INFO, "successfully got a created response from discord for command '{:s}'", m_Name);
-			json response = json::parse(r.body);
-			m_ID = response.at("id").get<std::string>();
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"can't create command '{}': HTTP status {}", name, r.status);
+			return;
+		}
 
-			/*if (m_Permissions.size() && GetGuild() != INVALID_GUILD_ID) {
-				json permission;
-				std::string api = fmt::format("/applications/{:s}/guilds/{:s}/commands/{:s}/permissions", ThisBot::Get()->GetApplicationID(),
-					GuildManager::Get()->FindGuild(GetGuild())->GetId(), m_ID);
-
-				for (auto permissions : m_Permissions) {
-					
-					const Role_t& role = RoleManager::Get()->FindRole(permissions.first);
-					if (!role->IsValid()) {
-						continue;
-					}
-
-					json field_array = json::object(
-					{ 
-						{"id", role->GetId()},
-						{"type", 1 },
-						{"permission", permissions.second}
-					});
-					permission["permissions"] += field_array;
-				}
-
-				std::string json_str;
-				if (!utils::TryDumpJson(permission, json_str))
-				{
-					Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
-					return;
-				}
-				Logger::Get()->Log(samplog_LogLevel::ERROR, "{}", json_str);
-				Network::Get()->Http().Put(api, json_str);
-			}*/
+		if (!PawnDispatcher::Get()->Dispatch([pawn_id, name, guild_id, command_id]()
+		{
+			CommandId_t id = pawn_id;
+			if (id == INVALID_COMMAND_ID)
+				id = CommandManager::Get()->FindCommandIdByName(name, guild_id);
+			Command_t const &command = CommandManager::Get()->FindCommand(id);
+			if (!command)
+			{
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"created command '{}' ({}) no longer cached; dropping id",
+					name, command_id);
+				return;
+			}
+			command->SetId(command_id);
+			Logger::Get()->Log(samplog_LogLevel::INFO,
+				"successfully got a created response from discord for command '{:s}'",
+				name);
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"command creation dispatch dropped (dispatcher full/stopped)");
 		}
 	});
 }
@@ -130,247 +233,447 @@ void Command::SetCallback(std::string const& callback)
 
 void Command::DeleteFromDiscord()
 {
-	std::string delete_url = "";
-	if (GetGuild() != INVALID_GUILD_ID) {
-		auto const & guild = GuildManager::Get()->FindGuild(GetGuild());
-		if (guild) {
-			delete_url = fmt::format("/applications/{}/guilds/{}/commands/{}", ThisBot::Get()->GetApplicationID(), guild->GetId(), m_ID);
-		}
+	if (m_ID.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"can't delete command '{}' from Discord: no snowflake id yet", m_Name);
+		return;
 	}
-	else {
+
+	std::string delete_url;
+	if (GetGuild() != INVALID_GUILD_ID)
+	{
+		auto const & guild = GuildManager::Get()->FindGuild(GetGuild());
+		if (!guild || guild->GetId().empty())
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"can't delete command '{}' from Discord: guild {} not cached",
+				m_Name, GetGuild());
+			return;
+		}
+		delete_url = fmt::format("/applications/{}/guilds/{}/commands/{}", ThisBot::Get()->GetApplicationID(), guild->GetId(), m_ID);
+	}
+	else
+	{
 		delete_url = fmt::format("/applications/{}/commands/{}", ThisBot::Get()->GetApplicationID(), m_ID);
 	}
 	Network::Get()->Http().Delete(delete_url);
 }
 
 // Manager
+void CommandManager::MarkInitialized()
+{
+	m_Initialized.store(m_InitValue);
+}
+
 void CommandManager::Initialize()
 {
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [this](json const& data)
+	// The event map is a multimap with no unregister: registering
+	// twice would fire DCC_OnInteraction twice per interaction.
+	if (m_HandlersRegistered.exchange(true))
+		return;
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [](json const& data)
 	{
 		(void)data;
-		Network::Get()->Http().Get("/api/oauth2/applications/@me", [this](Http::Response r)
+		// Start the fetch chain on the main thread so every cache
+		// read/write below happens there.
+		if (!PawnDispatcher::Get()->Dispatch([]()
 		{
-			json response = json::parse(r.body);
-			ThisBot::Get()->SetApplicationID(response.at("id"));
-
-			Network::Get()->Http().Get(fmt::format("/applications/{:s}/commands", ThisBot::Get()->GetApplicationID()), [this](Http::Response commandr)
+			auto state = std::make_shared<CommandInitState>();
+			Network::Get()->Http().Get("/api/oauth2/applications/@me",
+				[state](Http::Response r)
 			{
-					if (commandr.status == 200)
+				Snowflake_t app_id;
+				bool const ok = (r.status / 100 == 2)
+					&& utils::TryGetJsonString(
+						utils::ParseJsonSafe(r.body), "id", app_id)
+					&& utils::IsValidSnowflake(app_id);
+				if (!ok)
+				{
+					Logger::Get()->Log(samplog_LogLevel::WARNING,
+						"can't fetch application id: HTTP status {}; "
+						"command cache stays empty", r.status);
+					// Do not hang initialization forever on failure.
+					PawnDispatcher::Get()->Dispatch([state]()
 					{
-						m_InitGuilds = GuildManager::Get()->GetGuilds().size();
-						for (auto & guild : GuildManager::Get()->GetGuilds())
+						state->have_global = true;
+						MaybeFinishCommandInit(state);
+					});
+					return;
+				}
+
+				PawnDispatcher::Get()->Dispatch([state, app_id]()
+				{
+					ThisBot::Get()->SetApplicationID(app_id);
+
+					std::vector<GuildId_t> const guilds =
+						GuildManager::Get()->GetGuilds();
+					state->pending_guilds = static_cast<int>(guilds.size());
+
+					for (GuildId_t const guild : guilds)
+					{
+						Guild_t const &guild_obj =
+							GuildManager::Get()->FindGuild(guild);
+						if (!guild_obj || guild_obj->GetId().empty())
 						{
-							Network::Get()->Http().Get(fmt::format("/applications/{:s}/guilds/{:s}/commands", ThisBot::Get()->GetApplicationID(), GuildManager::Get()->FindGuild(guild)->GetId()),
-								[this, guild, commandr](Http::Response guild_command)
-							{
-									if (guild_command.status == 200)
-									{
-										json commands = json::parse(guild_command.body);
-										for (auto & command : commands.items())
-										{
-											ParseCommandCreationData(command.value(), guild);
-										}
-									}
-									m_InitGuilds--;
-
-									if (!m_InitGuilds) {
-										json commands = json::parse(commandr.body);
-										for (auto& command : commands.items())
-										{
-											ParseCommandCreationData(command.value());
-										}
-										m_Initialized++;
-									}
-							});
-							if (!m_InitGuilds) {
-								json commands = json::parse(commandr.body);
-								for (auto& command : commands.items())
-								{
-									ParseCommandCreationData(command.value());
-								}
-								m_Initialized++;
-							}
+							state->pending_guilds--;
+							continue;
 						}
-
-						
+						Network::Get()->Http().Get(
+							fmt::format("/applications/{:s}/guilds/{:s}/commands",
+								app_id, guild_obj->GetId()),
+							[state, guild](Http::Response guild_command)
+						{
+							json commands = utils::ParseJsonSafe(guild_command.body);
+							bool const guild_ok =
+								(guild_command.status / 100 == 2)
+								&& commands.is_array();
+							if (!guild_ok)
+							{
+								Logger::Get()->Log(samplog_LogLevel::WARNING,
+									"can't fetch guild commands: HTTP status {}",
+									guild_command.status);
+								commands = json::array();
+							}
+							PawnDispatcher::Get()->Dispatch(
+								[state, guild, commands]()
+							{
+								for (auto const &command : commands)
+								{
+									CommandManager::Get()->ParseCommandCreationData(
+										const_cast<json &>(command), guild);
+								}
+								state->pending_guilds--;
+								MaybeFinishCommandInit(state);
+							});
+						});
 					}
-			});
-		}, false);
+
+					Network::Get()->Http().Get(
+						fmt::format("/applications/{:s}/commands", app_id),
+						[state](Http::Response commandr)
+					{
+						json commands = utils::ParseJsonSafe(commandr.body);
+						bool const global_ok = (commandr.status / 100 == 2)
+							&& commands.is_array();
+						if (!global_ok)
+						{
+							Logger::Get()->Log(samplog_LogLevel::WARNING,
+								"can't fetch global commands: HTTP status {}",
+								commandr.status);
+							commands = json::array();
+						}
+						PawnDispatcher::Get()->Dispatch([state, commands]()
+						{
+							state->global_commands = commands;
+							state->have_global = true;
+							MaybeFinishCommandInit(state);
+						});
+					});
+
+					MaybeFinishCommandInit(state);
+				});
+			}, false);
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"READY command-init dispatch dropped (dispatcher full/stopped)");
+		}
 	});
 
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::INTERACTION_CREATE, [this](const json& data)
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::INTERACTION_CREATE, [](const json& data)
 	{
-		int type = data.at("type").get<int>();
+		// WebSocket thread: validate + extract, then dispatch all
+		// cache mutation and the Pawn forward to the main thread.
+		std::int64_t type_value = 0;
+		Snowflake_t interaction_id;
+		std::string token;
+		if (!utils::TryGetJsonInt(data, "type", type_value)
+			|| !utils::TryGetJsonString(data, "id", interaction_id)
+			|| !utils::TryGetJsonString(data, "token", token))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"ignoring INTERACTION_CREATE with missing type/id/token");
+			return;
+		}
+		int const type = static_cast<int>(type_value);
+
 		if (type == 2 /*application command*/)
 		{
-			json my_awesome_json;
-			std::string json_str;
-
-			my_awesome_json["type"] = 5; // DeferredChannelMessageWithSource
-			if (!utils::TryDumpJson(my_awesome_json, json_str))
+			json data_obj;
+			std::string command_name;
+			json user_json;
+			if (!utils::TryGetJsonObject(data, "data", data_obj)
+				|| !utils::TryGetJsonString(data_obj, "name", command_name)
+				|| !ExtractInteractionUser(data, user_json))
 			{
-				Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"ignoring application command interaction with "
+					"missing data.name/user");
 				return;
 			}
 
-			Network::Get()->Http().Post(fmt::format("/interactions/{:s}/{:s}/callback", data.at("id").get<std::string>(), data.at("token").get<std::string>()), json_str);
-
-			UserId_t userid = 0;
-
-			std::string meh;
-			bool has_guild = utils::TryGetJsonValue(data, meh, "guild_id");
-			if (has_guild) {
-				userid = UserManager::Get()->AddUser(data["member"]["user"]);
-			}
-			else {
-				userid = UserManager::Get()->AddUser(data["user"]);
-			}
-
-			auto interactionid = CommandInteractionManager::Get()->AddCommandInteraction(userid, data);
-			PawnDispatcher::Get()->Dispatch([userid, interactionid, data]() mutable
+			// Deferred ack must go out immediately (3s deadline),
+			// before the main thread gets a tick.
+			std::string json_str;
+			if (utils::TryDumpJson(json{ { "type", 5 } }, json_str))
 			{
-				auto& interaction = CommandInteractionManager::Get()->FindCommandInteraction(interactionid);
-				auto& command = CommandManager::Get()->FindCommand(CommandManager::Get()->FindCommandIdByName(data.at("data").at("name").get<std::string>(), interaction->GetGuildID()));
-				if (interaction && command && userid)
+				Network::Get()->Http().Post(
+					fmt::format("/interactions/{:s}/{:s}/callback",
+						interaction_id, token), json_str);
+			}
+
+			if (!PawnDispatcher::Get()->Dispatch([data, user_json, command_name]()
+			{
+				UserId_t const userid = UserManager::Get()->AddUser(user_json);
+				CommandInteractionId_t const interactionid =
+					CommandInteractionManager::Get()->AddCommandInteraction(userid, data);
+				CommandInteraction_t const &interaction =
+					CommandInteractionManager::Get()->FindCommandInteraction(interactionid);
+				if (!interaction || !interaction->IsValid() || userid == INVALID_USER_ID)
 				{
-					// forward CallbackName(DCC_Interaction:interaction, DCC_User:user);	
-					CommandInteractionManager::Get()->m_CurrentInteractionID = interaction->GetPawnId();
-					pawn_cb::Error error;
-					pawn_cb::Callback::CallFirst(error, command->GetCallback().c_str(), interaction->GetPawnId(), userid);
-					CommandInteractionManager::Get()->m_CurrentInteractionID = INVALID_COMMAND_INTERACTION_ID;
+					if (interaction)
+						CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+					return;
 				}
-				CommandInteractionManager::Get()->DeleteCommandInteraction(interaction->GetPawnId());
-			});
+
+				CommandId_t const command_id = CommandManager::Get()
+					->FindCommandIdByName(command_name, interaction->GetGuildID());
+				Command_t const &command =
+					CommandManager::Get()->FindCommand(command_id);
+				if (command && !command->GetCallback().empty())
+				{
+					// forward CallbackName(DCC_Interaction:interaction, DCC_User:user);
+					CurrentInteractionSlot slot(interaction->GetPawnId());
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error,
+						command->GetCallback().c_str(),
+						interaction->GetPawnId(), userid);
+				}
+				else
+				{
+					Logger::Get()->Log(samplog_LogLevel::WARNING,
+						"no cached command/callback for interaction command '{}'",
+						command_name);
+				}
+				CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+			}))
+			{
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"interaction dispatch dropped (dispatcher full/stopped)");
+			}
 		}
 		else if (type == 3 /*message component*/ || type == 5 /*modal submit*/)
 		{
-			UserId_t userid = 0;
-			std::string meh;
-			bool has_guild = utils::TryGetJsonValue(data, meh, "guild_id");
-			if (has_guild) {
-				userid = UserManager::Get()->AddUser(data["member"]["user"]);
-			}
-			else {
-				userid = UserManager::Get()->AddUser(data["user"]);
-			}
-
-			auto interactionid = CommandInteractionManager::Get()->AddCommandInteraction(userid, data);
-			PawnDispatcher::Get()->Dispatch([userid, interactionid, data, type]() mutable
+			json data_obj;
+			std::string custom_id;
+			json user_json;
+			if (!utils::TryGetJsonObject(data, "data", data_obj)
+				|| !utils::TryGetJsonString(data_obj, "custom_id", custom_id)
+				|| !ExtractInteractionUser(data, user_json))
 			{
-				auto& interaction = CommandInteractionManager::Get()->FindCommandInteraction(interactionid);
-				if (interaction && userid)
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"ignoring component/modal interaction with "
+					"missing data.custom_id/user");
+				return;
+			}
+			std::int64_t component_type = 0;
+			utils::TryGetJsonInt(data_obj, "component_type", component_type);
+
+			if (!PawnDispatcher::Get()->Dispatch(
+				[data, user_json, custom_id, type, component_type]()
+			{
+				UserId_t const userid = UserManager::Get()->AddUser(user_json);
+				CommandInteractionId_t const interactionid =
+					CommandInteractionManager::Get()->AddCommandInteraction(userid, data);
+				CommandInteraction_t const &interaction =
+					CommandInteractionManager::Get()->FindCommandInteraction(interactionid);
+				if (!interaction || !interaction->IsValid() || userid == INVALID_USER_ID)
 				{
-					CommandInteractionManager::Get()->m_CurrentInteractionID = interaction->GetPawnId();
-					pawn_cb::Error error;
-
-					std::string custom_id = data.at("data").at("custom_id").get<std::string>();
-
-					if (type == 3)
-					{
-						int component_type = data.at("data").at("component_type").get<int>();
-						if (component_type == 2) // Button
-						{
-							// forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
-							pawn_cb::Callback::CallFirst(error, "DCC_OnInteraction", interaction->GetPawnId(), userid, type, custom_id.c_str());
-						}
-						else if (component_type >= 3 && component_type <= 8) // Select Menus
-						{
-							// For select menus, we might want a specific callback with values
-							// forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
-							pawn_cb::Callback::CallFirst(error, "DCC_OnInteraction", interaction->GetPawnId(), userid, type, custom_id.c_str());
-						}
-					}
-					else if (type == 5) // Modal Submit
-					{
-						// forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
-						pawn_cb::Callback::CallFirst(error, "DCC_OnInteraction", interaction->GetPawnId(), userid, type, custom_id.c_str());
-					}
-
-					CommandInteractionManager::Get()->m_CurrentInteractionID = INVALID_COMMAND_INTERACTION_ID;
+					if (interaction)
+						CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+					return;
 				}
-				CommandInteractionManager::Get()->DeleteCommandInteraction(interaction->GetPawnId());
-			});
+
+				// Buttons (2) and select menus (3-8) and modal submits
+				// all surface through the same forward, as before.
+				// forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
+				{
+					CurrentInteractionSlot slot(interaction->GetPawnId());
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error, "DCC_OnInteraction",
+						interaction->GetPawnId(), userid, type, custom_id.c_str());
+				}
+				(void)component_type;
+				CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+			}))
+			{
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"interaction dispatch dropped (dispatcher full/stopped)");
+			}
 		}
+		// Other interaction types (1 ping, 4 autocomplete, ...) are
+		// not surfaced to Pawn, as before.
 	});
 }
 
-void CommandManager::ParseOptionData(Command_t & command, nlohmann::json & option_json, CommandOption_t & parent_option)
+namespace
 {
-	CommandOption tmpoption;
-	tmpoption.SetType(static_cast<COMMAND_OPTION_TYPE>(option_json.at("type").get<int>()));
-	tmpoption.SetName(option_json.at("name"));
-	tmpoption.SetDescription(option_json.at("description"));
+	// Discord nests options at most sub-command-group > sub-command >
+	// leaf; cap recursion well above that so a hostile/buggy payload
+	// cannot exhaust the stack.
+	const int kMaxOptionDepth = 8;
 
-	if (option_json.find("required") != option_json.end())
+	void ParseOptionDataDepth(Command_t &command, json &option_json,
+		CommandOption_t &parent_option, int depth)
 	{
-		tmpoption.SetRequired(option_json.at("required").get<bool>());
-	}
-	
-	CommandOption_t option = std::unique_ptr<CommandOption>(new CommandOption(std::move(tmpoption)));
-	if (option_json.find("options") != option_json.end() && option_json.at("options").size())
-	{
-		for (const auto & option_ : option_json.at("options").items())
+		if (!command || depth > kMaxOptionDepth || !option_json.is_object())
+			return;
+
+		std::int64_t type_value = 0;
+		std::string name;
+		std::string description;
+		if (!utils::TryGetJsonInt(option_json, "type", type_value)
+			|| type_value < static_cast<std::int64_t>(COMMAND_OPTION_TYPE::OPTION_SUB_COMMAND)
+			|| type_value > static_cast<std::int64_t>(COMMAND_OPTION_TYPE::OPTION_ATTACHMENT)
+			|| !utils::TryGetJsonString(option_json, "name", name)
+			|| !utils::TryGetJsonString(option_json, "description", description))
 		{
-			ParseOptionData(command, option_.value(), option);
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"skipping command option with invalid type/name/description");
+			return;
 		}
-	}
 
-	if (parent_option)
-	{
-		parent_option->AddOption(option->GetName(), option);
+		CommandOption tmpoption;
+		tmpoption.SetType(static_cast<COMMAND_OPTION_TYPE>(type_value));
+		tmpoption.SetName(name);
+		tmpoption.SetDescription(description);
+
+		bool required = true;
+		if (utils::TryGetJsonBool(option_json, "required", required))
+			tmpoption.SetRequired(required);
+
+		CommandOption_t option = std::unique_ptr<CommandOption>(new CommandOption(std::move(tmpoption)));
+
+		json child_options;
+		if (utils::TryGetJsonArray(option_json, "options", child_options))
+		{
+			for (auto &child : child_options)
+				ParseOptionDataDepth(command, child, option, depth + 1);
+		}
+
+		if (parent_option)
+			parent_option->AddOption(option->GetName(), option);
+		else
+			command->AddOption(option->GetName(), option);
 	}
-	else
-	{
-		command->AddOption(option->GetName(), option);
-	}
+}
+
+void CommandManager::ParseOptionData(Command_t& command, nlohmann::json& option_json, CommandOption_t & parent_option)
+{
+	ParseOptionDataDepth(command, option_json, parent_option, 0);
 }
 
 void CommandManager::ParseCommandCreationData(nlohmann::json& command_json, GuildId_t guild)
 {
-	Logger::Get()->Log(samplog_LogLevel::DEBUG, "creating command from discord {} for guild {}", command_json.at("name"), guild);
-	
-	Command_t & command = AddCommandInternal(command_json.at("id"), command_json.at("name"), command_json.at("description"), guild);
-	if (command_json.find("options") != command_json.end())
+	Snowflake_t id;
+	std::string name;
+	std::string description;
+	if (!command_json.is_object()
+		|| !utils::TryGetJsonString(command_json, "id", id)
+		|| !utils::TryGetJsonString(command_json, "name", name)
+		|| !utils::TryGetJsonString(command_json, "description", description))
 	{
-		for (const auto & option : command_json.at("options").items())
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"skipping command with invalid id/name/description");
+		return;
+	}
+
+	Logger::Get()->Log(samplog_LogLevel::DEBUG, "creating command from discord {} for guild {}", name, guild);
+
+	Command_t & command = AddCommandInternal(id, name, description, guild);
+	if (!command)
+		return;
+
+	json options;
+	if (utils::TryGetJsonArray(command_json, "options", options))
+	{
+		for (auto &option : options)
+			ParseOptionData(command, option, InvalidCommandOption);
+	}
+}
+
+namespace
+{
+	// Next monotonic pawn id, wrapping to a free-id scan instead of
+	// overflowing signed cell (audit-threading #12).
+	template <typename Id_t, typename Map_t>
+	Id_t NextMonotonicId(Id_t &counter, Map_t const &map)
+	{
+		for (int attempt = 0; attempt < 2; ++attempt)
 		{
-			ParseOptionData(command, option.value(), InvalidCommandOption);
+			while (counter > 0
+				&& counter < std::numeric_limits<Id_t>::max())
+			{
+				Id_t const candidate = counter++;
+				if (map.find(candidate) == map.end())
+					return candidate;
+			}
+			counter = 1; // wrapped: reuse only ids that are free
 		}
+		return 0;
 	}
 }
 
 Command_t & CommandManager::AddCommandInternal(Snowflake_t const& snowflake, std::string const& name, std::string const& description, GuildId_t guild)
 {
-	CommandId_t id = 1;
-	while (m_Commands.find(id) != m_Commands.end())
-		++id;
 	static Command_t invalid_command;
-	if (!m_Commands.emplace(id, Command_t(new Command(snowflake, name, description, guild))).first->second)
+	CommandId_t const id = NextMonotonicId(m_NextCommandId, m_Commands);
+	if (id == INVALID_COMMAND_ID)
 	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create command: no free pawn id");
+		return invalid_command;
+	}
+
+	auto inserted = m_Commands.emplace(id,
+		Command_t(new Command(snowflake, name, description, guild)));
+	if (!inserted.second || !inserted.first->second)
+	{
+		m_Commands.erase(id);
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
 			"can't create command: duplicate key '{}'", id);
 		return invalid_command;
 	}
+	inserted.first->second->SetPawnId(id);
 
-	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully created command with id '{}'", id);
-	return m_Commands.find(id)->second;
+	Logger::Get()->Log(samplog_LogLevel::DEBUG, "successfully created command with id '{}'", id);
+	return inserted.first->second;
 }
 
 CommandId_t CommandManager::AddCommand(std::string const& name, std::string const & description)
 {
-	CommandId_t id = 1;
-	while (m_Commands.find(id) != m_Commands.end())
-		++id;
-
-	if (!m_Commands.emplace(id, Command_t(new Command("", name, description, INVALID_GUILD_ID))).first->second)
+	CommandId_t const id = NextMonotonicId(m_NextCommandId, m_Commands);
+	if (id == INVALID_COMMAND_ID)
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"can't create command: duplicate key '{}'", id);
-		return INVALID_USER_ID;
+			"can't create command: no free pawn id");
+		return INVALID_COMMAND_ID;
 	}
 
-	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully created command with id '{}'", id);
+	auto inserted = m_Commands.emplace(id,
+		Command_t(new Command("", name, description, INVALID_GUILD_ID)));
+	if (!inserted.second || !inserted.first->second)
+	{
+		m_Commands.erase(id);
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create command: duplicate key '{}'", id);
+		return INVALID_COMMAND_ID;
+	}
+	inserted.first->second->SetPawnId(id);
+
+	Logger::Get()->Log(samplog_LogLevel::DEBUG, "successfully created command with id '{}'", id);
 	return id;
 }
 
@@ -383,7 +686,7 @@ bool CommandManager::DeleteCommand(CommandId_t id)
 	}
 
 	m_Commands.erase(id);
-	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully deleted command with id '{}'", id);
+	Logger::Get()->Log(samplog_LogLevel::DEBUG, "successfully deleted command with id '{}'", id);
 	return true;
 }
 
@@ -391,7 +694,7 @@ Command_t const & CommandManager::FindCommand(CommandId_t id)
 {
 	static Command_t invalid_command;
 	auto it = m_Commands.find(id);
-	if (it == m_Commands.end())
+	if (it == m_Commands.end() || !it->second)
 		return invalid_command;
 	return it->second;
 }
@@ -400,7 +703,9 @@ CommandId_t const & CommandManager::FindCommandIdByName(std::string const& name,
 {
 	for (const auto& command : m_Commands)
 	{
-		if (name == command.second->GetName() && guild == command.second->GetGuild())
+		if (command.second
+			&& name == command.second->GetName()
+			&& guild == command.second->GetGuild())
 		{
 			return command.first;
 		}

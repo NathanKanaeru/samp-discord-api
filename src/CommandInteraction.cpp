@@ -14,164 +14,196 @@
 #include "Component.hpp"
 #include "Modal.hpp"
 #include <json.hpp>
+#include <limits>
 #include <regex>
 
+
+// Constructed and used on the main thread only (CommandManager
+// dispatches INTERACTION_CREATE there); every gateway field is
+// validated before use so a malformed payload yields an invalid
+// interaction instead of an exception or a null deref
+// (audit-threading #8/#9).
 namespace
 {
 	std::string GetInteractionOptionValue(const json& value)
 	{
 		if (value.is_string())
-		{
 			return value.get<std::string>();
-		}
 
-		return value.dump();
+		std::string dumped;
+		if (!utils::TryDumpJson(value, dumped))
+			return std::string();
+		return dumped;
 	}
+
+	const int kMaxOptionDepth = 8;
 }
 
 CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user, nlohmann::json const& interaction_json) :
-	m_InteractionUser(user),
-	m_InteractionJson(interaction_json)
+	m_ID(id),
+	m_InteractionJson(interaction_json),
+	m_InteractionUser(user)
 {
-	m_ID = id;
-	m_IDSnowflake = interaction_json.at("id").get<std::string>();
-	m_Token = interaction_json.at("token").get<std::string>();
-	
-	std::string dump;
-	utils::TryDumpJson(interaction_json, dump);
-
-	if (interaction_json.at("type").get<int>() == 2 /*application command*/)
+	std::int64_t type_value = 0;
+	if (!interaction_json.is_object()
+		|| !utils::TryGetJsonString(interaction_json, "id", m_IDSnowflake)
+		|| !utils::TryGetJsonString(interaction_json, "token", m_Token)
+		|| !utils::TryGetJsonInt(interaction_json, "type", type_value))
 	{
-		m_Responded = true;
-		std::string name = interaction_json.at("data").at("name").get<std::string>();
-		
-		std::string guild_str = "";
-		bool has_guild = utils::TryGetJsonValue(interaction_json.at("data"), guild_str, "guild_id");
-		if (has_guild )
-		{
-			
-			auto & guild = GuildManager::Get()->FindGuildById(guild_str);
-			auto & command = CommandManager::Get()->FindCommand(CommandManager::Get()->FindCommandIdByName(name, guild->GetPawnId()));
-			if (!guild || command->GetGuild() != guild->GetPawnId())
-			{
-				Logger::Get()->Log(samplog_LogLevel::WARNING, "recieved a command interaction for command {} (guild {}) but the callee guild doesn't match", name, guild_str);
-				return;
-			}
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"ignoring interaction with missing id/token/type");
+		return;
+	}
+	m_Valid = true;
+	int const type = static_cast<int>(type_value);
 
+	// guild_id lives at the top level of the interaction object
+	// (older code looked inside "data", where Discord does not put
+	// it, so guild commands never matched their guild). Fall back to
+	// data.guild_id for robustness.
+	std::string guild_str;
+	if (!utils::TryGetJsonString(interaction_json, "guild_id", guild_str))
+	{
+		json data_obj;
+		if (utils::TryGetJsonObject(interaction_json, "data", data_obj))
+			utils::TryGetJsonString(data_obj, "guild_id", guild_str);
+	}
+	if (!guild_str.empty())
+	{
+		Guild_t const &guild = GuildManager::Get()->FindGuildById(guild_str);
+		if (guild)
 			m_Guild = guild->GetPawnId();
-		}
-		else
+	}
+
+	if (type == 2 /*application command*/)
+	{
+		m_Responded = true; // deferred ack already sent by CommandManager
+
+		json data_obj;
+		std::string name;
+		if (utils::TryGetJsonObject(interaction_json, "data", data_obj)
+			&& utils::TryGetJsonString(data_obj, "name", name))
 		{
-			auto& command = CommandManager::Get()->FindCommand(CommandManager::Get()->FindCommandIdByName(name));
+			CommandId_t const command_id = CommandManager::Get()
+				->FindCommandIdByName(name, m_Guild);
+			Command_t const &command =
+				CommandManager::Get()->FindCommand(command_id);
 			if (!command)
 			{
-				Logger::Get()->Log(samplog_LogLevel::WARNING, "recieved a command interaction for command {} but no command exists", name);
-				return;
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"received a command interaction for command {} (guild {}) "
+					"but no such command is cached", name, guild_str);
 			}
 		}
-		ParseOptions(interaction_json, m_Guild != INVALID_GUILD_ID ? guild_str : "");
-	}
-	else
-	{
-		std::string guild_str = "";
-		if (utils::TryGetJsonValue(interaction_json, guild_str, "guild_id"))
-		{
-			auto& guild = GuildManager::Get()->FindGuildById(guild_str);
-			if (guild)
-				m_Guild = guild->GetPawnId();
-		}
+		ParseOptions(interaction_json, guild_str);
 	}
 
-	std::string channel_str = interaction_json.at("channel_id").get<std::string>();
-	Channel_t const & channel = ChannelManager::Get()->FindChannelById(channel_str);
-	if (!channel && m_Guild == INVALID_GUILD_ID)
+	std::string channel_str;
+	if (utils::TryGetJsonString(interaction_json, "channel_id", channel_str)
+		&& !channel_str.empty())
 	{
-		ChannelId_t cid = ChannelManager::Get()->AddDMChannel(interaction_json);
-		m_Channel = ChannelManager::Get()->FindChannel(cid)->GetPawnId();
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannelById(channel_str);
+		if (channel)
+		{
+			m_Channel = channel->GetPawnId();
+		}
+		else if (m_Guild == INVALID_GUILD_ID)
+		{
+			ChannelId_t const cid =
+				ChannelManager::Get()->AddDMChannel(interaction_json);
+			Channel_t const &dm_channel =
+				ChannelManager::Get()->FindChannel(cid);
+			if (dm_channel)
+				m_Channel = dm_channel->GetPawnId();
+		}
 	}
-	else
-	{
-		m_Channel = channel ? channel->GetPawnId() : INVALID_CHANNEL_ID;
-	}
-	m_InteractionUser = user;
 }
 
 void CommandInteraction::ParseOptions(nlohmann::json const& interaction_json, std::string const & guildid)
 {
-	auto data_it = interaction_json.find("data");
-	if (data_it == interaction_json.end())
-	{
+	json data_obj;
+	if (!utils::TryGetJsonObject(interaction_json, "data", data_obj))
 		return;
-	}
 
-	auto options_it = data_it->find("options");
-	if (options_it == data_it->end() || !options_it->is_array())
-	{
+	json options;
+	if (!utils::TryGetJsonArray(data_obj, "options", options))
 		return;
-	}
 
-	for (const auto& option_json : *options_it)
-	{
+	for (auto const &option_json : options)
 		ParseOption(option_json, guildid);
-	}
 }
 
 void CommandInteraction::ParseOption(nlohmann::json const& option_json, std::string const& guildid, std::string const& parent_path)
 {
+	ParseOptionDepth(option_json, guildid, parent_path, 0);
+}
+
+void CommandInteraction::ParseOptionDepth(nlohmann::json const& option_json, std::string const& guildid, std::string const& parent_path, int depth)
+{
+	if (depth > kMaxOptionDepth || !option_json.is_object())
+		return;
+
+	std::int64_t type_value = 0;
+	std::string name;
+	if (!utils::TryGetJsonInt(option_json, "type", type_value)
+		|| type_value < static_cast<std::int64_t>(COMMAND_OPTION_TYPE::OPTION_SUB_COMMAND)
+		|| type_value > static_cast<std::int64_t>(COMMAND_OPTION_TYPE::OPTION_ATTACHMENT)
+		|| !utils::TryGetJsonString(option_json, "name", name))
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"skipping interaction option with invalid type/name");
+		return;
+	}
+
 	CommandInteractionOption tmpoption;
-	tmpoption.m_Type = static_cast<COMMAND_OPTION_TYPE>(option_json.at("type").get<int>());
-	tmpoption.m_Name = option_json.at("name").get<std::string>();
+	tmpoption.m_Type = static_cast<COMMAND_OPTION_TYPE>(type_value);
+	tmpoption.m_Name = name;
 	tmpoption.m_FullName = parent_path.empty() ? tmpoption.m_Name : fmt::format("{}.{:s}", parent_path, tmpoption.m_Name);
 
-	auto value_it = option_json.find("value");
-	if (value_it != option_json.end())
-	{
-		tmpoption.m_Value = GetInteractionOptionValue(*value_it);
-	}
+	json const *value = utils::FindJsonValue(option_json, "value");
+	if (value != nullptr)
+		tmpoption.m_Value = GetInteractionOptionValue(*value);
 
 	if (tmpoption.m_Type == COMMAND_OPTION_TYPE::OPTION_STRING && !tmpoption.m_Value.empty() && !guildid.empty())
 	{
-		std::regex mentions("<@!\\s*(\\d+)\\s*>");
+		static const std::regex mentions("<@!\\s*(\\d+)\\s*>");
 		auto mentions_begin = std::sregex_iterator(tmpoption.m_Value.begin(), tmpoption.m_Value.end(), mentions);
 		auto mentions_end = std::sregex_iterator();
 
 		for (std::sregex_iterator i = mentions_begin; i != mentions_end; ++i)
 		{
 			std::string match = (*i)[1].str();
-			const User_t & user = UserManager::Get()->FindUserById(match);
+			User_t const &user = UserManager::Get()->FindUserById(match);
 			if (user && user->IsValid())
-			{
 				m_Mentions.push_back(user->GetPawnId());
-			}
 		}
 	}
 
+	std::string const full_name = tmpoption.m_FullName;
 	CommandInteractionOption_t option = std::unique_ptr<CommandInteractionOption>(new CommandInteractionOption(std::move(tmpoption)));
 	AddInteractionOption(option);
 
-	auto child_options_it = option_json.find("options");
-	if (child_options_it != option_json.end() && child_options_it->is_array())
+	json child_options;
+	if (utils::TryGetJsonArray(option_json, "options", child_options))
 	{
-		for (const auto& child_option : *child_options_it)
-		{
-			ParseOption(child_option, guildid, m_InteractionOptions.back()->m_FullName);
-		}
+		for (auto const &child_option : child_options)
+			ParseOptionDepth(child_option, guildid, full_name, depth + 1);
 	}
 }
 
 void CommandInteraction::AddInteractionOption(CommandInteractionOption_t & option)
 {
-	m_InteractionOptions.push_back(std::move(option));
+	if (option)
+		m_InteractionOptions.push_back(std::move(option));
 }
 
 CommandInteractionOption const * CommandInteraction::GetOption(std::size_t offset) const
 {
 	if (offset >= m_InteractionOptions.size())
-	{
 		return nullptr;
-	}
 
-	return m_InteractionOptions.at(offset).get();
+	return m_InteractionOptions[offset].get();
 }
 
 std::string CommandInteraction::GetContent() const
@@ -179,36 +211,51 @@ std::string CommandInteraction::GetContent() const
 	for (const auto& option : m_InteractionOptions)
 	{
 		if (option && !option->m_Value.empty())
-		{
 			return option->m_Value;
-		}
 	}
 
 	for (const auto& option : m_InteractionOptions)
 	{
 		if (option)
-		{
 			return option->m_FullName;
-		}
 	}
 
 	return "";
 }
 
+namespace
+{
+	bool DumpOrLog(json const &payload, std::string &json_str)
+	{
+		if (!utils::TryDumpJson(payload, json_str))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"can't serialize JSON: {}", json_str);
+			return false;
+		}
+		return true;
+	}
+}
+
 void CommandInteraction::SendEmbed(EmbedId_t embedid, const std::string message, std::vector<ActionRowId_t> const &rows, bool ephemeral)
 {
+	if (!m_Valid)
+		return;
 	auto& embed = EmbedManager::Get()->FindEmbed(embedid);
+	if (!embed)
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"can't send interaction embed: embed {} not cached", embedid);
+		return;
+	}
+
 	json data = {
 		{ "embeds", {
 			json::object()
 		}}
 	};
 	if (!message.empty())
-	{
 		data["content"] = message;
-	}
-
-	// Add fields (if any).
 
 	data["embeds"][0] = json::object({
 			{ "title", embed->GetTitle() },
@@ -223,16 +270,12 @@ void CommandInteraction::SendEmbed(EmbedId_t embedid, const std::string message,
 			{ "thumbnail", json::object() },
 			{ "image", json::object() }
 		});
-	
+
 	if (!embed->GetThumbnailUrl().empty())
-	{
 		data["embeds"][0]["thumbnail"]["url"] = embed->GetThumbnailUrl();
-	}
 
 	if (!embed->GetImageUrl().empty())
-	{
 		data["embeds"][0]["image"]["url"] = embed->GetImageUrl();
-	}
 
 	if (embed->GetFields().size())
 	{
@@ -271,8 +314,8 @@ void CommandInteraction::SendEmbed(EmbedId_t embedid, const std::string message,
 		};
 
 		std::string json_str;
-		if (!utils::TryDumpJson(payload, json_str))
-			Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+		if (!DumpOrLog(payload, json_str))
+			return;
 
 		Network::Get()->Http().Post(fmt::format("/interactions/{:s}/{:s}/callback", m_IDSnowflake, m_Token), json_str);
 		m_Responded = true;
@@ -283,8 +326,8 @@ void CommandInteraction::SendEmbed(EmbedId_t embedid, const std::string message,
 			data["flags"] = 64; // EPHEMERAL
 
 		std::string json_str;
-		if (!utils::TryDumpJson(data, json_str))
-			Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+		if (!DumpOrLog(data, json_str))
+			return;
 
 		/*/webhooks/{application.id}/{interaction.token}/messages/@original*/
 		Network::Get()->Http().Patch(fmt::format("/webhooks/{:s}/{:s}/messages/@original", ThisBot::Get()->GetApplicationID(), m_Token), json_str);
@@ -293,11 +336,12 @@ void CommandInteraction::SendEmbed(EmbedId_t embedid, const std::string message,
 
 void CommandInteraction::SendInteractionMessage(const std::string message, std::vector<ActionRowId_t> const &rows, bool ephemeral)
 {
+	if (!m_Valid)
+		return;
+
 	json data_content = json::object();
 	if (!message.empty())
-	{
 		data_content["content"] = message;
-	}
 
 	if (!rows.empty())
 	{
@@ -322,8 +366,8 @@ void CommandInteraction::SendInteractionMessage(const std::string message, std::
 		};
 
 		std::string json_str;
-		if (!utils::TryDumpJson(data, json_str))
-			Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+		if (!DumpOrLog(data, json_str))
+			return;
 
 		Network::Get()->Http().Post(fmt::format("/interactions/{:s}/{:s}/callback", m_IDSnowflake, m_Token), json_str);
 		m_Responded = true;
@@ -334,8 +378,8 @@ void CommandInteraction::SendInteractionMessage(const std::string message, std::
 			data_content["flags"] = 64; // EPHEMERAL
 
 		std::string json_str;
-		if (!utils::TryDumpJson(data_content, json_str))
-			Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+		if (!DumpOrLog(data_content, json_str))
+			return;
 
 		/*/webhooks/{application.id}/{interaction.token}/messages/@original*/
 		Network::Get()->Http().Patch(fmt::format("/webhooks/{:s}/{:s}/messages/@original", ThisBot::Get()->GetApplicationID(), m_Token), json_str);
@@ -344,6 +388,8 @@ void CommandInteraction::SendInteractionMessage(const std::string message, std::
 
 void CommandInteraction::SendModal(ModalId_t modalid)
 {
+	if (!m_Valid)
+		return;
 	if (m_Responded)
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR, "Cannot send modal: Interaction has already been responded to.");
@@ -360,8 +406,8 @@ void CommandInteraction::SendModal(ModalId_t modalid)
 	};
 
 	std::string json_str;
-	if (!utils::TryDumpJson(data, json_str))
-		Logger::Get()->Log(samplog_LogLevel::ERROR, "can't serialize JSON: {}", json_str);
+	if (!DumpOrLog(data, json_str))
+		return;
 
 	// Modals must be a primary response to the interaction.
 	Network::Get()->Http().Post(fmt::format("/interactions/{:s}/{:s}/callback", m_IDSnowflake, m_Token), json_str);
@@ -372,25 +418,49 @@ CommandInteraction_t const & CommandInteractionManager::FindCommandInteraction(C
 {
 	static CommandInteraction_t invalid_command_interaction;
 	auto it = m_Interactions.find(interaction);
-	if (it == m_Interactions.end())
+	if (it == m_Interactions.end() || !it->second)
 		return invalid_command_interaction;
 	return it->second;
 }
 
 CommandInteractionId_t CommandInteractionManager::AddCommandInteraction(UserId_t user, nlohmann::json const& interaction_json)
 {
-	CommandInteractionId_t id = 1;
-	while (m_Interactions.find(id) != m_Interactions.end())
-		++id;
-
-	if (!m_Interactions.emplace(id, CommandInteraction_t(new CommandInteraction(id, user, interaction_json))).first->second)
+	// Monotonic id, wrapping to a free-id scan instead of overflowing
+	// signed cell (audit-threading #12).
+	CommandInteractionId_t id = INVALID_COMMAND_INTERACTION_ID;
+	for (int attempt = 0; attempt < 2 && id == INVALID_COMMAND_INTERACTION_ID; ++attempt)
+	{
+		while (m_NextInteractionId > 0
+			&& m_NextInteractionId < std::numeric_limits<CommandInteractionId_t>::max())
+		{
+			CommandInteractionId_t const candidate = m_NextInteractionId++;
+			if (m_Interactions.find(candidate) == m_Interactions.end())
+			{
+				id = candidate;
+				break;
+			}
+		}
+		if (id == INVALID_COMMAND_INTERACTION_ID)
+			m_NextInteractionId = 1;
+	}
+	if (id == INVALID_COMMAND_INTERACTION_ID)
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"can't create command interaction: duplicate key '{}'", id);
-		return INVALID_USER_ID;
+			"can't create command interaction: no free pawn id");
+		return INVALID_COMMAND_INTERACTION_ID;
 	}
 
-	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully created command interaction with id '{}'", id);
+	auto inserted = m_Interactions.emplace(id,
+		CommandInteraction_t(new CommandInteraction(id, user, interaction_json)));
+	if (!inserted.second || !inserted.first->second)
+	{
+		m_Interactions.erase(id);
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create command interaction: duplicate key '{}'", id);
+		return INVALID_COMMAND_INTERACTION_ID;
+	}
+
+	Logger::Get()->Log(samplog_LogLevel::DEBUG, "successfully created command interaction with id '{}'", id);
 	return id;
 }
 
@@ -403,6 +473,6 @@ bool CommandInteractionManager::DeleteCommandInteraction(CommandInteractionId_t 
 	}
 
 	m_Interactions.erase(interaction);
-	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully deleted command interaction with id '{}'", interaction);
+	Logger::Get()->Log(samplog_LogLevel::DEBUG, "successfully deleted command interaction with id '{}'", interaction);
 	return true;
 }

@@ -5,6 +5,10 @@
 
 #include <string>
 #include <atomic>
+#include <cstddef>
+#include <list>
+#include <map>
+#include <unordered_map>
 
 #include <json.hpp>
 
@@ -83,7 +87,28 @@ private:
 	const unsigned int m_InitValue = 1;
 	std::atomic<unsigned int> m_Initialized{ 0 };
 
-	std::map<UserId_t, User_t> m_Users; //PAWN user-id to actual channel map
+	// Soft cap on cached users (audit-threading #11): beyond this the
+	// least-recently-used non-bot users are evicted. Guild member lists
+	// keep only the pawn id, so an evicted member simply looks like an
+	// unknown user to the natives (they already handle INVALID_USER_ID)
+	// and is re-added on the next event that carries the user object.
+	static const std::size_t kMaxCachedUsers = 50000;
+
+	std::map<UserId_t, User_t> m_Users; //PAWN user-id to user map
+	// Snowflake -> pawn id index so FindUserById is O(1) instead of a
+	// linear string-compare scan over every cached user (#15).
+	std::unordered_map<Snowflake_t, UserId_t> m_UsersBySnowflake;
+	// LRU order, front = most recently used. Only touched on the main
+	// thread together with the caches above (see User.cpp threading note).
+	std::list<UserId_t> m_LruOrder;
+	std::unordered_map<UserId_t, std::list<UserId_t>::iterator> m_LruPos;
+	// Monotonic pawn ids (#12): never reuse a freed id until wrap, so a
+	// stale id held by a gamemode cannot silently point at another user.
+	UserId_t m_NextUserId = 1;
+	std::atomic<bool> m_HandlersRegistered{ false };
+
+	void TouchUser(UserId_t id);
+	void EvictOverflow(UserId_t protected_id);
 
 
 public:

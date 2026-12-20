@@ -17,13 +17,13 @@ Disusun 21 Desember 2026 dari kode repo `NathanKanaeru/samp-discord-api` (HEAD a
 | Bagian | Total | ADA | PARSIAL | BELUM | N/A | Cakupan |
 |---|---:|---:|---:|---:|---:|---:|
 | REST endpoint | 253 | 13 | 33 | 191 | 16 | 12,4% |
-| Gateway dispatch event | 79 | 13 | 10 | 56 | 0 | 22,8% |
+| Gateway dispatch event | 79 | 14 | 10 | 55 | 0 | 24,1% |
 | Gateway send event | 8 | 1 | 4 | 3 | 0 | 37,5% |
 | Gateway receive opcode (non-dispatch) | 4 | 3 | 1 | 0 | 0 | 87,5% |
-| Gateway intent | 21 | 17 | 4 | 0 | 0 | 90,5% |
-| **Total** | **365** | **47** | **52** | **250** | **16** | **20.9%** |
+| Gateway intent | 21 | 21 | 0 | 0 | 0 | 100% |
+| **Total** | **365** | **52** | **48** | **249** | **16** | **21,8%** |
 
-Jadi dari 365 item terenumerasi, 16 N/A, tersisa 349 item yang menjadi target: 47 ADA, 52 PARSIAL, 250 BELUM. Cakupan awal **20.9%** dengan bobot PARSIAL setengah, atau **13.5%** bila hanya ADA penuh yang dihitung.
+Jadi dari 365 item terenumerasi, 16 N/A, tersisa 349 item yang menjadi target: 52 ADA, 48 PARSIAL, 249 BELUM. Cakupan **21,8%** dengan bobot PARSIAL setengah, atau **14,9%** bila hanya ADA penuh yang dihitung. (Baseline awal 20,9%: 47/52/250; naik sesudah gelombang kestabilan 1-2 mengaktifkan USER_UPDATE dan intent penuh.)
 
 Angka ini akan berubah bila Discord menambah endpoint/event/intent; ledger ini adalah potret per 21 Desember 2026, termasuk endpoint yang relatif baru seperti computed permissions, invite target-users, application identities, lobby, `CHANNEL_INFO`, dan voice channel status/start-time update.
 
@@ -70,7 +70,7 @@ Dari 145 deklarasi `native` di `discord-connector.inc.in`, 143 terdaftar di `nat
 - `forward DCC_OnGuildRoleUpdate(DCC_Guild:guild, DCC_Role:role);`
 - `forward DCC_OnGuildRoleDelete(DCC_Guild:guild, DCC_Role:role);`
 
-Catatan kejujuran inventaris: `DCC_OnUserUpdate` terdeklarasi tetapi saat ini tidak pernah terpicu — handler `USER_UPDATE` di `src/User.cpp` dikomentari dan `USER_UPDATE` tidak ada di map event `src/WebSocket.cpp`. `DCC_OnGuildMemberUpdate` terpicu dari dua sumber: `GUILD_MEMBER_UPDATE` dan `PRESENCE_UPDATE`. `DCC_OnMessageReaction` menampung empat dispatch reaksi lewat enum `DCC_MessageReactionType`, tetapi hanya untuk pesan ter-cache.
+Catatan inventaris: `DCC_OnUserUpdate` aktif sejak gelombang kestabilan 2 (handler + map event); belum terverifikasi bot live. `DCC_OnGuildMemberUpdate` terpicu dari dua sumber: `GUILD_MEMBER_UPDATE` dan `PRESENCE_UPDATE`. `DCC_OnMessageReaction` menampung empat dispatch reaksi lewat enum `DCC_MessageReactionType`, tetapi hanya untuk pesan ter-cache.
 
 ### Enum dan konstanta di .inc
 
@@ -505,7 +505,7 @@ Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
 | `SUBSCRIPTION_UPDATE` | BELUM | Tidak ada di enum/map |
 | `SUBSCRIPTION_DELETE` | BELUM | Tidak ada di enum/map |
 | `TYPING_START` | BELUM | Ada di enum dan map, tanpa handler |
-| `USER_UPDATE` | BELUM | Forward DCC_OnUserUpdate ada di .inc, tetapi handler di User.cpp dikomentari dan USER_UPDATE tidak ada di map WebSocket.cpp, jadi tidak pernah terpicu |
+| `USER_UPDATE` | ADA | `DCC_OnUserUpdate`; handler aktif + terdaftar di map WebSocket sejak gelombang kestabilan 2 (belum uji live) |
 | `VOICE_CHANNEL_EFFECT_SEND` | BELUM | Tidak ada di enum/map |
 | `VOICE_CHANNEL_STATUS_UPDATE` | BELUM | Tidak ada di enum/map |
 | `VOICE_CHANNEL_START_TIME_UPDATE` | BELUM | Tidak ada di enum/map |
@@ -537,7 +537,7 @@ Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
 
 ## Tabel gateway intent
 
-Total 21 intent: 17 termasuk default, 4 hanya lewat angka manual. Nilai bit dan status privileged mengikuti dokumentasi gateway Discord.
+Total 21 intent: semua termasuk default ALL_INTENTS 53608447, konstanta bernama DCC_INTENT_* tersedia di .inc; mask kustom tetap bisa lewat DCC_BOT_INTENTS/discord_bot_intents. Nilai bit dan status privileged mengikuti dokumentasi gateway Discord.
 
 | Intent | Bit | Nilai | Privileged | Status | Catatan |
 |---|---:|---:|---|---|---|
@@ -558,10 +558,10 @@ Total 21 intent: 17 termasuk default, 4 hanya lewat angka manual. Nilai bit dan 
 | `DIRECT_MESSAGE_TYPING` | 1<<14 | 16384 | - | ADA | Termasuk default |
 | `MESSAGE_CONTENT` | 1<<15 | 32768 | privileged | ADA | Termasuk default; harus diaktifkan di Developer Portal, bukan event melainkan akses field content/embeds/attachments/components/poll |
 | `GUILD_SCHEDULED_EVENTS` | 1<<16 | 65536 | - | ADA | Termasuk default |
-| `AUTO_MODERATION_CONFIGURATION` | 1<<20 | 1048576 | - | PARSIAL | Tidak termasuk default 131071; hanya bisa lewat angka manual DCC_BOT_INTENTS atau discord_bot_intents, tanpa konstanta bernama di .inc |
-| `AUTO_MODERATION_EXECUTION` | 1<<21 | 2097152 | - | PARSIAL | Tidak termasuk default; hanya angka manual, tanpa konstanta bernama |
-| `GUILD_MESSAGE_POLLS` | 1<<24 | 16777216 | - | PARSIAL | Tidak termasuk default; hanya angka manual, tanpa konstanta bernama |
-| `DIRECT_MESSAGE_POLLS` | 1<<25 | 33554432 | - | PARSIAL | Tidak termasuk default; hanya angka manual, tanpa konstanta bernama |
+| `AUTO_MODERATION_CONFIGURATION` | 1<<20 | 1048576 | - | ADA | Termasuk default ALL_INTENTS 53608447 + konstanta DCC_INTENT_* di .inc |
+| `AUTO_MODERATION_EXECUTION` | 1<<21 | 2097152 | - | ADA | Termasuk default ALL_INTENTS 53608447 + konstanta DCC_INTENT_* di .inc |
+| `GUILD_MESSAGE_POLLS` | 1<<24 | 16777216 | - | ADA | Termasuk default ALL_INTENTS 53608447 + konstanta DCC_INTENT_* di .inc |
+| `DIRECT_MESSAGE_POLLS` | 1<<25 | 33554432 | - | ADA | Termasuk default ALL_INTENTS 53608447 + konstanta DCC_INTENT_* di .inc |
 
 ## Kesenjangan field-level dan permukaan non-endpoint (tidak dihitung terpisah)
 

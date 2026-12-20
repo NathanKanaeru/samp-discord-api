@@ -19,6 +19,8 @@
 #include <fmt/printf.h>
 #include <unordered_map>
 #include <functional>
+#include <atomic>
+#include <exception>
 
 #ifdef ERROR
 #undef ERROR
@@ -36,10 +38,102 @@ namespace
 		g_PendingCommandOptionIndex.clear();
 		g_NextCommandOptionId = 1;
 	}
+
+	// Sampled logging for guard failures: a gamemode calling a native
+	// wrongly in a timer must not flood the log. First 4, then 1 in 256
+	// (same policy as PawnDispatcher).
+	bool ShouldLogSampled(std::atomic<unsigned long long> &counter)
+	{
+		unsigned long long const n = counter.fetch_add(1) + 1;
+		return n <= 4 || n % 256 == 0;
+	}
+
+	// Destination sizes come from Pawn as signed cells but amx_SetCppString
+	// takes size_t: a negative max_size would become a huge bound and the
+	// string write would overrun the destination array in AMX memory.
+	// Clamp every array-out size argument through here (audit #17).
+	cell ClampDestSize(cell size)
+	{
+		return size < 0 ? 0 : size;
+	}
+}
+
+namespace NativeGuard
+{
+	bool CheckParams(const char *native_name, int min_params, cell *params)
+	{
+		static std::atomic<unsigned long long> s_Failures{0};
+		if (params != nullptr
+			&& params[0] >= static_cast<cell>(min_params * sizeof(cell)))
+			return true;
+
+		if (ShouldLogSampled(s_Failures))
+		{
+			try
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"{}: called with {} argument(s), expected at least {} "
+					"(include/plugin version mismatch?)",
+					native_name,
+					params != nullptr
+						? static_cast<long long>(params[0] / sizeof(cell))
+						: -1LL,
+					min_params);
+			}
+			catch (...)
+			{
+			}
+		}
+		return false;
+	}
+
+	cell Run(const char *native_name, int min_params, ImplFn impl,
+		AMX *amx, cell *params)
+	{
+		if (amx == nullptr)
+			return 0;
+		CHECK_PARAMS(native_name, min_params);
+		try
+		{
+			return impl(amx, params);
+		}
+		catch (std::exception const &e)
+		{
+			static std::atomic<unsigned long long> s_Exceptions{0};
+			if (ShouldLogSampled(s_Exceptions))
+			{
+				try
+				{
+					Logger::Get()->Log(samplog_LogLevel::ERROR,
+						"{}: unhandled exception: {}", native_name, e.what());
+				}
+				catch (...)
+				{
+				}
+			}
+			return 0;
+		}
+		catch (...)
+		{
+			static std::atomic<unsigned long long> s_Exceptions{0};
+			if (ShouldLogSampled(s_Exceptions))
+			{
+				try
+				{
+					Logger::Get()->Log(samplog_LogLevel::ERROR,
+						"{}: unhandled unknown exception", native_name);
+				}
+				catch (...)
+				{
+				}
+			}
+			return 0;
+		}
+	}
 }
 /*
 // native native_name(...);
-AMX_DECLARE_NATIVE(Native::native_name)
+AMX_DEFINE_NATIVE_IMPL(native_name, 2) // 2 = minimum argument count read
 {
 	ScopedDebugInfo dbg_info(amx, "native_name", params, "sd");
 
@@ -52,7 +146,7 @@ AMX_DECLARE_NATIVE(Native::native_name)
 */
 
 // native DCC_Channel:DCC_FindChannelByName(const channel_name[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindChannelByName)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindChannelByName, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindChannelByName", params, "s");
 
@@ -66,7 +160,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindChannelByName)
 }
 
 // native DCC_Channel:DCC_FindChannelById(const channel_id[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindChannelById)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindChannelById, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindChannelById", params, "s");
 
@@ -80,7 +174,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindChannelById)
 }
 
 // native DCC_GetChannelId(DCC_Channel:channel, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelId, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelId", params, "drd");
 
@@ -92,14 +186,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelId)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], channel->GetId(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], channel->GetId(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetChannelType(DCC_Channel:channel, &DCC_ChannelType:type);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelType)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelType, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelType", params, "dr");
 
@@ -125,7 +219,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelType)
 }
 
 // native DCC_GetChannelGuild(DCC_Channel:channel, &DCC_Guild:guild);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelGuild)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelGuild, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelGuild", params, "dr");
 
@@ -151,7 +245,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelGuild)
 }
 
 // native DCC_GetChannelName(DCC_Channel:channel, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelName)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelName, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelName", params, "drd");
 
@@ -163,14 +257,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelName)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], channel->GetName(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], channel->GetName(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetChannelTopic(DCC_Channel:channel, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelTopic)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelTopic, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelTopic", params, "drd");
 
@@ -182,14 +276,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelTopic)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], channel->GetTopic(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], channel->GetTopic(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetChannelPosition(DCC_Channel:channel, &position);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelPosition)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelPosition, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelPosition", params, "dr");
 
@@ -215,7 +309,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelPosition)
 }
 
 // native DCC_IsChannelNsfw(DCC_Channel:channel, &bool:is_nsfw);
-AMX_DECLARE_NATIVE(Native::DCC_IsChannelNsfw)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsChannelNsfw, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsChannelNsfw", params, "dr");
 
@@ -248,7 +342,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsChannelNsfw)
 }
 
 // native DCC_GetChannelParentCategory(DCC_Channel:channel, &DCC_Channel:category);
-AMX_DECLARE_NATIVE(Native::DCC_GetChannelParentCategory)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetChannelParentCategory, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetChannelParentCategory", params, "dr");
 
@@ -275,7 +369,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetChannelParentCategory)
 
 // native DCC_SendChannelMessage(DCC_Channel:channel, const message[],
 //     const callback[] = "", const format[] = "", {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_SendChannelMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_SendChannelMessage, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SendChannelMessage", params, "ds");
 
@@ -316,7 +410,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SendChannelMessage)
 }
 
 // native DCC_SetChannelName(DCC_Channel:channel, const name[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetChannelName)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetChannelName, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetChannelName", params, "ds");
 
@@ -343,7 +437,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetChannelName)
 }
 
 // native DCC_SetChannelTopic(DCC_Channel:channel, const topic[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetChannelTopic)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetChannelTopic, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetChannelTopic", params, "ds");
 
@@ -377,7 +471,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetChannelTopic)
 }
 
 // native DCC_SetChannelPosition(DCC_Channel:channel, position);
-AMX_DECLARE_NATIVE(Native::DCC_SetChannelPosition)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetChannelPosition, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetChannelPosition", params, "dd");
 
@@ -396,7 +490,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetChannelPosition)
 }
 
 // native DCC_SetChannelNsfw(DCC_Channel:channel, bool:is_nsfw);
-AMX_DECLARE_NATIVE(Native::DCC_SetChannelNsfw)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetChannelNsfw, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetChannelNsfw", params, "dd");
 
@@ -415,7 +509,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetChannelNsfw)
 }
 
 // native DCC_SetChannelParentCategory(DCC_Channel:channel, DCC_Channel:parent_category);
-AMX_DECLARE_NATIVE(Native::DCC_SetChannelParentCategory)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetChannelParentCategory, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetChannelParentCategory", params, "dd");
 
@@ -450,7 +544,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetChannelParentCategory)
 }
 
 // native DCC_DeleteChannel(DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteChannel, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteChannel", params, "d");
 
@@ -469,7 +563,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteChannel)
 }
 
 // native DCC_GetMessageId(DCC_Message:message, dest[DCC_ID_SIZE], max_size = DCC_ID_SIZE);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageId, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageId", params, "drd");
 
@@ -481,14 +575,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageId)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], msg->GetId(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], msg->GetId(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetMessageChannel(DCC_Message:message, &DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageChannel, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageChannel", params, "dr");
 
@@ -514,7 +608,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageChannel)
 }
 
 // native DCC_GetMessageAuthor(DCC_Message:message, &DCC_User:author);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageAuthor)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageAuthor, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageAuthor", params, "dr");
 
@@ -540,7 +634,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageAuthor)
 }
 
 // native DCC_GetMessageContent(DCC_Message:message, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageContent)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageContent, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageContent", params, "drd");
 
@@ -553,14 +647,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageContent)
 	}
 
 	cell ret_val = amx_SetCppString(
-		amx, params[2], msg->GetContent(), params[3]) == AMX_ERR_NONE;
+		amx, params[2], msg->GetContent(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_IsMessageTts(DCC_Message:message, &bool:is_tts);
-AMX_DECLARE_NATIVE(Native::DCC_IsMessageTts)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsMessageTts, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsMessageTts", params, "dr");
 
@@ -586,7 +680,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsMessageTts)
 }
 
 // native DCC_IsMessageMentioningEveryone(DCC_Message:message, &bool:mentions_everyone);
-AMX_DECLARE_NATIVE(Native::DCC_IsMessageMentioningEveryone)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsMessageMentioningEveryone, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsMessageMentioningEveryone", params, "dr");
 
@@ -612,7 +706,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsMessageMentioningEveryone)
 }
 
 // native DCC_GetMessageUserMentionCount(DCC_Message:message, &mentioned_user_count);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageUserMentionCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageUserMentionCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageUserMentionCount", params, "dr");
 
@@ -638,7 +732,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageUserMentionCount)
 }
 
 // native DCC_GetMessageUserMention(DCC_Message:message, offset, &DCC_User:mentioned_user);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageUserMention)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageUserMention, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageUserMention", params, "ddr");
 
@@ -667,14 +761,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageUserMention)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(mentions.at(offset));
+	*dest = static_cast<cell>(mentions[offset]);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_GetMessageRoleMentionCount(DCC_Message:message, &mentioned_role_count);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageRoleMentionCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageRoleMentionCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageRoleMentionCount", params, "dr");
 
@@ -700,7 +794,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageRoleMentionCount)
 }
 
 // native DCC_GetMessageRoleMention(DCC_Message:message, offset, &DCC_Role:mentioned_role);
-AMX_DECLARE_NATIVE(Native::DCC_GetMessageRoleMention)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMessageRoleMention, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageRoleMention", params, "ddr");
 
@@ -729,14 +823,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetMessageRoleMention)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(mentions.at(offset));
+	*dest = static_cast<cell>(mentions[offset]);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_DeleteMessage(DCC_Message:message);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteMessage, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteMessage", params, "d");
 
@@ -755,7 +849,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteMessage)
 }
 
 // native DCC_Message:DCC_GetCreatedMessage();
-AMX_DECLARE_NATIVE(Native::DCC_GetCreatedMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCreatedMessage, 0)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetCreatedMessage", params);
 
@@ -765,7 +859,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetCreatedMessage)
 }
 
 // native DCC_User:DCC_FindUserByName(const user_name[], const user_discriminator[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindUserByName)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindUserByName, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindUserByName", params, "ss");
 
@@ -781,7 +875,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindUserByName)
 }
 
 // native DCC_User:DCC_FindUserById(const user_id[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindUserById)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindUserById, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindUserById", params, "s");
 
@@ -795,7 +889,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindUserById)
 }
 
 // native DCC_GetUserId(DCC_User:user, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetUserId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetUserId, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetUserId", params, "drd");
 
@@ -807,14 +901,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetUserId)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], user->GetId(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], user->GetId(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetUserName(DCC_User:user, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetUserName)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetUserName, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetUserName", params, "drd");
 
@@ -826,14 +920,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetUserName)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], user->GetUsername(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], user->GetUsername(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetUserDiscriminator(DCC_User:user, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetUserDiscriminator)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetUserDiscriminator, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetUserDiscriminator", params, "drd");
 
@@ -845,14 +939,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetUserDiscriminator)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], user->GetDiscriminator(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], user->GetDiscriminator(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_IsUserBot(DCC_User:user, &bool:is_bot);
-AMX_DECLARE_NATIVE(Native::DCC_IsUserBot)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsUserBot, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsUserBot", params, "dr");
 
@@ -878,7 +972,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsUserBot)
 }
 
 // native DCC_IsUserVerified(DCC_User:user, &bool:is_verified);
-AMX_DECLARE_NATIVE(Native::DCC_IsUserVerified)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsUserVerified, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsUserVerified", params, "dr");
 
@@ -904,7 +998,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsUserVerified)
 }
 
 // native DCC_Role:DCC_FindRoleByName(DCC_Guild:guild, const role_name[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindRoleByName)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindRoleByName, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindRoleByName", params, "ds");
 
@@ -937,7 +1031,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindRoleByName)
 }
 
 // native DCC_Role:DCC_FindRoleById(const role_id[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindRoleById)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindRoleById, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindRoleById", params, "s");
 
@@ -951,7 +1045,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindRoleById)
 }
 
 // native DCC_GetRoleId(DCC_Role:role, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetRoleId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetRoleId, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetRoleId", params, "drd");
 
@@ -963,18 +1057,18 @@ AMX_DECLARE_NATIVE(Native::DCC_GetRoleId)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], role->GetId(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], role->GetId(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetRoleName(DCC_Role:role, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetRoleName)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetRoleName, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetRoleName", params, "drd");
 
-	ChannelId_t roleid = params[1];
+	RoleId_t roleid = params[1];
 	Role_t const &role = RoleManager::Get()->FindRole(roleid);
 	if (!role)
 	{
@@ -982,14 +1076,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetRoleName)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], role->GetName(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], role->GetName(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetRoleColor(DCC_Role:role, &color);
-AMX_DECLARE_NATIVE(Native::DCC_GetRoleColor)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetRoleColor, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetRoleColor", params, "dr");
 
@@ -1015,7 +1109,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetRoleColor)
 }
 
 // native DCC_GetRolePermissions(DCC_Role:role, &perm_high, &perm_low);
-AMX_DECLARE_NATIVE(Native::DCC_GetRolePermissions)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetRolePermissions, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetRolePermissions", params, "drr");
 
@@ -1050,7 +1144,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetRolePermissions)
 }
 
 // native DCC_IsRoleHoist(DCC_Role:role, &bool:is_hoist);
-AMX_DECLARE_NATIVE(Native::DCC_IsRoleHoist)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsRoleHoist, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsRoleHoist", params, "dr");
 
@@ -1076,7 +1170,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsRoleHoist)
 }
 
 // native DCC_GetRolePosition(DCC_Role:role, &position);
-AMX_DECLARE_NATIVE(Native::DCC_GetRolePosition)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetRolePosition, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetRolePosition", params, "dr");
 
@@ -1102,7 +1196,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetRolePosition)
 }
 
 // native DCC_IsRoleMentionable(DCC_Role:role, &bool:is_mentionable);
-AMX_DECLARE_NATIVE(Native::DCC_IsRoleMentionable)
+AMX_DEFINE_NATIVE_IMPL(DCC_IsRoleMentionable, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_IsRoleMentionable", params, "dr");
 
@@ -1128,7 +1222,7 @@ AMX_DECLARE_NATIVE(Native::DCC_IsRoleMentionable)
 }
 
 // native DCC_Guild:DCC_FindGuildByName(const guild_name[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindGuildByName)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindGuildByName, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindGuildByName", params, "s");
 
@@ -1142,7 +1236,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindGuildByName)
 }
 
 // native DCC_Guild:DCC_FindGuildById(const guild_id[]);
-AMX_DECLARE_NATIVE(Native::DCC_FindGuildById)
+AMX_DEFINE_NATIVE_IMPL(DCC_FindGuildById, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FindGuildById", params, "s");
 
@@ -1156,7 +1250,7 @@ AMX_DECLARE_NATIVE(Native::DCC_FindGuildById)
 }
 
 // native DCC_GetGuildId(DCC_Guild:guild, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildId, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildId", params, "drd");
 
@@ -1168,14 +1262,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildId)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], guild->GetId(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], guild->GetId(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetGuildName(DCC_Guild:guild, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildName)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildName, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildName", params, "drd");
 
@@ -1187,14 +1281,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildName)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], guild->GetName(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], guild->GetName(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetGuildOwnerId(DCC_Guild:guild, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildOwnerId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildOwnerId, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildOwnerId", params, "drd");
 
@@ -1206,14 +1300,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildOwnerId)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[2], guild->GetOwnerId(), params[3]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[2], guild->GetOwnerId(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetGuildRole(DCC_Guild:guild, offset, &DCC_Role:role);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildRole, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildRole", params, "ddr");
 
@@ -1242,14 +1336,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildRole)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(roles.at(offset));
+	*dest = static_cast<cell>(roles[offset]);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_GetGuildRoleCount(DCC_Guild:guild, &count);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildRoleCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildRoleCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildRoleCount", params, "dr");
 
@@ -1275,7 +1369,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildRoleCount)
 }
 
 // native DCC_GetGuildMember(DCC_Guild:guild, offset, &DCC_User:user);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMember)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMember, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMember", params, "ddr");
 
@@ -1304,14 +1398,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMember)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(members.at(offset).UserId);
+	*dest = static_cast<cell>(members[offset].UserId);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_GetGuildMemberCount(DCC_Guild:guild, &count);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberCount", params, "dr");
 
@@ -1337,7 +1431,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberCount)
 }
 
 // native DCC_GetGuildMemberVoiceChannel(DCC_Guild:guild, DCC_User:user, &DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberVoiceChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberVoiceChannel, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberVoiceChannel", params, "ddr");
 
@@ -1373,7 +1467,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberVoiceChannel)
 }
 
 // native DCC_GetGuildMemberNickname(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberNickname)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberNickname, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberNickname", params, "ddrd");
 
@@ -1404,14 +1498,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberNickname)
 		return 0;
 	}
 
-	cell ret_val = amx_SetCppString(amx, params[3], nick, params[4]) == AMX_ERR_NONE;
+	cell ret_val = amx_SetCppString(amx, params[3], nick, ClampDestSize(params[4])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetGuildMemberRole(DCC_Guild:guild, DCC_User:user, offset, &DCC_Role:role);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberRole, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberRole", params, "dddr");
 
@@ -1456,14 +1550,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberRole)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(roles->at(offset));
+	*dest = static_cast<cell>((*roles)[offset]);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_GetGuildMemberRoleCount(DCC_Guild:guild, DCC_User:user, &count);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberRoleCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberRoleCount, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberRoleCount", params, "ddr");
 
@@ -1506,7 +1600,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberRoleCount)
 }
 
 // native DCC_HasGuildMemberRole(DCC_Guild:guild, DCC_User:user, DCC_Role:role, &bool:has_role);
-AMX_DECLARE_NATIVE(Native::DCC_HasGuildMemberRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_HasGuildMemberRole, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_HasGuildMemberRole", params, "dddr");
 
@@ -1560,7 +1654,7 @@ AMX_DECLARE_NATIVE(Native::DCC_HasGuildMemberRole)
 }
 
 // native DCC_GetGuildMemberStatus(DCC_Guild:guild, DCC_User:user, &DCC_UserPresenceStatus:status);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberStatus)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberStatus, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberStatus", params, "ddr");
 
@@ -1603,7 +1697,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildMemberStatus)
 }
 
 // native DCC_GetGuildChannel(DCC_Guild:guild, offset, &DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildChannel, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildChannel", params, "ddr");
 
@@ -1632,14 +1726,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildChannel)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(channels.at(offset));
+	*dest = static_cast<cell>(channels[offset]);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_GetGuildChannelCount(DCC_Guild:guild, &count);
-AMX_DECLARE_NATIVE(Native::DCC_GetGuildChannelCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildChannelCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildChannelCount", params, "dr");
 
@@ -1665,7 +1759,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetGuildChannelCount)
 }
 
 // native DCC_GetAllGuilds(DCC_Guild:dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetAllGuilds)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetAllGuilds, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetAllGuilds", params, "rd");
 
@@ -1679,7 +1773,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetAllGuilds)
 	auto guild_ids = GuildManager::Get()->GetAllGuildIds();
 
 	cell const
-		max_dest_size = params[2],
+		max_dest_size = ClampDestSize(params[2]),
 		guilds_count = static_cast<cell>(guild_ids.size());
 
 	if (guilds_count > max_dest_size)
@@ -1690,15 +1784,15 @@ AMX_DECLARE_NATIVE(Native::DCC_GetAllGuilds)
 	}
 
 	cell const count = std::min(max_dest_size, guilds_count);
-	for (cell i = 0; i != count; ++i)
-		dest[i] = guild_ids.at(i);
+	for (cell i = 0; i < count; ++i)
+		dest[i] = guild_ids[static_cast<size_t>(i)];
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", count);
 	return count;
 }
 
 // native DCC_SetGuildName(DCC_Guild:guild, const name[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildName)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildName, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildName", params, "ds");
 
@@ -1726,7 +1820,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildName)
 
 // native DCC_CreateGuildChannel(DCC_Guild:guild, const name[], DCC_ChannelType:type,
 //     const callback[], const format[], {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_CreateGuildChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateGuildChannel, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateGuildChannel", params, "dsdss");
 
@@ -1775,14 +1869,14 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateGuildChannel)
 }
 
 // native DCC_Channel:DCC_GetCreatedGuildChannel();
-AMX_DECLARE_NATIVE(Native::DCC_GetCreatedGuildChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCreatedGuildChannel, 0)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetCreatedGuildChannel", params);
 	return ChannelManager::Get()->GetCreatedGuildChannelId();
 }
 
 // native DCC_SetGuildMemberNickname(DCC_Guild:guild, DCC_User:user, const nickname[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildMemberNickname)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildMemberNickname, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildMemberNickname", params, "dds");
 
@@ -1809,7 +1903,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildMemberNickname)
 }
 
 // native DCC_SetGuildMemberVoiceChannel(DCC_Guild:guild, DCC_User:user, DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildMemberVoiceChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildMemberVoiceChannel, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildMemberVoiceChannel", params, "ddd");
 
@@ -1843,7 +1937,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildMemberVoiceChannel)
 }
 
 // native DCC_AddGuildMemberRole(DCC_Guild:guild, DCC_User:user, DCC_Role:role);
-AMX_DECLARE_NATIVE(Native::DCC_AddGuildMemberRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddGuildMemberRole, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddGuildMemberRole", params, "ddd");
 
@@ -1878,7 +1972,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddGuildMemberRole)
 }
 
 // native DCC_RemoveGuildMemberRole(DCC_Guild:guild, DCC_User:user, DCC_Role:role);
-AMX_DECLARE_NATIVE(Native::DCC_RemoveGuildMemberRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_RemoveGuildMemberRole, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_RemoveGuildMemberRole", params, "ddd");
 
@@ -1913,7 +2007,7 @@ AMX_DECLARE_NATIVE(Native::DCC_RemoveGuildMemberRole)
 }
 
 // native DCC_RemoveGuildMember(DCC_Guild:guild, DCC_User:user);
-AMX_DECLARE_NATIVE(Native::DCC_RemoveGuildMember)
+AMX_DEFINE_NATIVE_IMPL(DCC_RemoveGuildMember, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_RemoveGuildMember", params, "dd");
 
@@ -1940,7 +2034,7 @@ AMX_DECLARE_NATIVE(Native::DCC_RemoveGuildMember)
 }
 
 // native DCC_CreateGuildMemberBan(DCC_Guild:guild, DCC_User:user, const reason[] = "");
-AMX_DECLARE_NATIVE(Native::DCC_CreateGuildMemberBan)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateGuildMemberBan, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateGuildMemberBan", params, "dds");
 
@@ -1967,7 +2061,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateGuildMemberBan)
 }
 
 // native DCC_RemoveGuildMemberBan(DCC_Guild:guild, DCC_User:user);
-AMX_DECLARE_NATIVE(Native::DCC_RemoveGuildMemberBan)
+AMX_DEFINE_NATIVE_IMPL(DCC_RemoveGuildMemberBan, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_RemoveGuildMemberBan", params, "dd");
 
@@ -1994,7 +2088,7 @@ AMX_DECLARE_NATIVE(Native::DCC_RemoveGuildMemberBan)
 }
 
 // native DCC_SetGuildRolePosition(DCC_Guild:guild, DCC_Role:role, position);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildRolePosition)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildRolePosition, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildRolePosition", params, "ddd");
 
@@ -2021,7 +2115,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildRolePosition)
 }
 
 // native DCC_SetGuildRoleName(DCC_Guild:guild, DCC_Role:role, const name[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleName)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildRoleName, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildRoleName", params, "dds");
 
@@ -2048,7 +2142,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleName)
 }
 
 // native DCC_SetGuildRolePermissions(DCC_Guild:guild, DCC_Role:role, perm_high, perm_low);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildRolePermissions)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildRolePermissions, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildRolePermissions", params, "dddd");
 
@@ -2080,7 +2174,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildRolePermissions)
 }
 
 // native DCC_SetGuildRoleColor(DCC_Guild:guild, DCC_Role:role, color);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleColor)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildRoleColor, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildRoleColor", params, "ddd");
 
@@ -2107,7 +2201,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleColor)
 }
 
 // native DCC_SetGuildRoleHoist(DCC_Guild:guild, DCC_Role:role, bool:hoist);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleHoist)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildRoleHoist, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildRoleColor", params, "ddd");
 
@@ -2134,7 +2228,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleHoist)
 }
 
 // native DCC_SetGuildRoleMentionable(DCC_Guild:guild, DCC_Role:role, bool:mentionable);
-AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleMentionable)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetGuildRoleMentionable, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetGuildRoleColor", params, "ddd");
 
@@ -2162,7 +2256,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetGuildRoleMentionable)
 
 // native DCC_CreateGuildRole(DCC_Guild:guild, const name[],
 //     const callback[], const format[], {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_CreateGuildRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateGuildRole, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateGuildRole", params, "dsss");
 
@@ -2202,14 +2296,14 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateGuildRole)
 }
 
 // native DCC_Role:DCC_GetCreatedGuildRole();
-AMX_DECLARE_NATIVE(Native::DCC_GetCreatedGuildRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCreatedGuildRole, 0)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetCreatedGuildRole", params);
 	return GuildManager::Get()->GetCreatedRoleChannelId();
 }
 
 // native DCC_DeleteGuildRole(DCC_Guild:guild, DCC_Role:role);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteGuildRole)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteGuildRole, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteGuildRole", params, "dd");
 
@@ -2236,14 +2330,14 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteGuildRole)
 }
 
 // native DCC_BotPresenceStatus:DCC_GetBotPresenceStatus();
-AMX_DECLARE_NATIVE(Native::DCC_GetBotPresenceStatus)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetBotPresenceStatus, 0)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetBotPresenceStatus", params);
 	return static_cast<cell>(ThisBot::Get()->GetPresenceStatus());
 }
 
 // native DCC_TriggerBotTypingIndicator(DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_TriggerBotTypingIndicator)
+AMX_DEFINE_NATIVE_IMPL(DCC_TriggerBotTypingIndicator, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_TriggerBotTypingIndicator", params, "d");
 
@@ -2260,7 +2354,7 @@ AMX_DECLARE_NATIVE(Native::DCC_TriggerBotTypingIndicator)
 }
 
 // native DCC_SetBotNickname(DCC_Guild:guild, const nickname[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetBotNickname)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetBotNickname, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetBotNickname", params, "ds");
 
@@ -2292,7 +2386,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetBotNickname)
 
 // native DCC_CreatePrivateChannel(DCC_User:user, const callback[] = "",
 //		const format[] = "", {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_CreatePrivateChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreatePrivateChannel, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreatePrivateChannel", params, "dss");
 
@@ -2324,14 +2418,14 @@ AMX_DECLARE_NATIVE(Native::DCC_CreatePrivateChannel)
 }
 
 // native DCC_Channel:DCC_GetCreatedPrivateChannel();
-AMX_DECLARE_NATIVE(Native::DCC_GetCreatedPrivateChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCreatedPrivateChannel, 0)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetCreatedPrivateChannel", params);
 	return ThisBot::Get()->GetCreatedPrivateChannelId();
 }
 
 // native DCC_SetBotPresenceStatus(DCC_BotPresenceStatus:status);
-AMX_DECLARE_NATIVE(Native::DCC_SetBotPresenceStatus)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetBotPresenceStatus, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetBotPresenceStatus", params, "d");
 
@@ -2343,7 +2437,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetBotPresenceStatus)
 }
 
 // native DCC_SetBotActivity(const name[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetBotActivity)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetBotActivity, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetBotActivity", params, "s");
 
@@ -2354,7 +2448,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetBotActivity)
 }
 
 // native DCC_EscapeMarkdown(const src[], dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_EscapeMarkdown)
+AMX_DEFINE_NATIVE_IMPL(DCC_EscapeMarkdown, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_EscapeMarkdown", params, "drs");
 
@@ -2386,7 +2480,7 @@ AMX_DECLARE_NATIVE(Native::DCC_EscapeMarkdown)
 		dest.push_back(ch);
 	}
 
-	if (amx_SetCppString(amx, params[2], dest, params[3]) != AMX_ERR_NONE)
+	if (amx_SetCppString(amx, params[2], dest, ClampDestSize(params[3])) != AMX_ERR_NONE)
 	{
 		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "couldn't set destination string");
 		return -1;
@@ -2399,7 +2493,7 @@ AMX_DECLARE_NATIVE(Native::DCC_EscapeMarkdown)
 
 // native DCC_CreateEmbedMessage(const title[] = "", const description[] = "", const url[] = "", const timestamp[] = "", int color = 0, const footer_text[] = "", const footer_icon_url[] = "",
 //		const thumbnail_url[] = "", const image_url[] = "");
-AMX_DECLARE_NATIVE(Native::DCC_CreateEmbed)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateEmbed, 9)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateEmbed", params, "ssssdssss");
 	auto const title = amx_GetCppString(amx, params[1]);
@@ -2422,7 +2516,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateEmbed)
 }
 
 // native DCC_DeleteEmbed(DCC_Embed:embed);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteEmbed)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteEmbed, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteEmbed", params, "d");
 	EmbedId_t embedid = static_cast<EmbedId_t>(params[1]);
@@ -2440,7 +2534,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteEmbed)
 
 // native DCC_SendChannelEmbedMessage(DCC_Channel:channel, DCC_Embed:embed, const message[] = "",
 //     const callback[] = "", const format[] = "", {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_SendChannelEmbedMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_SendChannelEmbedMessage, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SendChannelEmbedMessage", params, "ddsss");
 
@@ -2488,7 +2582,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SendChannelEmbedMessage)
 }
 
 // native DCC_AddEmbedField(DCC_Embed:embed, const name[], const value[], bool:embed = false);
-AMX_DECLARE_NATIVE(Native::DCC_AddEmbedField)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddEmbedField, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddEmbeddedField", params, "dssd");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2508,7 +2602,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddEmbedField)
 }
 
 // native DCC_SetEmbedTitle(DCC_Embed:embed, const title[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedTitle)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedTitle, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedTitle", params, "ds");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2526,7 +2620,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedTitle)
 }
 
 // native DCC_SetEmbedDescription(DCC_Embed:embed, const description[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedDescription)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedDescription, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedDescription", params, "ds");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2544,7 +2638,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedDescription)
 }
 
 // native DCC_SetEmbedUrl(DCC_Embed:embed, const url[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedUrl)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedUrl, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedUrl", params, "ds");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2562,7 +2656,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedUrl)
 }
 
 // native DCC_SetEmbedTimestamp(DCC_Embed:embed, const timestamp[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedTimestamp)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedTimestamp, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedTimestamp", params, "ds");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2580,7 +2674,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedTimestamp)
 }
 
 // native DCC_SetEmbedColor(DCC_Embed:embed, color);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedColor)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedColor, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedColor", params, "dd");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2598,7 +2692,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedColor)
 }
 
 // native DCC_SetEmbedFooter(DCC_Embed:embed, const footer_text[], const footer_icon_url[] = "");
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedFooter)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedFooter, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedFooter", params, "dss");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2618,7 +2712,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedFooter)
 }
 
 // native DCC_SetEmbedThumbnail(DCC_Embed:embed, const thumbnail_url[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedThumbnail)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedThumbnail, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedThumbnail", params, "ds");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2636,7 +2730,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedThumbnail)
 }
 
 // native DCC_SetEmbedImage(DCC_Embed:embed, const image_url[]);
-AMX_DECLARE_NATIVE(Native::DCC_SetEmbedImage)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetEmbedImage, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetEmbedImage", params, "ds");
 	auto embedid = static_cast<EmbedId_t>(params[1]);
@@ -2654,7 +2748,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetEmbedImage)
 }
 
 // native DCC_DeleteInternalMessage(DCC_Message:message);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteInternalMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteInternalMessage, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteInternalMessage", params, "d");
 	auto messageid = static_cast<MessageId_t>(params[1]);
@@ -2670,7 +2764,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteInternalMessage)
 }
 
 // native DCC_Emoji:DCC_CreateEmoji(const name[DCC_EMOJI_NAME_SIZE], const snowflake[64] = "");
-AMX_DECLARE_NATIVE(Native::DCC_CreateEmoji)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateEmoji, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateEmoji", params, "ss");
 	const auto& name = amx_GetCppString(amx, params[1]);
@@ -2686,7 +2780,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateEmoji)
 }
 
 // native DCC_DeleteEmoji(DCC_Emoji:emoji);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteEmoji)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteEmoji, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteEmoji", params, "d");
 	const auto& emojid = static_cast<EmojiId_t>(params[1]);
@@ -2703,7 +2797,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteEmoji)
 }
 
 // native DCC_GetEmojiName(DCC_Emoji:emoji, dest[DCC_EMOJI_NAME_SIZE], maxlen = DCC_EMOJI_NAME_SIZE);
-AMX_DECLARE_NATIVE(Native::DCC_GetEmojiName)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetEmojiName, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetEmojiName", params, "dsd");
 	std::string dest;
@@ -2717,7 +2811,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetEmojiName)
 	}
 
 	dest = emoji->GetName();
-	if (amx_SetCppString(amx, params[2], dest, params[3]) != AMX_ERR_NONE)
+	if (amx_SetCppString(amx, params[2], dest, ClampDestSize(params[3])) != AMX_ERR_NONE)
 	{
 		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "couldn't set destination string");
 		return -1;
@@ -2727,7 +2821,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetEmojiName)
 }
 
 // native DCC_CreateReaction(DCC_Message:message, DCC_Emoji:reaction_emoji);
-AMX_DECLARE_NATIVE(Native::DCC_CreateReaction)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateReaction, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateReaction", params, "dd");
 	const auto& messageid = static_cast<MessageId_t>(params[1]);
@@ -2753,7 +2847,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateReaction)
 }
 
 // native DCC_DeleteMessageReaction(DCC_Message:message, DCC_Emoji:emoji = 0);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteMessageReaction)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteMessageReaction, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteMessageReactions", params, "dd");
 	const auto& messageid = static_cast<MessageId_t>(params[1]);
@@ -2771,7 +2865,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteMessageReaction)
 }
 
 // native DCC_EditMessage(DCC_Message:message, const message[], DCC_Embed:embed = 0);
-AMX_DECLARE_NATIVE(Native::DCC_EditMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_EditMessage, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_EditMessage", params, "dsd");
 	const auto& messageid = static_cast<MessageId_t>(params[1]);
@@ -2798,7 +2892,7 @@ AMX_DECLARE_NATIVE(Native::DCC_EditMessage)
 }
 
 // native DCC_SetMessage(DCC_Message:message, bool persistent);
-AMX_DECLARE_NATIVE(Native::DCC_SetMessagePersistent)
+AMX_DEFINE_NATIVE_IMPL(DCC_SetMessagePersistent, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SetMessagePersistent", params, "dd");
 	const auto& messageid = static_cast<MessageId_t>(params[1]);
@@ -2816,7 +2910,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SetMessagePersistent)
 }
 
 // native DCC_CacheChannelMessage(const channel_id[DCC_ID_SIZE], const message_id[DCC_ID_SIZE], const callback[] = "", const format[] = "", {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_CacheChannelMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_CacheChannelMessage, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CacheChannelMessage", params, "ssss");
 	const auto& channel_snowflake = amx_GetCppString(amx, params[1]);
@@ -2858,7 +2952,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CacheChannelMessage)
 }
 
 // native DCC_Command:DCC_CreateCommand(const command_name[DCC_COMMAND_SIZE], const description[DCC_COMMAND_DESCRIPTION_SIZE], const callback[], bool:allow_everyone = true, DCC_Guild:guild = DCC_INVALID_GUILD);
-AMX_DECLARE_NATIVE(Native::DCC_CreateCommand)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateCommand, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateCommand", params, "sssii");
 	const auto& name = amx_GetCppString(amx, params[1]);
@@ -2879,6 +2973,12 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateCommand)
 		// New command!
 		id = CommandManager::Get()->AddCommand(name, description);
 		auto & command = CommandManager::Get()->FindCommand(id);
+		if (!command)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"failed to create command '{}'", name);
+			return 0;
+		}
 		command->SetCallback(callback);
 
 		/*if (options_size)
@@ -2968,13 +3068,19 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateCommand)
 			ClearPendingCommandOptions();
 		}
 		auto & command = CommandManager::Get()->FindCommand(id);
+		if (!command)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"invalid command id '{}'", id);
+			return 0;
+		}
 		command->SetCallback(callback);
 	}
 	return id;
 }
 
 // native DCC_GetInteractionOptionCount(DCC_Interaction:interaction, &option_count);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionOptionCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionOptionCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionOptionCount", params, "dr");
 
@@ -3000,7 +3106,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionOptionCount)
 }
 
 // native DCC_GetInteractionOption(DCC_Interaction:interaction, offset, path[], value[], &DCC_CommandOptionType:type, path_size = sizeof path, value_size = sizeof value);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionOption)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionOption, 7)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionOption", params, "ddssrdd");
 
@@ -3029,13 +3135,13 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionOption)
 		return 0;
 	}
 
-	if (amx_SetCppString(amx, params[3], option->m_FullName, params[6]) != AMX_ERR_NONE)
+	if (amx_SetCppString(amx, params[3], option->m_FullName, ClampDestSize(params[6])) != AMX_ERR_NONE)
 	{
 		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "invalid path output buffer");
 		return 0;
 	}
 
-	if (amx_SetCppString(amx, params[4], option->m_Value, params[7]) != AMX_ERR_NONE)
+	if (amx_SetCppString(amx, params[4], option->m_Value, ClampDestSize(params[7])) != AMX_ERR_NONE)
 	{
 		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "invalid value output buffer");
 		return 0;
@@ -3048,7 +3154,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionOption)
 }
 
 // native DCC_GetInteractionMentionCount(DCC_Interaction:interaction, &mentioned_user_count);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMentionCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionMentionCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionMentionCount", params, "dr");
 
@@ -3074,7 +3180,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMentionCount)
 }
 
 // native DCC_GetInteractionMention(DCC_Interaction:interaction, offset, &DCC_User:mentioned_user);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMention)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionMention, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionMention", params, "ddr");
 
@@ -3103,14 +3209,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMention)
 		return 0;
 	}
 
-	*dest = static_cast<cell>(mentions.at(offset));
+	*dest = static_cast<cell>(mentions[offset]);
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }
 
 // native DCC_GetInteractionContent(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionContent)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionContent, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetMessageContent", params, "drd");
 
@@ -3123,14 +3229,14 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionContent)
 	}
 
 	cell ret_val = amx_SetCppString(
-		amx, params[2], interaction->GetContent(), params[3]) == AMX_ERR_NONE;
+		amx, params[2], interaction->GetContent(), ClampDestSize(params[3])) == AMX_ERR_NONE;
 
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '{}'", ret_val);
 	return ret_val;
 }
 
 // native DCC_GetInteractionChannel(DCC_Interaction:interaction, &DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionChannel)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionChannel, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionChannel", params, "dr");
 
@@ -3157,7 +3263,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionChannel)
 }
 
 // native DCC_GetInteractionGuild(DCC_Interaction:interaction, &DCC_Channel:channel);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionGuild)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionGuild, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionGuild", params, "dr");
 
@@ -3182,9 +3288,9 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionGuild)
 }
 
 // native DCC_SendInteractionEmbed(DCC_Interaction:interaction, DCC_Embed:embed, const message[] = "", bool:ephemeral = false);
-AMX_DECLARE_NATIVE(Native::DCC_SendInteractionEmbed)
+AMX_DEFINE_NATIVE_IMPL(DCC_SendInteractionEmbed, 4)
 {
-	ScopedDebugInfo dbg_info(amx, "DCC_SendInteractionEmbed", params, "ddssb");
+	ScopedDebugInfo dbg_info(amx, "DCC_SendInteractionEmbed", params, "ddsb");
 
 	CommandInteractionId_t id = params[1];
 	CommandInteraction_t const& interaction = CommandInteractionManager::Get()->FindCommandInteraction(id);
@@ -3219,7 +3325,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SendInteractionEmbed)
 }
 
 // native DCC_SendInteractionMessage(DCC_Interaction:interaction, const message[] = "", bool:ephemeral = false);
-AMX_DECLARE_NATIVE(Native::DCC_SendInteractionMessage)
+AMX_DEFINE_NATIVE_IMPL(DCC_SendInteractionMessage, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SendInteractionMessage", params, "dsb");
 
@@ -3247,7 +3353,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SendInteractionMessage)
 }
 
 // native DCC_DeleteCommand(DCC_Command:command);
-AMX_DECLARE_NATIVE(Native::DCC_DeleteCommand)
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteCommand, 1)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeleteCommand", params, "d");
 
@@ -3265,7 +3371,7 @@ AMX_DECLARE_NATIVE(Native::DCC_DeleteCommand)
 	return 1;
 }
 
-AMX_DECLARE_NATIVE(Native::DCC_AddCommandOption)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddCommandOption, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddCommandOption", params, "ssiii");
 	const auto& name = amx_GetCppString(amx, params[1]);
@@ -3281,7 +3387,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddCommandOption)
 	}
 
 	if (type < static_cast<int>(COMMAND_OPTION_TYPE::OPTION_SUB_COMMAND) ||
-		type > static_cast<int>(COMMAND_OPTION_TYPE::OPTION_ROLE))
+		type > static_cast<int>(COMMAND_OPTION_TYPE::OPTION_ATTACHMENT))
 	{
 		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "invalid option type '{}'", type);
 		return 0;
@@ -3356,7 +3462,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddCommandOption)
 	return 1;
 }*/
 // native DCC_Component:DCC_CreateButton(const text[], DCC_ButtonStyle:style, const custom_id[], const url[], bool:disabled, DCC_Emoji:emoji);
-AMX_DECLARE_NATIVE(Native::DCC_CreateButton)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateButton, 6)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateButton", params, "sdssdd");
 
@@ -3381,7 +3487,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateButton)
 }
 
 // native DCC_Component:DCC_CreateSelectMenu(DCC_ComponentType:type, const custom_id[], const placeholder[], min_values, max_values, bool:disabled);
-AMX_DECLARE_NATIVE(Native::DCC_CreateSelectMenu)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateSelectMenu, 6)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateSelectMenu", params, "dssddd");
 
@@ -3399,7 +3505,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateSelectMenu)
 }
 
 // native bool:DCC_AddSelectMenuOption(DCC_Component:menu, const label[], const value[], const description[], DCC_Emoji:emoji, bool:is_default);
-AMX_DECLARE_NATIVE(Native::DCC_AddSelectMenuOption)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddSelectMenuOption, 6)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddSelectMenuOption", params, "dsssdd");
 
@@ -3417,7 +3523,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddSelectMenuOption)
 }
 
 // native DCC_Component:DCC_CreateTextInput(const custom_id[], DCC_TextInputStyle:style, const label[], min_length = -1, max_length = -1, bool:required = true, const value[] = "", const placeholder[] = "");
-AMX_DECLARE_NATIVE(Native::DCC_CreateTextInput)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateTextInput, 8)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateTextInput", params, "sdsdddss");
 
@@ -3442,7 +3548,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateTextInput)
 }
 
 // native DCC_Component:DCC_CreateFileUpload(const custom_id[], min_values = 1, max_values = 1, bool:required = true);
-AMX_DECLARE_NATIVE(Native::DCC_CreateFileUpload)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateFileUpload, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateFileUpload", params, "sddd");
 
@@ -3462,7 +3568,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateFileUpload)
 }
 
 // native DCC_ActionRow:DCC_CreateActionRow();
-AMX_DECLARE_NATIVE(Native::DCC_CreateActionRow)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateActionRow, 0)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateActionRow", params);
 
@@ -3473,7 +3579,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateActionRow)
 }
 
 // native bool:DCC_AddComponentToActionRow(DCC_ActionRow:row, DCC_Component:component);
-AMX_DECLARE_NATIVE(Native::DCC_AddComponentToActionRow)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddComponentToActionRow, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddComponentToActionRow", params, "dd");
 
@@ -3487,7 +3593,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddComponentToActionRow)
 }
 
 // native DCC_Modal:DCC_CreateModal(const title[], const custom_id[]);
-AMX_DECLARE_NATIVE(Native::DCC_CreateModal)
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateModal, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateModal", params, "ss");
 
@@ -3501,7 +3607,7 @@ AMX_DECLARE_NATIVE(Native::DCC_CreateModal)
 }
 
 // native bool:DCC_AddModalInput(DCC_Modal:modal, const custom_id[], DCC_TextInputStyle:style, const label[], min_length, max_length, bool:required, const value[], const placeholder[]);
-AMX_DECLARE_NATIVE(Native::DCC_AddModalInput)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddModalInput, 9)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddModalInput", params, "dsdsdddss");
 
@@ -3527,7 +3633,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddModalInput)
 // modal. The `label` / `description` arguments only apply to non-text-input
 // components - they are surfaced as the visible Label wrapper text. Pass empty
 // strings to keep the historic Action Row layout (text inputs only).
-AMX_DECLARE_NATIVE(Native::DCC_AddModalComponent)
+AMX_DEFINE_NATIVE_IMPL(DCC_AddModalComponent, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_AddModalComponent", params, "ddss");
 
@@ -3544,7 +3650,7 @@ AMX_DECLARE_NATIVE(Native::DCC_AddModalComponent)
 }
 
 // native DCC_SendInteractionModal(DCC_Interaction:interaction, DCC_Modal:modal);
-AMX_DECLARE_NATIVE(Native::DCC_SendInteractionModal)
+AMX_DEFINE_NATIVE_IMPL(DCC_SendInteractionModal, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SendInteractionModal", params, "dd");
 
@@ -3574,7 +3680,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SendInteractionModal)
 }
 
 // native DCC_SendChannelMessageEx(DCC_Channel:channel, const message[], DCC_Embed:embed, DCC_ActionRow:rows[], rows_size, const callback[] = "", const format[] = "", {Float, _}:...);
-AMX_DECLARE_NATIVE(Native::DCC_SendChannelMessageEx)
+AMX_DEFINE_NATIVE_IMPL(DCC_SendChannelMessageEx, 7)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SendChannelMessageEx", params, "dsdadss");
 
@@ -3650,7 +3756,7 @@ AMX_DECLARE_NATIVE(Native::DCC_SendChannelMessageEx)
 }
 
 // native DCC_GetInteractionMenuValue(DCC_Interaction:interaction, offset, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMenuValue)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionMenuValue, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionMenuValue", params, "ddrd");
 
@@ -3660,19 +3766,24 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMenuValue)
 		return 0;
 
 	auto const& data = interaction->GetInteractionData();
-	if (data.find("data") == data.end() || data.at("data").find("values") == data.at("data").end())
+	auto const data_it = data.find("data");
+	if (data_it == data.end() || !data_it->is_object())
+		return 0;
+	auto const values_it = data_it->find("values");
+	if (values_it == data_it->end() || !values_it->is_array())
 		return 0;
 
-	auto const& values = data.at("data").at("values");
+	auto const& values = *values_it;
 	int offset = static_cast<int>(params[2]);
-	if (offset < 0 || offset >= static_cast<int>(values.size()))
+	if (offset < 0 || offset >= static_cast<int>(values.size())
+		|| !values[offset].is_string())
 		return 0;
 
-	return amx_SetCppString(amx, params[3], values.at(offset).get<std::string>(), params[4]) == AMX_ERR_NONE;
+	return amx_SetCppString(amx, params[3], values[offset].get<std::string>(), ClampDestSize(params[4])) == AMX_ERR_NONE;
 }
 
 // native DCC_GetInteractionMenuCount(DCC_Interaction:interaction, &count);
-AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMenuCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionMenuCount, 2)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionMenuCount", params, "dr");
 
@@ -3682,14 +3793,18 @@ AMX_DECLARE_NATIVE(Native::DCC_GetInteractionMenuCount)
 		return 0;
 
 	auto const& data = interaction->GetInteractionData();
-	if (data.find("data") == data.end() || data.at("data").find("values") == data.at("data").end())
+	auto const data_it = data.find("data");
+	if (data_it == data.end() || !data_it->is_object())
+		return 0;
+	auto const values_it = data_it->find("values");
+	if (values_it == data_it->end() || !values_it->is_array())
 		return 0;
 
 	cell* dest = nullptr;
 	if (amx_GetAddr(amx, params[2], &dest) != AMX_ERR_NONE || dest == nullptr)
 		return 0;
 
-	*dest = static_cast<cell>(data.at("data").at("values").size());
+	*dest = static_cast<cell>(values_it->size());
 	return 1;
 }
 
@@ -3753,7 +3868,7 @@ namespace
 	}
 }
 
-AMX_DECLARE_NATIVE(Native::DCC_GetModalInputValue)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetModalInputValue, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetModalInputValue", params, "dsrd");
 
@@ -3772,11 +3887,11 @@ AMX_DECLARE_NATIVE(Native::DCC_GetModalInputValue)
 	if (val_it == hit->end() || !val_it->is_string())
 		return 0;
 
-	return amx_SetCppString(amx, params[3], val_it->get<std::string>(), params[4]) == AMX_ERR_NONE;
+	return amx_SetCppString(amx, params[3], val_it->get<std::string>(), ClampDestSize(params[4])) == AMX_ERR_NONE;
 }
 
 // native DCC_GetModalSelectCount(DCC_Interaction:interaction, const custom_id[], &count);
-AMX_DECLARE_NATIVE(Native::DCC_GetModalSelectCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetModalSelectCount, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetModalSelectCount", params, "dsr");
 
@@ -3803,7 +3918,7 @@ AMX_DECLARE_NATIVE(Native::DCC_GetModalSelectCount)
 }
 
 // native DCC_GetModalSelectValue(DCC_Interaction:interaction, const custom_id[], offset, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetModalSelectValue)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetModalSelectValue, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetModalSelectValue", params, "dsdrd");
 
@@ -3822,18 +3937,19 @@ AMX_DECLARE_NATIVE(Native::DCC_GetModalSelectValue)
 	auto values = hit->find("values");
 	if (values == hit->end() || !values->is_array())
 		return 0;
-	if (offset < 0 || offset >= static_cast<int>(values->size()))
+	if (offset < 0 || offset >= static_cast<int>(values->size())
+		|| !(*values)[offset].is_string())
 		return 0;
 
 	return amx_SetCppString(amx, params[4],
-		values->at(offset).get<std::string>(), params[5]) == AMX_ERR_NONE;
+		(*values)[offset].get<std::string>(), ClampDestSize(params[5])) == AMX_ERR_NONE;
 }
 
 // native DCC_GetModalAttachmentCount(DCC_Interaction:interaction, const custom_id[], &count);
 //
 // Returns the number of attachments that were uploaded for the file-upload
 // component identified by `custom_id`.
-AMX_DECLARE_NATIVE(Native::DCC_GetModalAttachmentCount)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetModalAttachmentCount, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetModalAttachmentCount", params, "dsr");
 
@@ -3875,10 +3991,11 @@ namespace
 		auto values = hit->find("values");
 		if (values == hit->end() || !values->is_array())
 			return nullptr;
-		if (offset < 0 || offset >= static_cast<int>(values->size()))
+		if (offset < 0 || offset >= static_cast<int>(values->size())
+			|| !(*values)[offset].is_string())
 			return nullptr;
 
-		std::string id = values->at(offset).get<std::string>();
+		std::string id = (*values)[offset].get<std::string>();
 
 		auto data_it = data.find("data");
 		if (data_it == data.end())
@@ -3899,7 +4016,7 @@ namespace
 }
 
 // native DCC_GetModalAttachmentId(DCC_Interaction:interaction, const custom_id[], offset, dest[DCC_ID_SIZE], max_size = DCC_ID_SIZE);
-AMX_DECLARE_NATIVE(Native::DCC_GetModalAttachmentId)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetModalAttachmentId, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetModalAttachmentId", params, "dsdrd");
 
@@ -3920,11 +4037,11 @@ AMX_DECLARE_NATIVE(Native::DCC_GetModalAttachmentId)
 		return 0;
 
 	return amx_SetCppString(amx, params[4],
-		id_it->get<std::string>(), params[5]) == AMX_ERR_NONE;
+		id_it->get<std::string>(), ClampDestSize(params[5])) == AMX_ERR_NONE;
 }
 
 // native DCC_GetModalAttachmentUrl(DCC_Interaction:interaction, const custom_id[], offset, dest[], max_size = sizeof dest);
-AMX_DECLARE_NATIVE(Native::DCC_GetModalAttachmentUrl)
+AMX_DEFINE_NATIVE_IMPL(DCC_GetModalAttachmentUrl, 5)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_GetModalAttachmentUrl", params, "dsdrd");
 
@@ -3945,5 +4062,5 @@ AMX_DECLARE_NATIVE(Native::DCC_GetModalAttachmentUrl)
 		return 0;
 
 	return amx_SetCppString(amx, params[4],
-		url_it->get<std::string>(), params[5]) == AMX_ERR_NONE;
+		url_it->get<std::string>(), ClampDestSize(params[5])) == AMX_ERR_NONE;
 }

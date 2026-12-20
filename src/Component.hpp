@@ -57,8 +57,8 @@ public:
 	ComponentType GetType() const { return m_Type; }
 
 protected:
-	ComponentId_t m_ID;
-	ComponentType m_Type;
+	ComponentId_t m_ID = INVALID_COMPONENT_ID;
+	ComponentType m_Type = ComponentType::ACTION_ROW;
 };
 
 
@@ -74,11 +74,11 @@ public:
 
 private:
 	std::string m_Text;
-	ButtonStyle m_Style;
+	ButtonStyle m_Style = ButtonStyle::PRIMARY;
 	std::string m_CustomID;
 	std::string m_URL;
-	bool        m_Disabled;
-	EmojiId_t   m_Emoji;
+	bool        m_Disabled = false;
+	EmojiId_t   m_Emoji = INVALID_EMOJI_ID;
 };
 
 
@@ -88,8 +88,8 @@ struct SelectOption
 	std::string label;
 	std::string value;
 	std::string description;
-	EmojiId_t   emoji;
-	bool        is_default;
+	EmojiId_t   emoji = INVALID_EMOJI_ID;
+	bool        is_default = false;
 };
 
 class SelectMenu : public Component
@@ -101,6 +101,7 @@ public:
 
 	void AddOption(std::string label, std::string value,
 		std::string description, EmojiId_t emoji, bool is_default);
+	std::size_t GetOptionCount() const { return m_Options.size(); }
 
 	nlohmann::json ToJson() const override;
 	bool Validate() const override;
@@ -108,9 +109,9 @@ public:
 private:
 	std::string m_CustomID;
 	std::string m_Placeholder;
-	int  m_MinValues;
-	int  m_MaxValues;
-	bool m_Disabled;
+	int  m_MinValues = 0;
+	int  m_MaxValues = 1;
+	bool m_Disabled = false;
 	std::vector<SelectOption> m_Options;
 };
 
@@ -133,11 +134,11 @@ public:
 
 private:
 	std::string    m_CustomID;
-	TextInputStyle m_Style;
+	TextInputStyle m_Style = TextInputStyle::SHORT;
 	std::string    m_Label;
-	int            m_MinLength;
-	int            m_MaxLength;
-	bool           m_Required;
+	int            m_MinLength = -1; // -1 = unset, omitted from JSON
+	int            m_MaxLength = -1;
+	bool           m_Required = true;
 	std::string    m_Value;
 	std::string    m_Placeholder;
 };
@@ -157,9 +158,9 @@ public:
 
 private:
 	std::string m_CustomID;
-	int  m_MinValues;
-	int  m_MaxValues;
-	bool m_Required;
+	int  m_MinValues = 0;
+	int  m_MaxValues = 1;
+	bool m_Required = true;
 };
 
 
@@ -177,7 +178,7 @@ public:
 	std::vector<ComponentId_t> const& GetComponents() const { return m_Components; }
 
 private:
-	ActionRowId_t m_ID;
+	ActionRowId_t m_ID = INVALID_ACTION_ROW_ID;
 	std::vector<ComponentId_t> m_Components;
 };
 

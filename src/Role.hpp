@@ -4,7 +4,7 @@
 #include "types.hpp"
 
 #include <string>
-#include <atomic>
+#include <unordered_map>
 
 #include <json.hpp>
 
@@ -24,11 +24,11 @@ private:
 	Snowflake_t m_Id;
 
 	std::string m_Name;
-	unsigned int m_Color;
-	bool m_Hoist;
-	unsigned int m_Position;
-	unsigned long long int m_Permissions;
-	bool m_Mentionable;
+	unsigned int m_Color = 0;
+	bool m_Hoist = false;
+	unsigned int m_Position = 0;
+	unsigned long long int m_Permissions = 0;
+	bool m_Mentionable = false;
 
 	bool _valid = false;
 
@@ -87,10 +87,12 @@ private:
 	~RoleManager() = default;
 
 private:
-	const unsigned int m_InitValue = 1;
-	std::atomic<unsigned int> m_Initialized{ 0 };
-
-	std::map<RoleId_t, Role_t> m_Roles; //PAWN role-id to actual channel map
+	std::map<RoleId_t, Role_t> m_Roles; //PAWN role-id to actual role map
+	// Secondary index snowflake -> PAWN id for FindRoleById
+	// (audit-threading #15), kept in sync by AddRole/RemoveRole.
+	std::unordered_map<Snowflake_t, RoleId_t> m_RoleIndex;
+	// Monotonic PAWN id source (audit-threading #12).
+	RoleId_t m_NextRoleId = 1;
 
 public:
 	RoleId_t AddRole(json const &data);
@@ -98,4 +100,7 @@ public:
 
 	Role_t const &FindRole(RoleId_t id);
 	Role_t const &FindRoleById(Snowflake_t const &sfid);
+
+private:
+	RoleId_t AllocateRoleId();
 };

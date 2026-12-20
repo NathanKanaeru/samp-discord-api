@@ -5,7 +5,11 @@
 #include "PawnDispatcher.hpp"
 #include "Callback.hpp"
 
+#include <cstddef>
+#include <deque>
+#include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <json.hpp>
@@ -17,8 +21,7 @@ class Message
 {
 	friend class MessageManager;
 private:
-	Message() : _valid(false)
-	{ }
+	Message() = default;
 	Message(MessageId_t pawn_id, json const &data);
 public:
 	~Message() = default;
@@ -37,9 +40,12 @@ private:
 	std::vector<UserId_t> m_UserMentions;
 	std::vector<RoleId_t> m_RoleMentions;
 
-	bool _valid;
+	bool _valid = false;
 
-	bool m_Persistent;
+	// Was uninitialised and read for every incoming message
+	// (audit-threading #7): non-persistent messages could leak in the
+	// cache forever, or a just-created message could be dropped.
+	bool m_Persistent = false;
 
 	enum class ReactionType : int
 	{
@@ -103,10 +109,18 @@ public:
 	void AddReaction(Emoji_t const& emoji);
 	bool DeleteReaction(EmojiId_t const emojiid);
 	bool EditMessage(const std::string& msg, const EmbedId_t embedid = INVALID_EMBED_ID);
-	void SetPresistent(bool persistent) { m_Persistent = persistent; };
+	// Keeps the historical (mis)spelling used by natives.cpp.
+	// Defined in Message.cpp: toggling persistence moves the message
+	// between the two bounded-cache buckets in MessageManager.
+	void SetPresistent(bool persistent);
 };
 
 
+// Cache ownership/threading (audit-threading #2): m_Messages and the
+// snowflake index are only ever touched on the main SA-MP/open.mp
+// thread. HTTP/WebSocket callbacks in Message.cpp parse/extract on
+// their own thread and Dispatch() the cache mutation + Pawn callback
+// to the main thread; natives already run there.
 class MessageManager : public Singleton<MessageManager>
 {
 	friend class Singleton<MessageManager>;
@@ -114,10 +128,52 @@ private:
 	MessageManager() = default;
 	~MessageManager() = default;
 
+public:
+	// Bounded message cache (audit-threading #11). Soft caps, FIFO
+	// eviction of the oldest entry in the bucket; an evicted id then
+	// behaves exactly like an invalid id in every native (return 0),
+	// which gamemodes already have to handle. The message that was
+	// just created / just made persistent is exempt from its own
+	// eviction pass so the callback that is about to run can use it.
+	static constexpr std::size_t kMaxNonPersistentMessages = 10000;
+	static constexpr std::size_t kMaxPersistentMessages = 10000;
+
 private:
-	std::map<MessageId_t, Message_t> m_Messages; //PAWN message-id to actual channel map
+	std::map<MessageId_t, Message_t> m_Messages; //PAWN message-id to actual message map
+
+	// Secondary index snowflake -> pawn id for O(1) FindById
+	// (audit-threading #15). The same snowflake can legitimately be
+	// cached twice (gateway MESSAGE_CREATE + REST response), so the
+	// entry also counts duplicates: deleting the indexed copy while
+	// another copy remains re-indexes the survivor instead of losing
+	// the snowflake. See EraseMessage in Message.cpp.
+	struct SnowflakeIndexEntry
+	{
+		MessageId_t id = INVALID_MESSAGE_ID;
+		std::size_t count = 0;
+	};
+	std::unordered_map<Snowflake_t, SnowflakeIndexEntry> m_MessageIndex;
+
+	// Monotonic pawn-id allocation (audit-threading #12): no reuse
+	// until wrap past INT32_MAX, O(1) amortised.
+	MessageId_t m_NextMessageId = 1;
+
+	// FIFO insert order per persistence bucket, for eviction.
+	// Entries are removed lazily (deleted/toggled ids are skipped
+	// when they reach the front) and the deques are compacted when
+	// they grow far beyond the live count, so they stay bounded by
+	// the caps above rather than by total messages ever seen.
+	std::deque<MessageId_t> m_NonPersistentOrder;
+	std::deque<MessageId_t> m_PersistentOrder;
+	std::size_t m_NonPersistentCount = 0;
+	std::size_t m_PersistentCount = 0;
 
 	MessageId_t m_CreatedMessageId = INVALID_MESSAGE_ID;
+
+	MessageId_t AllocateMessageId();
+	bool EraseMessage(MessageId_t id);
+	void EnforceCacheCaps(MessageId_t exempt_id);
+	void CompactOrderQueuesIfNeeded();
 
 public:
 	void Initialize();
@@ -133,6 +189,10 @@ public:
 
 	MessageId_t Create(json const &data);
 	bool Delete(MessageId_t id);
+
+	// Called by Message::SetPresistent after the flag flipped, so the
+	// bucket counts/order/caps stay consistent. Main thread only.
+	void OnMessagePersistentChanged(MessageId_t id);
 
 	// This is for the cache.
 	void CreateFromSnowflake(Snowflake_t channel, Snowflake_t message, pawn_cb::Callback_t&& callback);

@@ -8,6 +8,46 @@
 #define AMX_DEFINE_NATIVE(native) \
 	{#native, Native::native},
 
+// Crash guard for the Pawn boundary (audit-threading #8/#17). Every native
+// definition in natives.cpp goes through AMX_DEFINE_NATIVE_IMPL, which
+// generates the public Native::DCC_* entry point as a thin wrapper around
+// the real body (a static *_impl function):
+//   * CHECK_PARAMS validates params[0] (argument count in bytes) against
+//     the minimum the body actually reads, so a gamemode compiled against
+//     an older/newer include returns 0 instead of reading past the
+//     arguments it sent. The minimum counts defaulted arguments too,
+//     because the bodies read them unconditionally and the Pawn compiler
+//     always sends defaults from the current include; variadic callback
+//     arguments are not counted (Callback::Prepare validates those).
+//   * Any C++ exception escaping the body is caught, logged (sampled) and
+//     turned into a 0 return instead of unwinding through the plugin ABI
+//     into the server. Side effects already performed before the throw
+//     are not rolled back.
+// Signatures of the 143 natives are unchanged.
+namespace NativeGuard
+{
+	typedef cell (*ImplFn)(AMX *amx, cell *params);
+	bool CheckParams(const char *native_name, int min_params, cell *params);
+	cell Run(const char *native_name, int min_params, ImplFn impl,
+		AMX *amx, cell *params);
+}
+
+// Expects a `cell *params` in scope; returns 0 from the enclosing
+// function when fewer than min_params arguments were sent.
+#define CHECK_PARAMS(native_name, min_params) \
+	do { \
+		if (!NativeGuard::CheckParams(native_name, min_params, params)) \
+			return 0; \
+	} while (0)
+
+#define AMX_DEFINE_NATIVE_IMPL(native, min_params) \
+	static cell native##_impl(AMX *amx, cell *params); \
+	cell AMX_NATIVE_CALL Native::native(AMX *amx, cell *params) \
+	{ \
+		return NativeGuard::Run(#native, min_params, &native##_impl, amx, params); \
+	} \
+	static cell native##_impl(AMX *amx, cell *params)
+
 
 namespace Native
 {

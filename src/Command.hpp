@@ -16,6 +16,7 @@ static Command_t InvalidCommand;
 
 enum class COMMAND_OPTION_TYPE : int
 {
+	OPTION_INVALID = 0, // unset; never sent to Discord
 	OPTION_SUB_COMMAND = 1,
 	OPTION_SUB_COMMAND_GROUP = 2,
 	OPTION_STRING = 3,
@@ -23,7 +24,12 @@ enum class COMMAND_OPTION_TYPE : int
 	OPTION_BOOLEAN = 5,
 	OPTION_USER = 6,
 	OPTION_CHANNEL = 7,
-	OPTION_ROLE = 8
+	OPTION_ROLE = 8,
+	// API v10 additions (additive; existing values unchanged), mirrored
+	// in discord-connector.inc.in / DCC_AddCommandOption.
+	OPTION_MENTIONABLE = 9,
+	OPTION_NUMBER = 10,
+	OPTION_ATTACHMENT = 11
 };
 
 class CommandOption
@@ -31,7 +37,7 @@ class CommandOption
 private:
 	Command_t & m_CommandParent = InvalidCommand;
 	CommandOption_t & m_OptionParent = InvalidCommandOption;
-	COMMAND_OPTION_TYPE m_Type;
+	COMMAND_OPTION_TYPE m_Type = COMMAND_OPTION_TYPE::OPTION_INVALID;
 	std::map<std::string, CommandOption_t> m_ChildOptions;
 	std::string m_Name;
 	std::string m_Description;
@@ -137,16 +143,26 @@ public:
 		m_Permissions.emplace(role, permission);
 	}*/
 	void DeleteFromDiscord();
+
+	// Pawn id of this command inside CommandManager (INVALID until the
+	// manager assigns one). Lets async HTTP completions find the command
+	// again on the main thread instead of capturing a raw `this`.
+	CommandId_t GetPawnId() const { return m_PawnId; }
+	void SetPawnId(CommandId_t id) { m_PawnId = id; }
+	Snowflake_t const &GetId() const { return m_ID; }
+	void SetId(Snowflake_t const &id) { m_ID = id; }
+	bool IsValid() const { return m_Valid; }
 private:
 	Snowflake_t m_ID;
 	std::string m_Name;
 	std::string m_Description;
-	GuildId_t m_Guild;
+	GuildId_t m_Guild = INVALID_GUILD_ID;
 	bool m_DefaultEveryone = true;
 	std::map<std::string, CommandOption_t> m_Options;
 	//std::map<RoleId_t, bool> m_Permissions;
 	std::string m_Callback;
 	bool m_Valid = false;
+	CommandId_t m_PawnId = INVALID_COMMAND_ID;
 };
 
 class CommandManager : public Singleton<CommandManager>
@@ -160,7 +176,9 @@ private:
 	std::map<CommandId_t, Command_t> m_Commands;
 	const unsigned int m_InitValue = 1;
 	std::atomic<unsigned int> m_Initialized{ 0 };
-	unsigned int m_InitGuilds = 0;
+	std::atomic<bool> m_HandlersRegistered{ false };
+	// Monotonic pawn ids (audit-threading #12), main thread only.
+	CommandId_t m_NextCommandId = 1;
 public:
 	void Initialize();
 	void ParseOptionData(Command_t& command, nlohmann::json& option_json, CommandOption_t & parent_option = InvalidCommandOption);
@@ -173,6 +191,9 @@ public:
 
 	bool IsInitialized()
 	{
-		return m_Initialized == m_InitValue;
+		return m_Initialized.load() >= m_InitValue;
 	}
+	// Called on the main thread when the READY command fetch chain
+	// finishes (successfully or not, so init never hangs).
+	void MarkInitialized();
 };	

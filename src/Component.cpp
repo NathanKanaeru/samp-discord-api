@@ -2,10 +2,32 @@
 #include "Emoji.hpp"
 #include "Logger.hpp"
 
+#include <limits>
+
 using json = nlohmann::json;
 
 namespace
 {
+	// Next monotonic pawn id, wrapping to a free-id scan instead of
+	// overflowing signed cell (audit-threading #12). Returns 0 when
+	// no id is free.
+	template <typename Id_t, typename Map_t>
+	Id_t NextMonotonicId(Id_t &counter, Map_t const &map)
+	{
+		for (int attempt = 0; attempt < 2; ++attempt)
+		{
+			while (counter > 0
+				&& counter < std::numeric_limits<Id_t>::max())
+			{
+				Id_t const candidate = counter++;
+				if (map.find(candidate) == map.end())
+					return candidate;
+			}
+			counter = 1; // wrapped: reuse only ids that are free
+		}
+		return 0;
+	}
+
 	// Adds an "emoji" field to the given JSON object referenced by `j`.
 	// Discord expects either { "name": "🙂" } for unicode or
 	// { "id": "1234567" } for custom guild emojis.
@@ -409,7 +431,16 @@ json ActionRow::ToJson() const
 ComponentId_t ComponentManager::CreateButton(std::string text, ButtonStyle style,
 	std::string custom_id, std::string url, bool disabled, EmojiId_t emoji)
 {
-	ComponentId_t id = m_NextComponentID++;
+	if (style < ButtonStyle::PRIMARY || style > ButtonStyle::LINK)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create button: invalid style {}",
+			static_cast<int>(style));
+		return INVALID_COMPONENT_ID;
+	}
+	ComponentId_t id = NextMonotonicId(m_NextComponentID, m_Components);
+	if (id == INVALID_COMPONENT_ID)
+		return INVALID_COMPONENT_ID;
 	m_Components.emplace(id, Component_t(new Button(id,
 		std::move(text), style, std::move(custom_id), std::move(url),
 		disabled, emoji)));
@@ -419,7 +450,23 @@ ComponentId_t ComponentManager::CreateButton(std::string text, ButtonStyle style
 ComponentId_t ComponentManager::CreateSelectMenu(ComponentType type, std::string custom_id,
 	std::string placeholder, int min_values, int max_values, bool disabled)
 {
-	ComponentId_t id = m_NextComponentID++;
+	switch (type)
+	{
+	case ComponentType::STRING_SELECT:
+	case ComponentType::USER_SELECT:
+	case ComponentType::ROLE_SELECT:
+	case ComponentType::MENTIONABLE_SELECT:
+	case ComponentType::CHANNEL_SELECT:
+		break;
+	default:
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create select menu: type {} is not a select type",
+			static_cast<int>(type));
+		return INVALID_COMPONENT_ID;
+	}
+	ComponentId_t id = NextMonotonicId(m_NextComponentID, m_Components);
+	if (id == INVALID_COMPONENT_ID)
+		return INVALID_COMPONENT_ID;
 	m_Components.emplace(id, Component_t(new SelectMenu(id, type,
 		std::move(custom_id), std::move(placeholder), min_values, max_values, disabled)));
 	return id;
@@ -431,6 +478,13 @@ bool ComponentManager::AddSelectMenuOption(ComponentId_t menu, std::string label
 	auto const& comp = FindComponent(menu);
 	if (!comp || comp->GetType() != ComponentType::STRING_SELECT)
 		return false;
+	// Discord caps string-select options at 25.
+	if (static_cast<SelectMenu*>(comp.get())->GetOptionCount() >= 25)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"select menu {}: at most 25 options allowed", menu);
+		return false;
+	}
 
 	static_cast<SelectMenu*>(comp.get())->AddOption(
 		std::move(label), std::move(value), std::move(description), emoji, is_default);
@@ -441,7 +495,16 @@ ComponentId_t ComponentManager::CreateTextInput(std::string custom_id, TextInput
 	std::string label, int min_length, int max_length, bool required,
 	std::string value, std::string placeholder)
 {
-	ComponentId_t id = m_NextComponentID++;
+	if (style != TextInputStyle::SHORT && style != TextInputStyle::PARAGRAPH)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"can't create text input: invalid style {}",
+			static_cast<int>(style));
+		return INVALID_COMPONENT_ID;
+	}
+	ComponentId_t id = NextMonotonicId(m_NextComponentID, m_Components);
+	if (id == INVALID_COMPONENT_ID)
+		return INVALID_COMPONENT_ID;
 	m_Components.emplace(id, Component_t(new TextInput(id,
 		std::move(custom_id), style, std::move(label),
 		min_length, max_length, required,
@@ -452,7 +515,9 @@ ComponentId_t ComponentManager::CreateTextInput(std::string custom_id, TextInput
 ComponentId_t ComponentManager::CreateFileUpload(std::string custom_id,
 	int min_values, int max_values, bool required)
 {
-	ComponentId_t id = m_NextComponentID++;
+	ComponentId_t id = NextMonotonicId(m_NextComponentID, m_Components);
+	if (id == INVALID_COMPONENT_ID)
+		return INVALID_COMPONENT_ID;
 	m_Components.emplace(id, Component_t(new FileUpload(id,
 		std::move(custom_id), min_values, max_values, required)));
 	return id;
@@ -460,7 +525,9 @@ ComponentId_t ComponentManager::CreateFileUpload(std::string custom_id,
 
 ActionRowId_t ComponentManager::CreateActionRow()
 {
-	ActionRowId_t id = m_NextActionRowID++;
+	ActionRowId_t id = NextMonotonicId(m_NextActionRowID, m_ActionRows);
+	if (id == INVALID_ACTION_ROW_ID)
+		return INVALID_ACTION_ROW_ID;
 	m_ActionRows.emplace(id, ActionRow_t(new ActionRow(id)));
 	return id;
 }

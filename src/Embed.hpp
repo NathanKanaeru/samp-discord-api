@@ -20,7 +20,7 @@ struct EmbedField
 	}
 	std::string const _name;
 	std::string const _value;
-	bool _inline_;
+	bool _inline_ = false;
 };
 
 class Embed
@@ -32,6 +32,9 @@ public:
 
 	bool AddField(std::string const& name, std::string const& value, bool inline_ = false)
 	{
+		// Discord rejects embeds with more than 25 fields.
+		if (_fields.size() >= 25)
+			return false;
 		_fields.emplace_back(name, value, inline_);
 		return true;
 	}
@@ -124,7 +127,7 @@ public:
 	}
 private:
 	std::string _title, _description, _url, _timestamp, _footer_text, _footer_icon_url, _thumbnail_url, _image_url;
-	int _color;
+	int _color = 0;
 	std::vector<EmbedField> _fields;
 };
 
@@ -140,6 +143,8 @@ private:
 	const unsigned int m_InitValue = 1;
 	std::atomic<unsigned int> m_Initialized{ 0 };
 	std::map<EmbedId_t, Embed_t> m_Embeds;
+	// Monotonic pawn ids (audit-threading #12), main thread only.
+	EmbedId_t m_NextEmbedId = 1;
 public:
 	EmbedId_t AddEmbed(std::string const & title, std::string const & description, std::string const & url, std::string const& timestamp, int color, std::string const & footer_text, std::string const & footer_icon_url,
 		std::string const & thumbnail_url, std::string const & image_url);

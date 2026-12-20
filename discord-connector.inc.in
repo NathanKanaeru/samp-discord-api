@@ -11,13 +11,25 @@
 
 
 
+// Discord channel types. Values 0-4 are the original set (unchanged);
+// 5-16 were added additively so DCC_GetChannelType results for newer
+// channel kinds have names. Values 7, 8 and 9 are unassigned by Discord.
 enum DCC_ChannelType
 {
 	GUILD_TEXT = 0,
 	DM = 1,
 	GUILD_VOICE = 2,
 	GROUP_DM = 3,
-	GUILD_CATEGORY = 4
+	GUILD_CATEGORY = 4,
+	GUILD_ANNOUNCEMENT = 5, // formerly GUILD_NEWS
+	GUILD_STORE = 6, // removed by Discord; kept so old data still maps
+	ANNOUNCEMENT_THREAD = 10,
+	PUBLIC_THREAD = 11,
+	PRIVATE_THREAD = 12,
+	GUILD_STAGE_VOICE = 13,
+	GUILD_DIRECTORY = 14,
+	GUILD_FORUM = 15,
+	GUILD_MEDIA = 16
 };
 
 enum DCC_UserPresenceStatus
@@ -108,8 +120,44 @@ enum DCC_CommandOptionType
 	DCC_OPTION_BOOLEAN = 5,
 	DCC_OPTION_USER = 6,
 	DCC_OPTION_CHANNEL = 7,
-	DCC_OPTION_ROLE = 8
+	DCC_OPTION_ROLE = 8,
+	DCC_OPTION_MENTIONABLE = 9,
+	DCC_OPTION_NUMBER = 10,
+	DCC_OPTION_ATTACHMENT = 11
 };
+
+// Gateway intents. The plugin reads the bitmask before the gamemode
+// loads, from the DCC_BOT_INTENTS environment variable or the
+// discord_bot_intents server.cfg entry; these constants exist so a
+// gamemode can compute and document the mask it needs, e.g.
+//   DCC_INTENT_GUILDS | DCC_INTENT_GUILD_MESSAGES |
+//   DCC_INTENT_MESSAGE_CONTENT
+// Without a configured value the plugin requests DCC_INTENT_ALL.
+// GUILD_MEMBERS, GUILD_PRESENCES and MESSAGE_CONTENT are privileged:
+// enable them in the Discord Developer Portal or Discord closes the
+// gateway connection with code 4014.
+#define DCC_INTENT_GUILDS (1)
+#define DCC_INTENT_GUILD_MEMBERS (2)
+#define DCC_INTENT_GUILD_MODERATION (4)
+#define DCC_INTENT_GUILD_EXPRESSIONS (8)
+#define DCC_INTENT_GUILD_INTEGRATIONS (16)
+#define DCC_INTENT_GUILD_WEBHOOKS (32)
+#define DCC_INTENT_GUILD_INVITES (64)
+#define DCC_INTENT_GUILD_VOICE_STATES (128)
+#define DCC_INTENT_GUILD_PRESENCES (256)
+#define DCC_INTENT_GUILD_MESSAGES (512)
+#define DCC_INTENT_GUILD_MESSAGE_REACTIONS (1024)
+#define DCC_INTENT_GUILD_MESSAGE_TYPING (2048)
+#define DCC_INTENT_DIRECT_MESSAGES (4096)
+#define DCC_INTENT_DIRECT_MESSAGE_REACTIONS (8192)
+#define DCC_INTENT_DIRECT_MESSAGE_TYPING (16384)
+#define DCC_INTENT_MESSAGE_CONTENT (32768)
+#define DCC_INTENT_GUILD_SCHEDULED_EVENTS (65536)
+#define DCC_INTENT_AUTO_MODERATION_CONFIGURATION (1048576)
+#define DCC_INTENT_AUTO_MODERATION_EXECUTION (2097152)
+#define DCC_INTENT_GUILD_MESSAGE_POLLS (16777216)
+#define DCC_INTENT_DIRECT_MESSAGE_POLLS (33554432)
+#define DCC_INTENT_ALL (53608447)
 
 // natives
 //  channels

@@ -7,6 +7,8 @@
 
 #include <string>
 #include <atomic>
+#include <map>
+#include <unordered_map>
 
 #include <json.hpp>
 
@@ -29,6 +31,10 @@ public:
 		GUILD_CATEGORY = 4,
 		GUILD_NEWS = 5,
 		GUILD_STORE = 6
+		// Discord also sends 10-16 (threads/stage/directory/forum/media).
+		// They are stored as their raw value cast to Type, exactly as
+		// before, so DCC_GetChannelType keeps returning the wire value;
+		// Channel.cpp treats every non-DM type as a guild channel.
 	};
 
 public:
@@ -43,7 +49,13 @@ private:
 
 	GuildId_t m_GuildId = INVALID_GUILD_ID;
 
-	Type m_Type;
+	// Default-initialised so a Channel built from invalid JSON never
+	// carries an indeterminate type (audit-threading #7). Such an
+	// object also has m_Valid == false and ChannelManager refuses to
+	// put it in the cache at all (see AddChannel), so Find* can never
+	// hand a half-built channel to a native.
+	Type m_Type = Type::GUILD_TEXT;
+	bool m_Valid = false;
 
 	std::string
 		m_Name,
@@ -91,6 +103,10 @@ public:
 	{
 		return m_ParentId;
 	}
+	inline bool IsValid() const
+	{
+		return m_Valid;
+	}
 
 	void SendMessage(std::string &&msg, pawn_cb::Callback_t &&cb, EmbedId_t embed = INVALID_EMBED_ID, std::vector<ActionRowId_t> const &rows = {});
 	void SendEmbeddedMessage(const Embed_t & embed, std::string&& msg, pawn_cb::Callback_t&& cb);
@@ -105,6 +121,13 @@ public:
 };
 
 
+// Cache ownership/threading (audit-threading #2): m_Channels and
+// m_ChannelIndex are only ever touched on the main SA-MP/open.mp
+// thread. HTTP/WebSocket callbacks in Channel.cpp parse on their own
+// thread and Dispatch() the cache mutation + Pawn callback to the
+// main thread; natives already run there. No mutex is taken here on
+// purpose: Find* returns a reference into the map, so locking inside
+// the manager could not make cross-thread use safe anyway.
 class ChannelManager : public Singleton<ChannelManager>
 {
 	friend class Singleton<ChannelManager>;
@@ -117,7 +140,21 @@ private:
 	std::atomic<unsigned int> m_Initialized{ 0 };
 
 	std::map<ChannelId_t, Channel_t> m_Channels; //PAWN channel-id to actual channel map
+	// Secondary index snowflake -> pawn id for O(1) FindChannelById
+	// (audit-threading #15). Kept in sync on every insert/erase;
+	// channels are de-duplicated by snowflake in AddChannel, so one
+	// entry per snowflake is enough.
+	std::unordered_map<Snowflake_t, ChannelId_t> m_ChannelIndex;
+	// Monotonic pawn-id allocation (audit-threading #12): ids are not
+	// reused until the counter wraps past INT32_MAX, so a stale
+	// DCC_Channel held by a gamemode cannot silently point at a
+	// different channel, and allocation is O(1) amortised instead of
+	// a scan from 1 on every insert.
+	ChannelId_t m_NextChannelId = 1;
 	ChannelId_t m_CreatedChannelId = INVALID_CHANNEL_ID;
+
+	ChannelId_t AllocateChannelId();
+	bool EraseChannel(ChannelId_t id);
 
 public:
 	void Initialize();
@@ -128,6 +165,10 @@ public:
 	ChannelId_t GetCreatedGuildChannelId() const
 	{
 		return m_CreatedChannelId;
+	}
+	void SetCreatedGuildChannelId(ChannelId_t id)
+	{
+		m_CreatedChannelId = id;
 	}
 
 	ChannelId_t AddChannel(json const &data, GuildId_t guild_id = 0);
