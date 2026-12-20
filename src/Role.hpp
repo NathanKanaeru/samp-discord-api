@@ -29,6 +29,15 @@ private:
 	unsigned int m_Position = 0;
 	unsigned long long int m_Permissions = 0;
 	bool m_Mentionable = false;
+	// Fields the original surface did not store (phase 2 member
+	// domain). Empty string = absent/null on Discord's side;
+	// m_TagsJson is the compact JSON dump of the role "tags" object
+	// ("" when absent), m_Flags the DCC_ROLE_FLAG_* bitfield.
+	std::string m_Icon;
+	std::string m_UnicodeEmoji;
+	bool m_Managed = false;
+	unsigned long long int m_Flags = 0;
+	std::string m_TagsJson;
 
 	bool _valid = false;
 
@@ -64,6 +73,26 @@ public:
 	inline bool IsMentionable() const
 	{
 		return m_Mentionable;
+	}
+	inline std::string const &GetIcon() const
+	{
+		return m_Icon;
+	}
+	inline std::string const &GetUnicodeEmoji() const
+	{
+		return m_UnicodeEmoji;
+	}
+	inline bool IsManaged() const
+	{
+		return m_Managed;
+	}
+	inline decltype(m_Flags) GetFlags() const
+	{
+		return m_Flags;
+	}
+	inline std::string const &GetTagsJson() const
+	{
+		return m_TagsJson;
 	}
 
 	inline bool IsValid() const

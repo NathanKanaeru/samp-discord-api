@@ -1,5 +1,9 @@
 #include "sdk.hpp"
 #include "natives.hpp"
+#include "natives_message.hpp"
+#include "natives_guild.hpp"
+#include "natives_channel.hpp"
+#include "natives_member.hpp"
 #include "Callback.hpp"
 #include "PawnDispatcher.hpp"
 #include "Network.hpp"
@@ -737,7 +741,16 @@ PLUGIN_EXPORT int PLUGIN_CALL AmxLoad(AMX *amx)
 	std::lock_guard<std::mutex> lock(g_InitMutex);
 	samplog::Api::Get()->RegisterAmx(amx);
 	pawn_cb::AddAmx(amx);
-	return amx_Register(amx, native_list, -1);
+	int result = amx_Register(amx, native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, message_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, guild_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, channel_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, member_native_list, -1);
+	return result;
 }
 
 PLUGIN_EXPORT int PLUGIN_CALL AmxUnload(AMX *amx)

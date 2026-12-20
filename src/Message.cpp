@@ -1,6 +1,7 @@
 #include "Message.hpp"
 #include "User.hpp"
 #include "Channel.hpp"
+#include "Guild.hpp"
 #include "Role.hpp"
 #include "Network.hpp"
 #include "PawnDispatcher.hpp"
@@ -10,6 +11,8 @@
 #include "Emoji.hpp"
 #include "Embed.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
@@ -35,6 +38,47 @@ struct ScopedCreatedMessageId
 	ScopedCreatedMessageId(ScopedCreatedMessageId const &) = delete;
 	ScopedCreatedMessageId &operator=(ScopedCreatedMessageId const &) = delete;
 };
+
+// Snowflake -> pawn id for the phase-2 forwards. Main thread only
+// (every cache is); INVALID_* when the object is not cached, in
+// which case the forward still carries the snowflake string.
+ChannelId_t LookupChannelPawn(Snowflake_t const &channel_id)
+{
+	if (channel_id.empty())
+		return INVALID_CHANNEL_ID;
+	Channel_t const &channel =
+		ChannelManager::Get()->FindChannelById(channel_id);
+	return channel ? channel->GetPawnId() : INVALID_CHANNEL_ID;
+}
+
+GuildId_t LookupGuildPawn(Snowflake_t const &guild_id,
+	ChannelId_t channel_pawn)
+{
+	if (!guild_id.empty())
+	{
+		Guild_t const &guild = GuildManager::Get()->FindGuildById(guild_id);
+		if (guild)
+			return guild->GetPawnId();
+	}
+	// DM / thread payloads may omit guild_id; the cached channel
+	// still knows its guild.
+	if (channel_pawn != INVALID_CHANNEL_ID)
+	{
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannel(channel_pawn);
+		if (channel)
+			return channel->GetGuildId();
+	}
+	return INVALID_GUILD_ID;
+}
+
+UserId_t LookupUserPawn(Snowflake_t const &user_id)
+{
+	if (user_id.empty())
+		return INVALID_USER_ID;
+	User_t const &user = UserManager::Get()->FindUserById(user_id);
+	return user ? user->GetPawnId() : INVALID_USER_ID;
+}
 } // namespace
 
 // Out-of-line definitions for the C++14 static constexpr caps.
@@ -80,8 +124,17 @@ Message::Message(MessageId_t pawn_id, json const &data) : m_PawnId(pawn_id)
 	User_t const &user = UserManager::Get()->FindUserById(author_id);
 	m_Author = user ? user->GetPawnId() : INVALID_USER_ID;
 
+	ApplyMentions(data);
+	ApplyExtraFields(data);
+}
+
+void Message::ApplyMentions(json const &data)
+{
+	// Replace, not append: an edit can remove mentions, and
+	// UpdateFromJson() reuses this for MESSAGE_UPDATE payloads.
 	if (utils::IsValidJson(data, "mentions", json::value_t::array))
 	{
+		m_UserMentions.clear();
 		for (auto &c : data["mentions"])
 		{
 			std::string mu_id;
@@ -96,6 +149,7 @@ Message::Message(MessageId_t pawn_id, json const &data) : m_PawnId(pawn_id)
 
 	if (utils::IsValidJson(data, "mention_roles", json::value_t::array))
 	{
+		m_RoleMentions.clear();
 		for (auto &c : data["mention_roles"])
 		{
 			// Discord sends mention_roles as an array of snowflake
@@ -111,6 +165,110 @@ Message::Message(MessageId_t pawn_id, json const &data) : m_PawnId(pawn_id)
 				m_RoleMentions.push_back(mr->GetPawnId());
 		}
 	}
+}
+
+void Message::ApplyExtraFields(json const &data)
+{
+	if (!data.is_object())
+		return;
+
+	std::int64_t int_value = 0;
+	if (utils::TryGetJsonInt(data, "type", int_value))
+		m_Type = static_cast<int>(int_value);
+	if (utils::TryGetJsonInt(data, "flags", int_value))
+		m_Flags = int_value;
+
+	bool bool_value = false;
+	if (utils::TryGetJsonBool(data, "pinned", bool_value))
+		m_Pinned = bool_value;
+
+	std::string text;
+	if (utils::TryGetJsonString(data, "timestamp", text))
+		m_Timestamp = text;
+	// edited_timestamp is explicitly null on a never-edited message.
+	json const *edited = utils::FindJsonValue(data, "edited_timestamp");
+	if (edited != nullptr)
+		m_EditedTimestamp = edited->is_string()
+			? edited->get<std::string>() : std::string();
+	if (utils::TryGetJsonString(data, "webhook_id", text))
+		m_WebhookId = text;
+
+	json const *reference = utils::FindJsonValue(data, "message_reference");
+	if (reference != nullptr && reference->is_object()
+		&& utils::TryGetJsonString(*reference, "message_id", text))
+		m_ReferencedMessageId = text;
+
+	json array;
+	if (utils::TryGetJsonArray(data, "attachments", array))
+		m_AttachmentCount = array.size();
+	if (utils::TryGetJsonArray(data, "embeds", array))
+		m_EmbedCount = array.size();
+	if (utils::TryGetJsonArray(data, "sticker_items", array))
+		m_StickerCount = array.size();
+
+	json const *poll = utils::FindJsonValue(data, "poll");
+	if (poll != nullptr)
+		m_HasPoll = poll->is_object();
+}
+
+bool Message::UpdateFromJson(json const &data)
+{
+	if (!data.is_object())
+		return false;
+
+	bool touched = false;
+	std::string text;
+	if (utils::TryGetJsonString(data, "content", text))
+	{
+		m_Content = text;
+		touched = true;
+	}
+	bool bool_value = false;
+	if (utils::TryGetJsonBool(data, "tts", bool_value))
+	{
+		m_IsTts = bool_value;
+		touched = true;
+	}
+	if (utils::TryGetJsonBool(data, "mention_everyone", bool_value))
+	{
+		m_MentionsEveryone = bool_value;
+		touched = true;
+	}
+	if (utils::IsValidJson(data, "mentions", json::value_t::array)
+		|| utils::IsValidJson(data, "mention_roles", json::value_t::array))
+	{
+		ApplyMentions(data);
+		touched = true;
+	}
+	// Author/channel never change for a message, but a partial
+	// payload may be the first time they are resolvable in cache
+	// (e.g. the author was cached after MESSAGE_CREATE).
+	if (utils::TryGetJsonValue(data, text, "author", "id"))
+	{
+		User_t const &user = UserManager::Get()->FindUserById(text);
+		if (user)
+		{
+			m_Author = user->GetPawnId();
+			touched = true;
+		}
+	}
+	if (utils::TryGetJsonString(data, "channel_id", text))
+	{
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannelById(text);
+		if (channel)
+		{
+			m_Channel = channel->GetPawnId();
+			touched = true;
+		}
+	}
+
+	ApplyExtraFields(data);
+	return touched
+		|| utils::FindJsonValue(data, "embeds") != nullptr
+		|| utils::FindJsonValue(data, "attachments") != nullptr
+		|| utils::FindJsonValue(data, "pinned") != nullptr
+		|| utils::FindJsonValue(data, "edited_timestamp") != nullptr;
 }
 
 void Message::SetPresistent(bool persistent)
@@ -143,23 +301,15 @@ void Message::AddReaction(Emoji_t const& emoji)
 	if (!channel)
 		return;
 
+	// Discord wants the emoji URL-encoded as one path segment:
+	// "name:id" for custom emoji, the raw UTF-8 character for
+	// unicode emoji. UrlEncodePathSegment zero-pads every %XX (the
+	// old hand-rolled loop emitted e.g. "%9" for a byte < 0x10,
+	// which Discord rejects) and encodes the ':' separator.
 	std::string emoji_str = emoji->GetName();
-
 	if (emoji->GetSnowflake() != "")
-	{
 		emoji_str += ":" + emoji->GetSnowflake();
-	}
-	else
-	{
-		// This is a sort of hacky way thing, discord wants utf8 in hex: %F0%9F%99%82 (for hammer)
-		// I did attempt to just send the unicode to it, but I had a 400 BAD REQUEST, this worked however.
-		std::stringstream conversion;
-		for (size_t i = 0; i < emoji_str.size(); i++)
-		{
-			conversion << "%" << std::hex << static_cast<unsigned int>(static_cast<unsigned char>(emoji_str[i]));
-		}
-		emoji_str = conversion.str();
-	}
+	emoji_str = utils::UrlEncodePathSegment(emoji_str);
 	Network::Get()->Http().Put(fmt::format(
 		"/channels/{:s}/messages/{:s}/reactions/{}/@me", channel->GetId(), GetId(), emoji_str
 	));
@@ -183,22 +333,11 @@ bool Message::DeleteReaction(EmojiId_t const emojiid)
 			return false;
 		}
 
+		// Same single-segment encoding as AddReaction().
+		std::string emoji_str = emoji->GetName();
 		if (emoji->GetSnowflake() != "")
-		{
-			// custom emoji
-			url += fmt::format("/{:s}:{:s}", emoji->GetName(), emoji->GetSnowflake());
-		}
-		else
-		{
-			// unicode emoji
-			std::stringstream conversion;
-			std::string emoji_name = emoji->GetName();
-			for (size_t i = 0; i < emoji_name.size(); i++)
-			{
-				conversion << "%" << std::hex << static_cast<unsigned int>(static_cast<unsigned char>(emoji_name[i]));
-			}
-			url += fmt::format("/{:s}", conversion.str());
-		}
+			emoji_str += ":" + emoji->GetSnowflake();
+		url += "/" + utils::UrlEncodePathSegment(emoji_str);
 	}
 
 	Network::Get()->Http().Delete(url);
@@ -437,6 +576,220 @@ void MessageManager::Initialize()
 			}
 		});
 	});
+
+	// ---- Phase-2 dispatch forwards (message domain) ----
+	// Every handler below extracts plain strings/ints on the
+	// WebSocket thread and does cache work + the Pawn forward on
+	// the main thread, exactly like the handlers above. Unlike
+	// DCC_OnMessageDelete/DCC_OnMessageReaction they fire even when
+	// the message is not cached: the snowflake strings are always
+	// passed, pawn ids are INVALID_* for uncached objects.
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_UPDATE, [](json const &data)
+	{
+		Snowflake_t message_id, channel_id, guild_id;
+		if (!utils::TryGetJsonString(data, "id", message_id)
+			|| message_id.empty())
+			return;
+		utils::TryGetJsonString(data, "channel_id", channel_id);
+		utils::TryGetJsonString(data, "guild_id", guild_id);
+
+		json payload = data;
+		PawnDispatcher::Get()->Dispatch(
+			[payload = std::move(payload), message_id, channel_id, guild_id]() mutable
+		{
+			// Refresh the cache first so the forward (and every
+			// getter it calls) sees the new content. A full
+			// payload for an uncached message is cached just for
+			// this forward, mirroring MESSAGE_CREATE; a partial
+			// payload (embed resolution etc.) cannot build a
+			// Message, so `message` stays INVALID and only the
+			// snowflakes identify it.
+			bool created_new = false;
+			MessageId_t const message = MessageManager::Get()->ApplyUpdate(
+				payload, true, &created_new);
+			ChannelId_t const channel = LookupChannelPawn(channel_id);
+			GuildId_t const guild = LookupGuildPawn(guild_id, channel);
+
+			// forward DCC_OnMessageUpdate(DCC_Message:message,
+			//     DCC_Channel:channel, DCC_Guild:guild,
+			//     const message_id[], const channel_id[],
+			//     const guild_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnMessageUpdate",
+				message, channel, guild,
+				message_id.c_str(), channel_id.c_str(), guild_id.c_str());
+
+			if (created_new && message != INVALID_MESSAGE_ID)
+			{
+				Message_t const &created =
+					MessageManager::Get()->Find(message);
+				if (created && !created->Persistent())
+					MessageManager::Get()->Delete(message);
+			}
+		});
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_DELETE_BULK, [](json const &data)
+	{
+		Snowflake_t channel_id, guild_id;
+		if (!utils::TryGetJsonString(data, "channel_id", channel_id))
+			return;
+		utils::TryGetJsonString(data, "guild_id", guild_id);
+
+		json ids;
+		if (!utils::TryGetJsonArray(data, "ids", ids))
+			return;
+		std::vector<Snowflake_t> message_ids;
+		for (auto const &entry : ids)
+		{
+			if (!entry.is_string())
+				continue;
+			Snowflake_t const id = entry.get<std::string>();
+			if (!id.empty() && id.size() <= 20)
+				message_ids.push_back(id);
+			if (message_ids.size() >= 100)
+				break; // Discord caps bulk delete at 100
+		}
+		if (message_ids.empty())
+			return;
+
+		PawnDispatcher::Get()->Dispatch(
+			[message_ids = std::move(message_ids), channel_id, guild_id]() mutable
+		{
+			ChannelId_t const channel = LookupChannelPawn(channel_id);
+			GuildId_t const guild = LookupGuildPawn(guild_id, channel);
+
+			// Flat cell array with DCC_ID_SIZE (21) stride, matching
+			// `const message_ids[][DCC_ID_SIZE]` in Pawn.
+			constexpr std::size_t kIdStride = 21;
+			std::vector<cell> flat(message_ids.size() * kIdStride, 0);
+			for (std::size_t i = 0; i < message_ids.size(); ++i)
+			{
+				std::size_t const len =
+					std::min(message_ids[i].size(), kIdStride - 1);
+				for (std::size_t j = 0; j < len; ++j)
+					flat[i * kIdStride + j] =
+						static_cast<unsigned char>(message_ids[i][j]);
+			}
+
+			// forward DCC_OnMessageDeleteBulk(DCC_Channel:channel,
+			//     DCC_Guild:guild, const channel_id[],
+			//     const guild_id[],
+			//     const message_ids[][DCC_ID_SIZE], count);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnMessageDeleteBulk",
+				channel, guild, channel_id.c_str(), guild_id.c_str(),
+				flat, static_cast<int>(message_ids.size()));
+
+			// Evict after the forward so getters still work inside
+			// it, same order as DCC_OnMessageDelete.
+			for (auto const &id : message_ids)
+				MessageManager::Get()->DeleteBySnowflake(id);
+		});
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::CHANNEL_PINS_UPDATE, [](json const &data)
+	{
+		Snowflake_t channel_id, guild_id;
+		std::string last_pin_timestamp;
+		if (!utils::TryGetJsonString(data, "channel_id", channel_id))
+			return;
+		utils::TryGetJsonString(data, "guild_id", guild_id);
+		// Null when the last pin was removed.
+		utils::TryGetJsonString(data, "last_pin_timestamp",
+			last_pin_timestamp);
+
+		PawnDispatcher::Get()->Dispatch(
+			[channel_id, guild_id, last_pin_timestamp]() mutable
+		{
+			ChannelId_t const channel = LookupChannelPawn(channel_id);
+			GuildId_t const guild = LookupGuildPawn(guild_id, channel);
+			// forward DCC_OnChannelPinsUpdate(DCC_Channel:channel,
+			//     DCC_Guild:guild, const channel_id[],
+			//     const guild_id[], const last_pin_timestamp[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnChannelPinsUpdate",
+				channel, guild, channel_id.c_str(), guild_id.c_str(),
+				last_pin_timestamp.c_str());
+		});
+	});
+
+	// MESSAGE_POLL_VOTE_ADD / _REMOVE share the payload shape;
+	// answer_id is a small int (not a snowflake). Needs the
+	// GUILD_MESSAGE_POLLS / DIRECT_MESSAGE_POLLS intent, both in
+	// the default DCC_INTENT_ALL mask.
+	auto poll_vote_handler = [](const char *forward_name) {
+		return [forward_name](json const &data)
+		{
+			Snowflake_t message_id, channel_id, guild_id, user_id;
+			std::int64_t answer_id = 0;
+			if (!utils::TryGetJsonString(data, "message_id", message_id)
+				|| !utils::TryGetJsonString(data, "channel_id", channel_id)
+				|| !utils::TryGetJsonString(data, "user_id", user_id)
+				|| !utils::TryGetJsonInt(data, "answer_id", answer_id))
+				return;
+			utils::TryGetJsonString(data, "guild_id", guild_id);
+
+			PawnDispatcher::Get()->Dispatch(
+				[forward_name, message_id, channel_id, guild_id, user_id,
+					answer_id]() mutable
+			{
+				Message_t const &msg =
+					MessageManager::Get()->FindById(message_id);
+				ChannelId_t const channel = LookupChannelPawn(channel_id);
+				GuildId_t const guild = LookupGuildPawn(guild_id, channel);
+				UserId_t const user = LookupUserPawn(user_id);
+				// forward DCC_OnMessagePollVoteAdd(
+				//     DCC_Message:message, DCC_Channel:channel,
+				//     DCC_Guild:guild, DCC_User:user,
+				//     const message_id[], const channel_id[],
+				//     const guild_id[], const user_id[], answer_id);
+				// (DCC_OnMessagePollVoteRemove has the same shape.)
+				pawn_cb::Error error;
+				pawn_cb::Callback::CallFirst(error, forward_name,
+					msg ? msg->GetPawnId() : INVALID_MESSAGE_ID,
+					channel, guild, user,
+					message_id.c_str(), channel_id.c_str(),
+					guild_id.c_str(), user_id.c_str(),
+					static_cast<int>(answer_id));
+			});
+		};
+	};
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::MESSAGE_POLL_VOTE_ADD,
+		poll_vote_handler("DCC_OnMessagePollVoteAdd"));
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::MESSAGE_POLL_VOTE_REMOVE,
+		poll_vote_handler("DCC_OnMessagePollVoteRemove"));
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::TYPING_START, [](json const &data)
+	{
+		Snowflake_t channel_id, guild_id, user_id;
+		std::int64_t timestamp = 0;
+		if (!utils::TryGetJsonString(data, "channel_id", channel_id)
+			|| !utils::TryGetJsonString(data, "user_id", user_id))
+			return;
+		utils::TryGetJsonString(data, "guild_id", guild_id);
+		utils::TryGetJsonInt(data, "timestamp", timestamp);
+
+		PawnDispatcher::Get()->Dispatch(
+			[channel_id, guild_id, user_id, timestamp]() mutable
+		{
+			ChannelId_t const channel = LookupChannelPawn(channel_id);
+			GuildId_t const guild = LookupGuildPawn(guild_id, channel);
+			UserId_t const user = LookupUserPawn(user_id);
+			// forward DCC_OnTypingStart(DCC_Channel:channel,
+			//     DCC_Guild:guild, DCC_User:user,
+			//     const channel_id[], const guild_id[],
+			//     const user_id[], timestamp);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnTypingStart",
+				channel, guild, user,
+				channel_id.c_str(), guild_id.c_str(), user_id.c_str(),
+				static_cast<int>(timestamp));
+		});
+	});
 }
 
 MessageId_t MessageManager::AllocateMessageId()
@@ -547,6 +900,62 @@ bool MessageManager::Delete(MessageId_t id)
 
 	Logger::Get()->Log(samplog_LogLevel::DEBUG, "deleted message with id '{}'", id);
 	return true;
+}
+
+MessageId_t MessageManager::ApplyUpdate(json const &data,
+	bool create_if_missing, bool *created_new)
+{
+	if (created_new != nullptr)
+		*created_new = false;
+
+	Snowflake_t sfid;
+	if (!utils::TryGetJsonString(data, "id", sfid) || sfid.empty())
+		return INVALID_MESSAGE_ID;
+
+	Message_t const &cached = FindById(sfid);
+	if (cached)
+	{
+		cached->UpdateFromJson(data);
+		return cached->GetPawnId();
+	}
+
+	if (!create_if_missing)
+		return INVALID_MESSAGE_ID;
+
+	// Only a full message object can become a cache entry. A
+	// partial MESSAGE_UPDATE (embed resolution etc.) for an
+	// uncached message must not go through Create(): it would log
+	// an invalid-JSON error and burn a pawn id for nothing.
+	std::string author_id, channel_id, content;
+	bool flag = false;
+	if (!utils::TryGetJsonValue(data, author_id, "author", "id")
+		|| !utils::TryGetJsonString(data, "channel_id", channel_id)
+		|| !utils::TryGetJsonString(data, "content", content)
+		|| !utils::TryGetJsonBool(data, "tts", flag)
+		|| !utils::TryGetJsonBool(data, "mention_everyone", flag))
+		return INVALID_MESSAGE_ID;
+
+	MessageId_t const id = Create(data);
+	if (id != INVALID_MESSAGE_ID && created_new != nullptr)
+		*created_new = true;
+	return id;
+}
+
+std::size_t MessageManager::DeleteBySnowflake(Snowflake_t const &sfid)
+{
+	std::size_t removed = 0;
+	// The same snowflake can be cached twice (gateway + REST);
+	// EraseMessage re-indexes the survivor, so loop until gone.
+	while (true)
+	{
+		Message_t const &msg = FindById(sfid);
+		if (!msg)
+			break;
+		if (!Delete(msg->GetPawnId()))
+			break; // never spin on a failed erase
+		++removed;
+	}
+	return removed;
 }
 
 void MessageManager::OnMessagePersistentChanged(MessageId_t id)

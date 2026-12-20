@@ -68,6 +68,14 @@ sampcmake_add_samp_plugin(discord-connector
 	misc.hpp
 	natives.cpp
 	natives.hpp
+	natives_message.cpp
+	natives_message.hpp
+	natives_guild.cpp
+	natives_guild.hpp
+	natives_channel.cpp
+	natives_channel.hpp
+	natives_member.cpp
+	natives_member.hpp
 	sdk.hpp
 	types.hpp
 	utils.hpp

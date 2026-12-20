@@ -35,6 +35,20 @@ private:
 		m_IsBot = false,
 		m_IsVerified = false;
 
+	// Fields the original surface did not store (phase 2 member
+	// domain). Empty string = absent/null; m_AccentColor is -1 when
+	// Discord sends null/absent; flags are the DCC_USER_FLAG_*
+	// bitfields; m_PremiumType is 0 when absent (no Nitro).
+	std::string
+		m_GlobalName,
+		m_Avatar,
+		m_Banner,
+		m_Locale;
+	int m_AccentColor = -1;
+	unsigned long long int m_Flags = 0;
+	unsigned long long int m_PublicFlags = 0;
+	int m_PremiumType = 0;
+
 	bool _valid = false;
 
 public:
@@ -61,6 +75,38 @@ public:
 	inline bool IsVerified() const
 	{
 		return m_IsVerified;
+	}
+	inline std::string const &GetGlobalName() const
+	{
+		return m_GlobalName;
+	}
+	inline std::string const &GetAvatar() const
+	{
+		return m_Avatar;
+	}
+	inline std::string const &GetBanner() const
+	{
+		return m_Banner;
+	}
+	inline std::string const &GetLocale() const
+	{
+		return m_Locale;
+	}
+	inline int GetAccentColor() const
+	{
+		return m_AccentColor;
+	}
+	inline decltype(m_Flags) GetFlags() const
+	{
+		return m_Flags;
+	}
+	inline decltype(m_PublicFlags) GetPublicFlags() const
+	{
+		return m_PublicFlags;
+	}
+	inline int GetPremiumType() const
+	{
+		return m_PremiumType;
 	}
 
 	inline bool IsValid() const

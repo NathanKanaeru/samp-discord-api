@@ -63,6 +63,39 @@ private:
 
 	Snowflake_t m_OwnerId;
 
+	// Phase-2 guild fields (additive cache; empty/-1 = unknown or
+	// absent in the last payload). Filled by Update() from
+	// GUILD_CREATE / GUILD_UPDATE and by the typed REST natives in
+	// natives_guild.cpp when they fetch/modify a cached guild.
+	// Main thread only, like the rest of the cache.
+	std::string m_Description;
+	std::string m_Icon;
+	std::string m_Banner;
+	std::string m_Splash;
+	std::string m_VanityUrlCode;
+	std::string m_PreferredLocale;
+	Snowflake_t m_SystemChannelId;
+	Snowflake_t m_RulesChannelId;
+	Snowflake_t m_PublicUpdatesChannelId;
+	Snowflake_t m_AfkChannelId;
+	Snowflake_t m_WidgetChannelId;
+	int m_VerificationLevel = -1;
+	int m_MfaLevel = -1;
+	int m_PremiumTier = -1;
+	int m_NsfwLevel = -1;
+	int m_ExplicitContentFilter = -1;
+	int m_DefaultMessageNotifications = -1;
+	int m_AfkTimeout = -1;
+	int m_SystemChannelFlags = -1;
+	long long m_MemberCount = -1;
+	long long m_ApproximateMemberCount = -1;
+	long long m_ApproximatePresenceCount = -1;
+	bool m_WidgetEnabled = false;
+	bool m_PremiumProgressBarEnabled = false;
+	std::vector<std::string> m_Features;
+	std::size_t m_EmojiCount = 0;
+	std::size_t m_StickerCount = 0;
+
 	std::vector<RoleId_t> m_Roles;
 	std::vector<ChannelId_t> m_Channels;
 	std::vector<Member> m_Members;
@@ -99,6 +132,38 @@ public:
 	{
 		return m_Channels;
 	}
+	inline std::string const &GetDescription() const { return m_Description; }
+	inline std::string const &GetIcon() const { return m_Icon; }
+	inline std::string const &GetBanner() const { return m_Banner; }
+	inline std::string const &GetSplash() const { return m_Splash; }
+	inline std::string const &GetVanityUrlCode() const { return m_VanityUrlCode; }
+	inline std::string const &GetPreferredLocale() const { return m_PreferredLocale; }
+	inline Snowflake_t const &GetSystemChannelId() const { return m_SystemChannelId; }
+	inline Snowflake_t const &GetRulesChannelId() const { return m_RulesChannelId; }
+	inline Snowflake_t const &GetPublicUpdatesChannelId() const { return m_PublicUpdatesChannelId; }
+	inline Snowflake_t const &GetAfkChannelId() const { return m_AfkChannelId; }
+	inline Snowflake_t const &GetWidgetChannelId() const { return m_WidgetChannelId; }
+	inline int GetVerificationLevel() const { return m_VerificationLevel; }
+	inline int GetMfaLevel() const { return m_MfaLevel; }
+	inline int GetPremiumTier() const { return m_PremiumTier; }
+	inline int GetNsfwLevel() const { return m_NsfwLevel; }
+	inline int GetExplicitContentFilter() const { return m_ExplicitContentFilter; }
+	inline int GetDefaultMessageNotifications() const { return m_DefaultMessageNotifications; }
+	inline int GetAfkTimeout() const { return m_AfkTimeout; }
+	inline int GetSystemChannelFlags() const { return m_SystemChannelFlags; }
+	inline long long GetMemberCount() const { return m_MemberCount; }
+	inline long long GetApproximateMemberCount() const { return m_ApproximateMemberCount; }
+	inline long long GetApproximatePresenceCount() const { return m_ApproximatePresenceCount; }
+	inline bool IsWidgetEnabled() const { return m_WidgetEnabled; }
+	inline bool IsPremiumProgressBarEnabled() const { return m_PremiumProgressBarEnabled; }
+	inline std::vector<std::string> const &GetFeatures() const { return m_Features; }
+	inline std::size_t GetEmojiCount() const { return m_EmojiCount; }
+	inline std::size_t GetStickerCount() const { return m_StickerCount; }
+	// GUILD_EMOJIS_UPDATE / GUILD_STICKERS_UPDATE carry the full
+	// replacement array; only the count is cached (the emoji/sticker
+	// objects themselves belong to their own domain slice).
+	inline void SetEmojiCount(std::size_t count) { m_EmojiCount = count; }
+	inline void SetStickerCount(std::size_t count) { m_StickerCount = count; }
 
 	inline void AddChannel(ChannelId_t id)
 	{
@@ -224,6 +289,27 @@ private:
 	std::mutex m_PendingMutex;
 	std::mutex m_DrainMutex;
 
+	// Phase-2 ban/invite caches, keyed by snowflake string so they
+	// also work for guilds/users that are not in the object cache.
+	// Main thread only (gateway handlers Dispatch() before touching
+	// them; REST hooks run on the main thread too). Bounded: see
+	// the caps in Guild.cpp.
+	std::unordered_map<Snowflake_t,
+		std::unordered_map<Snowflake_t, std::string>> m_Bans; // guild -> user -> reason
+public:
+	struct CachedInvite
+	{
+		Snowflake_t GuildId;
+		Snowflake_t ChannelId;
+		Snowflake_t InviterId;
+		int Uses = 0;
+		int MaxUses = 0;
+		int MaxAge = 0;
+		bool Temporary = false;
+	};
+private:
+	std::unordered_map<std::string, CachedInvite> m_Invites; // code -> invite
+
 private:
 	GuildId_t AddGuild(json const &data);
 	void DeleteGuild(Guild_t const &guild);
@@ -254,4 +340,22 @@ public:
 	Guild_t const &FindGuild(GuildId_t id);
 	Guild_t const &FindGuildByName(std::string const &name);
 	Guild_t const &FindGuildById(Snowflake_t const &sfid);
+
+	// Ban/invite cache accessors (main thread only, see above).
+	void NoteBanAdded(Snowflake_t const &guild_id,
+		Snowflake_t const &user_id, std::string const &reason);
+	void NoteBanRemoved(Snowflake_t const &guild_id,
+		Snowflake_t const &user_id);
+	// Replace one guild's ban set from a GET /guilds/{id}/bans page.
+	// Only call with a complete list (no before/after paging), or
+	// the cache would forget bans outside the page.
+	void ReplaceGuildBans(Snowflake_t const &guild_id,
+		std::unordered_map<Snowflake_t, std::string> bans);
+	bool IsUserBanned(Snowflake_t const &guild_id,
+		Snowflake_t const &user_id) const;
+	std::size_t GetCachedBanCount(Snowflake_t const &guild_id) const;
+	void NoteInviteCreated(std::string const &code, CachedInvite invite);
+	void NoteInviteDeleted(std::string const &code);
+	std::size_t GetCachedInviteCount() const;
+	CachedInvite const *FindCachedInvite(std::string const &code) const;
 };

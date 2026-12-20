@@ -6,6 +6,7 @@
 #include "Callback.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <string>
@@ -39,6 +40,23 @@ private:
 	bool m_MentionsEveryone = false;
 	std::vector<UserId_t> m_UserMentions;
 	std::vector<RoleId_t> m_RoleMentions;
+
+	// Phase-2 message fields (docs/API-COVERAGE.md, "Objek message").
+	// All optional on the wire and in MESSAGE_UPDATE partial payloads,
+	// so every one has an explicit "unknown" value: type -1, flags 0,
+	// empty timestamps/ids, counts 0. Filled by ApplyExtraFields()
+	// from the constructor and by UpdateFromJson() on updates.
+	int m_Type = -1;
+	bool m_Pinned = false;
+	std::int64_t m_Flags = 0;
+	std::string m_Timestamp;
+	std::string m_EditedTimestamp;
+	Snowflake_t m_WebhookId;
+	Snowflake_t m_ReferencedMessageId;
+	std::size_t m_AttachmentCount = 0;
+	std::size_t m_EmbedCount = 0;
+	std::size_t m_StickerCount = 0;
+	bool m_HasPoll = false;
 
 	bool _valid = false;
 
@@ -95,6 +113,70 @@ public:
 	{
 		return m_Persistent;
 	}
+	// Discord message type (0 = DEFAULT, 19 = REPLY, ...), -1 when
+	// the payload that built/updated this entry carried no type.
+	int GetType() const
+	{
+		return m_Type;
+	}
+	bool IsPinned() const
+	{
+		return m_Pinned;
+	}
+	std::int64_t GetFlags() const
+	{
+		return m_Flags;
+	}
+	std::string const &GetTimestamp() const
+	{
+		return m_Timestamp;
+	}
+	std::string const &GetEditedTimestamp() const
+	{
+		return m_EditedTimestamp;
+	}
+	Snowflake_t const &GetWebhookId() const
+	{
+		return m_WebhookId;
+	}
+	Snowflake_t const &GetReferencedMessageId() const
+	{
+		return m_ReferencedMessageId;
+	}
+	std::size_t GetAttachmentCount() const
+	{
+		return m_AttachmentCount;
+	}
+	std::size_t GetEmbedCount() const
+	{
+		return m_EmbedCount;
+	}
+	std::size_t GetStickerCount() const
+	{
+		return m_StickerCount;
+	}
+	bool HasPoll() const
+	{
+		return m_HasPoll;
+	}
+
+	// Merge a (possibly partial) message object into this entry:
+	// only keys present in `data` overwrite, everything else keeps
+	// its cached value. This is what MESSAGE_UPDATE needs -- Discord
+	// sends e.g. only id/channel_id/embeds for an embed-resolution
+	// update, with no author/content at all, so rebuilding through
+	// the constructor would fail. Main thread only (cache rule).
+	// Returns true when at least one field was present.
+	bool UpdateFromJson(json const &data);
+
+private:
+	// Optional phase-2 fields shared by the constructor and
+	// UpdateFromJson(); absent keys leave members untouched.
+	void ApplyExtraFields(json const &data);
+	// mentions/mention_roles arrays -> pawn ids (cached objects only).
+	void ApplyMentions(json const &data);
+
+public:
 
 	bool IsValid() const
 	{
@@ -189,6 +271,24 @@ public:
 
 	MessageId_t Create(json const &data);
 	bool Delete(MessageId_t id);
+
+	// MESSAGE_UPDATE / REST-response cache refresh. When the
+	// snowflake in `data` is cached, merges the payload into that
+	// entry (partial payloads are fine) and returns its pawn id.
+	// When it is not cached and create_if_missing is set, tries
+	// Create() -- which only succeeds for a full message object --
+	// and reports through *created_new (when non-null) whether the
+	// returned entry is that fresh copy, so the caller can apply
+	// the usual delete-after-callback rule to it without touching
+	// a pre-existing entry. Returns INVALID_MESSAGE_ID when the
+	// payload has no usable id or nothing could be cached.
+	// Main thread only.
+	MessageId_t ApplyUpdate(json const &data, bool create_if_missing,
+		bool *created_new = nullptr);
+
+	// Erase every cached copy of a snowflake (MESSAGE_DELETE_BULK).
+	// Returns how many entries were removed. Main thread only.
+	std::size_t DeleteBySnowflake(Snowflake_t const &sfid);
 
 	// Called by Message::SetPresistent after the flag flipped, so the
 	// bucket counts/order/caps stay consistent. Main thread only.

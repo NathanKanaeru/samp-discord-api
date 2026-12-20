@@ -1,0 +1,205 @@
+// =====================================================================
+// Channel domain fragment (phase 2): channel / thread / forum / media /
+// stage instance / voice-channel status / channel invites / group DM
+// recipients.
+//
+// Integrator: merge this fragment into discord-connector.inc.in AFTER
+// the existing DCC_ChannelType enum and DCC_ID_SIZE define (both are
+// used below and must not be redefined), register channel_native_list
+// in main.cpp, and add src/natives_channel.cpp to src/CMakeLists.txt.
+//
+// Callback contract (same as DCC_SendRestRequest): every REST native
+// below takes a trailing callback/format/variadic triple and calls
+//     public MyCallback(status, const body[], <format arguments...>)
+// on the main thread. status is the HTTP status code (0 = request
+// never sent / network failure), body is the raw response JSON
+// truncated to 64 KiB (use the DCC_Json* helpers; consider
+// #pragma dynamic for large bodies). An empty callback name is
+// fire-and-forget. Invalid arguments return false synchronously and
+// the callback is NOT called; once accepted, the callback fires
+// exactly once unless the script unloads first. "r" (reference) is
+// not supported in these callback formats.
+//
+// Sentinel convention: "" (strings) and -1 (integers) mean "leave
+// unchanged" in the DCC_Modify* natives; each native documents its
+// exceptions (e.g. parent_id "0" removes the parent, applied_tags
+// "0" clears all tags, voice status "" clears the status).
+//
+// Threads (types 10-12), stage channels (13) and forum/media
+// channels (15/16) live in the normal channel cache: every existing
+// DCC_Channel native (find/get/send/delete) works on them, and
+// DCC_GetChannelType returns the real type. Channel objects returned
+// by these natives are cached BEFORE the callback runs, and
+// DCC_GetCreatedChannel() holds the created/fetched channel inside
+// the callback (same slot as DCC_GetCreatedGuildChannel()).
+// =====================================================================
+
+// Permission overwrite target type (DCC_PutChannelPermissionOverwrite)
+enum DCC_PermissionOverwriteType
+{
+	DCC_OVERWRITE_ROLE = 0,
+	DCC_OVERWRITE_MEMBER = 1
+};
+
+// Thread auto-archive durations, in minutes
+#define DCC_THREAD_ARCHIVE_1_HOUR   (60)
+#define DCC_THREAD_ARCHIVE_1_DAY    (1440)
+#define DCC_THREAD_ARCHIVE_3_DAYS   (4320)
+#define DCC_THREAD_ARCHIVE_1_WEEK   (10080)
+
+// Stage instance privacy levels
+#define DCC_STAGE_PRIVACY_PUBLIC     (1)
+#define DCC_STAGE_PRIVACY_GUILD_ONLY (2)
+
+// Forum/media default sort order
+#define DCC_FORUM_SORT_LATEST_ACTIVITY (0)
+#define DCC_FORUM_SORT_CREATION_DATE   (1)
+
+// Forum/media default layout
+#define DCC_FORUM_LAYOUT_NOT_SET   (0)
+#define DCC_FORUM_LAYOUT_LIST_VIEW (1)
+#define DCC_FORUM_LAYOUT_GALLERY_VIEW (2)
+
+// Channel flags (DCC_GetChannelFlags / DCC_ModifyChannel flags).
+// Modifying flags replaces the whole bitfield: read-modify-write.
+#define DCC_CHANNEL_FLAG_PINNED                    (1 << 1)  // thread
+#define DCC_CHANNEL_FLAG_REQUIRE_TAG               (1 << 4)  // forum/media
+#define DCC_CHANNEL_FLAG_HIDE_MEDIA_DOWNLOAD_OPTIONS (1 << 15) // media
+
+// Invite target types (DCC_CreateChannelInvite target_type)
+#define DCC_INVITE_TARGET_NONE               (-1)
+#define DCC_INVITE_TARGET_STREAM             (1)
+#define DCC_INVITE_TARGET_EMBEDDED_APPLICATION (2)
+
+// --- channel REST -----------------------------------------------------
+// GET /channels/{id}; caches the channel, DCC_GetCreatedChannel() in cb.
+native bool:DCC_FetchChannel(const channel_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{id}. parent_id "0" removes the parent; clearing a
+// topic still goes through DCC_SetChannelTopic(channel, "").
+native bool:DCC_ModifyChannel(DCC_Channel:channel, const name[] = "", const topic[] = "", nsfw = -1, rate_limit_per_user = -1, const parent_id[] = "", position = -1, bitrate = -1, user_limit = -1, flags = -1, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{thread.id}. applied_tags: comma-separated forum tag
+// ids ("" unchanged, "0" clears all, max 5).
+native bool:DCC_ModifyThread(DCC_Channel:thread, const name[] = "", archived = -1, locked = -1, invitable = -1, auto_archive_duration = -1, rate_limit_per_user = -1, const applied_tags[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{id} forum/media defaults. Reaction emoji: id
+// (custom) or name (unicode); emoji_id "0" clears it.
+// available_tags_json replaces ALL forum tags (JSON array of
+// {name, moderated, emoji_id, emoji_name}, "[]" clears, max 20).
+native bool:DCC_ModifyForumChannel(DCC_Channel:channel, default_auto_archive_duration = -1, default_thread_rate_limit_per_user = -1, default_sort_order = -1, default_forum_layout = -1, const default_reaction_emoji_id[] = "", const default_reaction_emoji_name[] = "", const available_tags_json[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /channels/{id} with audit reason + callback. The cache entry
+// is removed by the gateway delete event (typed forward fires once).
+native bool:DCC_DeleteChannelEx(DCC_Channel:channel, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /channels/{id}/permissions/{overwrite.id}; allow/deny are
+// permission bitfields as decimal strings ("" = "0").
+native bool:DCC_PutChannelPermissionOverwrite(DCC_Channel:channel, const overwrite_id[], DCC_PermissionOverwriteType:type, const allow[] = "0", const deny[] = "0", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /channels/{id}/permissions/{overwrite.id}
+native bool:DCC_DeleteChannelPermissionOverwrite(DCC_Channel:channel, const overwrite_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{id}/invites (JSON array in the callback body)
+native bool:DCC_GetChannelInvites(DCC_Channel:channel, const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /channels/{id}/invites. max_age 0 = never expires (max
+// 604800), max_uses 0 = unlimited (max 100). target_type stream needs
+// target_user_id, embedded application needs target_application_id.
+native bool:DCC_CreateChannelInvite(DCC_Channel:channel, max_age = 86400, max_uses = 0, bool:temporary = false, bool:unique = false, target_type = DCC_INVITE_TARGET_NONE, const target_user_id[] = "", const target_application_id[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /channels/{id}/followers: crosspost this announcement channel
+// into webhook_channel. Body: {channel_id, webhook_id}.
+native bool:DCC_FollowAnnouncementChannel(DCC_Channel:channel, DCC_Channel:webhook_channel, const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /channels/{id}/typing (callback variant of
+// DCC_TriggerBotTypingIndicator, which is unchanged)
+native bool:DCC_TriggerChannelTyping(DCC_Channel:channel, const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /channels/{id}/recipients/{user.id} (group DM only).
+// access_token is the recipient's OAuth2 token (gdm.join scope).
+native bool:DCC_AddGroupDmRecipient(DCC_Channel:channel, const user_id[], const access_token[] = "", const nick[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /channels/{id}/recipients/{user.id} (group DM only)
+native bool:DCC_RemoveGroupDmRecipient(DCC_Channel:channel, const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{id}/channels. positions is a comma-separated list of
+// "channel_id:position[:parent_id[:lock_permissions]]" entries
+// (parent_id "0" = no parent), e.g. "111:0,222:1:333:1" (max 500).
+native bool:DCC_ModifyGuildChannelPositions(DCC_Guild:guild, const positions[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /channels/{id}/voice-status (voice/stage channels); "" clears.
+native bool:DCC_SetVoiceChannelStatus(DCC_Channel:channel, const status[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- threads / forum / media -------------------------------------------
+// POST /channels/{id}/messages/{message.id}/threads
+native bool:DCC_CreateThreadFromMessage(DCC_Channel:channel, const message_id[], const name[], auto_archive_duration = DCC_THREAD_ARCHIVE_1_DAY, rate_limit_per_user = -1, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /channels/{id}/threads without a message. type is
+// PUBLIC_THREAD/PRIVATE_THREAD (ANNOUNCEMENT_THREAD only under an
+// announcement channel); invitable applies to private threads.
+native bool:DCC_CreateThread(DCC_Channel:channel, const name[], DCC_ChannelType:type = PUBLIC_THREAD, auto_archive_duration = DCC_THREAD_ARCHIVE_1_DAY, invitable = -1, rate_limit_per_user = -1, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /channels/{id}/threads on a forum/media channel, with starter
+// message content and optional comma-separated applied tag ids.
+native bool:DCC_CreateForumThread(DCC_Channel:channel, const name[], const message_content[], const applied_tags[] = "", auto_archive_duration = -1, rate_limit_per_user = -1, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /channels/{thread.id}/thread-members/@me
+native bool:DCC_JoinThread(DCC_Channel:thread, const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /channels/{thread.id}/thread-members/@me
+native bool:DCC_LeaveThread(DCC_Channel:thread, const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /channels/{thread.id}/thread-members/{user.id}
+native bool:DCC_AddThreadMember(DCC_Channel:thread, const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /channels/{thread.id}/thread-members/{user.id}
+native bool:DCC_RemoveThreadMember(DCC_Channel:thread, const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{thread.id}/thread-members/{user.id}
+native bool:DCC_GetThreadMember(DCC_Channel:thread, const user_id[], bool:with_member = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{thread.id}/thread-members; after is a user snowflake
+// for pagination, limit 1-100 (-1 = Discord default).
+native bool:DCC_ListThreadMembers(DCC_Channel:thread, bool:with_member = false, const after[] = "", limit = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{id}/threads/archived/public; before is an ISO8601
+// timestamp. Body {threads, members, has_more}; threads are cached
+// before the callback.
+native bool:DCC_ListPublicArchivedThreads(DCC_Channel:channel, const before[] = "", limit = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{id}/threads/archived/private (needs MANAGE_THREADS)
+native bool:DCC_ListPrivateArchivedThreads(DCC_Channel:channel, const before[] = "", limit = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{id}/users/@me/threads/archived/private; before is a
+// thread snowflake here, not a timestamp.
+native bool:DCC_ListJoinedPrivateArchivedThreads(DCC_Channel:channel, const before[] = "", limit = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{id}/threads/active; threads cached before the callback.
+native bool:DCC_ListActiveGuildThreads(DCC_Guild:guild, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- stage instances ----------------------------------------------------
+// POST /stage-instances on a stage channel (GUILD_STAGE_VOICE)
+native bool:DCC_CreateStageInstance(DCC_Channel:channel, const topic[], privacy_level = DCC_STAGE_PRIVACY_GUILD_ONLY, bool:send_start_notification = false, const guild_scheduled_event_id[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /stage-instances/{channel.id}
+native bool:DCC_GetStageInstance(DCC_Channel:channel, const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /stage-instances/{channel.id}; "" / -1 leaves unchanged.
+native bool:DCC_ModifyStageInstance(DCC_Channel:channel, const topic[] = "", privacy_level = -1, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /stage-instances/{channel.id}; the stage channel stays.
+native bool:DCC_DeleteStageInstance(DCC_Channel:channel, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- cache getters (synchronous) ----------------------------------------
+// Channel created/fetched by the REST call whose callback is running
+// (same slot as DCC_GetCreatedGuildChannel), DCC_INVALID_CHANNEL
+// outside a callback or when the request failed.
+native DCC_Channel:DCC_GetCreatedChannel();
+// -1 when no payload has reported the field yet.
+native DCC_GetChannelBitrate(DCC_Channel:channel, &bitrate);
+native DCC_GetChannelUserLimit(DCC_Channel:channel, &user_limit);
+native DCC_GetChannelRateLimitPerUser(DCC_Channel:channel, &rate_limit);
+native DCC_GetChannelFlags(DCC_Channel:channel, &flags);
+native DCC_IsChannelArchived(DCC_Channel:thread, &bool:is_archived);
+native DCC_IsChannelLocked(DCC_Channel:thread, &bool:is_locked);
+// Thread owner snowflake; empty dest for non-threads/unknown.
+native DCC_GetChannelOwnerId(DCC_Channel:channel, dest[], max_size = sizeof dest);
+// Parent snowflake (category, or text/forum channel for threads);
+// empty dest when there is no parent. Works even when the parent
+// channel itself is not cached.
+native DCC_GetChannelParentId(DCC_Channel:channel, dest[], max_size = sizeof dest);
+// Cached stage-instance state; empty topic / -1 privacy when no stage
+// instance is live or known.
+native DCC_GetStageInstanceTopic(DCC_Channel:channel, dest[], max_size = sizeof dest);
+native DCC_GetStageInstancePrivacyLevel(DCC_Channel:channel, &privacy_level);
+
+// --- forwards -------------------------------------------------------------
+// DCC_OnChannelCreate/Update/Delete already exist in the main include
+// and also fire for forum/media/stage channels (check
+// DCC_GetChannelType). Threads have their own forwards below and do
+// NOT fire DCC_OnChannelDelete.
+forward DCC_OnThreadCreate(DCC_Channel:thread);
+forward DCC_OnThreadUpdate(DCC_Channel:thread);
+forward DCC_OnThreadDelete(DCC_Channel:thread);
+// After THREAD_LIST_SYNC: listed threads are cached, stale ones for
+// the synced channels are pruned from the cache (no delete forwards).
+forward DCC_OnThreadListSync(DCC_Guild:guild, thread_count, member_count);
+// thread is DCC_INVALID_CHANNEL when the thread is not cached; the
+// user id is always delivered. flags is the thread-member flag field.
+forward DCC_OnThreadMemberUpdate(DCC_Channel:thread, const user_id[], flags);
+forward DCC_OnThreadMembersUpdate(DCC_Channel:thread, member_count, added_count, removed_count);
+forward DCC_OnStageInstanceCreate(DCC_Channel:channel, const topic[], privacy_level);
+forward DCC_OnStageInstanceUpdate(DCC_Channel:channel, const topic[], privacy_level);
+forward DCC_OnStageInstanceDelete(DCC_Channel:channel, const topic[], privacy_level);

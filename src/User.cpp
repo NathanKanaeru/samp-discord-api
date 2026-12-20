@@ -1,5 +1,7 @@
 #include "User.hpp"
 #include "Network.hpp"
+#include "Guild.hpp"
+#include "Channel.hpp"
 #include "PawnDispatcher.hpp"
 #include "Callback.hpp"
 #include "Logger.hpp"
@@ -77,6 +79,45 @@ void User::Update(json const &data, bool in_dispatch)
 	if (utils::TryGetJsonBool(data, "verified", flag))
 		m_IsVerified = flag;
 
+	// Optional fields (phase 2): missing keeps the previous value,
+	// an explicit JSON null clears the nullable string fields.
+	auto update_nullable_string = [&data](const char *key,
+		std::string &dest)
+	{
+		if (json const *value = utils::FindJsonValue(data, key))
+		{
+			if (value->is_string())
+				dest = value->get<std::string>();
+			else if (value->is_null())
+				dest.clear();
+		}
+	};
+	update_nullable_string("global_name", m_GlobalName);
+	update_nullable_string("avatar", m_Avatar);
+	update_nullable_string("banner", m_Banner);
+	std::string locale;
+	if (utils::TryGetJsonString(data, "locale", locale))
+		m_Locale = locale;
+	if (json const *accent = utils::FindJsonValue(data, "accent_color"))
+	{
+		if (accent->is_number_integer())
+			m_AccentColor = static_cast<int>(
+				accent->get<std::int64_t>());
+		else if (accent->is_null())
+			m_AccentColor = -1;
+	}
+	std::uint64_t flags = m_Flags;
+	if (utils::TryGetJsonUInt(data, "flags", flags, flags))
+		m_Flags = flags;
+	std::uint64_t public_flags = m_PublicFlags;
+	if (utils::TryGetJsonUInt(data, "public_flags", public_flags,
+			public_flags))
+		m_PublicFlags = public_flags;
+	std::int64_t premium_type = m_PremiumType;
+	if (utils::TryGetJsonInt(data, "premium_type", premium_type,
+			premium_type))
+		m_PremiumType = static_cast<int>(premium_type);
+
 	_valid = true;
 
 	if (in_dispatch)
@@ -125,6 +166,175 @@ void UserManager::Initialize()
 	// discord-connector.inc.in; this handler is what fires it.
 	// NOTE: WebSocket.cpp must also map the "USER_UPDATE" gateway
 	// event name to Event::USER_UPDATE for this to ever run.
+	// VOICE_STATE_UPDATE, full field set (phase 2 member domain).
+	// GuildManager registers its own handler for the same event
+	// (cache update + DCC_OnGuildMemberVoiceUpdate with only the
+	// channel); the event map is a multimap, so this second handler
+	// additionally fires the typed forward below without changing
+	// the old one. GuildManager::Initialize() runs before
+	// UserManager::Initialize() in main.cpp, so the old forward is
+	// dispatched first. Unlike the old handler this one also fires
+	// when guild/user/channel are not cached (pawn ids are then 0,
+	// the snowflake strings always carry the real ids) and for
+	// DM voice states without a guild_id.
+	// forward DCC_OnVoiceStateUpdate(DCC_Guild:guild, DCC_User:user,
+	//     DCC_Channel:channel, const guild_id[], const user_id[],
+	//     const channel_id[], bool:mute, bool:deaf, bool:self_mute,
+	//     bool:self_deaf, bool:self_stream, bool:self_video,
+	//     bool:suppress, const request_to_speak_timestamp[],
+	//     const session_id[]);
+	// channel_id/request_to_speak_timestamp are "" when Discord
+	// sends null (left voice / no speak request).
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::VOICE_STATE_UPDATE, [](json const &data)
+	{
+		// WebSocket thread: extract/validate, dispatch to main.
+		Snowflake_t user_id;
+		if (!utils::TryGetJsonString(data, "user_id", user_id)
+			|| !utils::IsValidSnowflake(user_id))
+		{
+			LogInvalidUserJson("\"user_id\" in VOICE_STATE_UPDATE", data);
+			return;
+		}
+		Snowflake_t guild_id, channel_id, session_id, speak_ts;
+		utils::TryGetJsonString(data, "guild_id", guild_id);
+		utils::TryGetJsonString(data, "channel_id", channel_id);
+		utils::TryGetJsonString(data, "session_id", session_id);
+		utils::TryGetJsonString(data, "request_to_speak_timestamp",
+			speak_ts);
+		bool mute = false, deaf = false, self_mute = false,
+			self_deaf = false, self_stream = false, self_video = false,
+			suppress = false;
+		utils::TryGetJsonBool(data, "mute", mute);
+		utils::TryGetJsonBool(data, "deaf", deaf);
+		utils::TryGetJsonBool(data, "self_mute", self_mute);
+		utils::TryGetJsonBool(data, "self_deaf", self_deaf);
+		utils::TryGetJsonBool(data, "self_stream", self_stream);
+		utils::TryGetJsonBool(data, "self_video", self_video);
+		utils::TryGetJsonBool(data, "suppress", suppress);
+
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher == nullptr
+			|| !dispatcher->Dispatch([guild_id, user_id, channel_id,
+				session_id, speak_ts, mute, deaf, self_mute, self_deaf,
+				self_stream, self_video, suppress]()
+		{
+			GuildId_t guild_pawn_id = INVALID_GUILD_ID;
+			if (!guild_id.empty() && GuildManager::Peek() != nullptr)
+			{
+				Guild_t const &guild =
+					GuildManager::Peek()->FindGuildById(guild_id);
+				if (guild)
+					guild_pawn_id = guild->GetPawnId();
+			}
+			UserId_t user_pawn_id = INVALID_USER_ID;
+			if (UserManager::Peek() != nullptr)
+			{
+				User_t const &user =
+					UserManager::Peek()->FindUserById(user_id);
+				if (user)
+					user_pawn_id = user->GetPawnId();
+			}
+			ChannelId_t channel_pawn_id = INVALID_CHANNEL_ID;
+			if (!channel_id.empty()
+				&& ChannelManager::Peek() != nullptr)
+			{
+				Channel_t const &channel =
+					ChannelManager::Peek()->FindChannelById(channel_id);
+				if (channel)
+					channel_pawn_id = channel->GetPawnId();
+			}
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnVoiceStateUpdate",
+				guild_pawn_id, user_pawn_id, channel_pawn_id,
+				guild_id, user_id, channel_id,
+				mute, deaf, self_mute, self_deaf, self_stream,
+				self_video, suppress, speak_ts, session_id);
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"VOICE_STATE_UPDATE dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
+	});
+
+	// PRESENCE_UPDATE, typed forward (phase 2 member domain).
+	// GuildManager's handler still stores the status and fires
+	// DCC_OnGuildMemberUpdate; this second handler adds the full
+	// presence payload. activities/client_status are compact JSON
+	// strings ("[]"/"{}" when absent, truncated at 8 KiB -- a
+	// truncated value is a JSON prefix, not valid JSON).
+	// forward DCC_OnPresenceUpdate(DCC_Guild:guild, DCC_User:user,
+	//     const guild_id[], const user_id[], const status[],
+	//     const activities_json[], const client_status_json[]);
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::PRESENCE_UPDATE, [](json const &data)
+	{
+		Snowflake_t user_id;
+		std::string status;
+		if (!utils::TryGetJsonValue(data, user_id, "user", "id")
+			|| !utils::IsValidSnowflake(user_id)
+			|| !utils::TryGetJsonString(data, "status", status))
+		{
+			LogInvalidUserJson(
+				"\"user.id\" and \"status\" in PRESENCE_UPDATE", data);
+			return;
+		}
+		Snowflake_t guild_id;
+		utils::TryGetJsonString(data, "guild_id", guild_id);
+		std::string activities_json = "[]";
+		if (json const *activities =
+				utils::FindJsonValue(data, "activities"))
+		{
+			if (activities->is_array())
+				utils::TryDumpJson(*activities, activities_json);
+		}
+		std::string client_status_json = "{}";
+		if (json const *client_status =
+				utils::FindJsonValue(data, "client_status"))
+		{
+			if (client_status->is_object())
+				utils::TryDumpJson(*client_status,
+					client_status_json);
+		}
+		if (activities_json.size() > 8192)
+			activities_json.resize(8192);
+		if (client_status_json.size() > 8192)
+			client_status_json.resize(8192);
+
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher == nullptr
+			|| !dispatcher->Dispatch([guild_id, user_id, status,
+				activities_json, client_status_json]()
+		{
+			GuildId_t guild_pawn_id = INVALID_GUILD_ID;
+			if (!guild_id.empty() && GuildManager::Peek() != nullptr)
+			{
+				Guild_t const &guild =
+					GuildManager::Peek()->FindGuildById(guild_id);
+				if (guild)
+					guild_pawn_id = guild->GetPawnId();
+			}
+			UserId_t user_pawn_id = INVALID_USER_ID;
+			if (UserManager::Peek() != nullptr)
+			{
+				User_t const &user =
+					UserManager::Peek()->FindUserById(user_id);
+				if (user)
+					user_pawn_id = user->GetPawnId();
+			}
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnPresenceUpdate",
+				guild_pawn_id, user_pawn_id, guild_id, user_id, status,
+				activities_json, client_status_json);
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"PRESENCE_UPDATE dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
+	});
+
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::USER_UPDATE, [](json const &data)
 	{
 		Snowflake_t user_id;

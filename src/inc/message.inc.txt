@@ -1,0 +1,185 @@
+// =====================================================================
+// Message domain (phase 2): typed message / reaction / pin / poll
+// natives and forwards. Fragment for discord-connector.inc.in -- the
+// coordinator pastes this into the include; it is not a standalone
+// include (it relies on DCC_ID_SIZE and the DCC_Message / DCC_Channel
+// / DCC_Guild / DCC_User tags from the main include).
+//
+// Conventions for the REST natives below:
+//  * Objects are addressed by snowflake id string, not pawn id, so
+//    uncached messages/channels work. The older cached-object
+//    natives (DCC_DeleteMessage, DCC_EditMessage, DCC_CreateReaction,
+//    DCC_DeleteMessageReaction, DCC_CacheChannelMessage) are
+//    unchanged.
+//  * The callback runs on the main thread as
+//        public MyCallback(status, const body[], <format arguments...>)
+//    exactly like DCC_SendRestRequest: status is the HTTP status
+//    (0 = request never sent / network failure / local file error),
+//    body is the raw JSON response truncated to 64 KiB (consider
+//    `#pragma dynamic` for large bodies). Read fields with the
+//    DCC_Json* helpers. An empty callback name is fire-and-forget:
+//    failures are only logged.
+//  * The native returns false on invalid arguments (nothing is
+//    sent, no callback). Once it returns true, a given callback is
+//    called exactly once, including on HTTP/local failure -- unless
+//    the script unloads first or the dispatcher queue is full.
+//  * `format` follows the usual callback specifiers (d, i, f, b, s,
+//    a+size); "r" (reference) is not supported.
+//  * audit_reason is sent as X-Audit-Log-Reason ("" for none, max
+//    512 chars).
+//  * emoji arguments accept a unicode emoji ("🙂"), a custom emoji
+//    ("name:id") or the mention form ("<:name:id>", "<a:name:id>").
+// =====================================================================
+
+#define DCC_INVALID_MESSAGE DCC_Message:0
+
+// Message flags accepted by DCC_SendMessageEx /
+// DCC_SendMessageWithAttachment / DCC_EditMessageById.
+#define DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS (4)
+#define DCC_MESSAGE_FLAG_SUPPRESS_NOTIFICATIONS (4096)
+
+// DCC_FetchMessageReactions reaction_type values.
+#define DCC_REACTION_TYPE_NORMAL (0)
+#define DCC_REACTION_TYPE_BURST (1)
+
+// DCC_CreatePollMessage layout_type (only value Discord defines).
+#define DCC_POLL_LAYOUT_DEFAULT (1)
+
+// ---- fetch / history ----
+// GET one message; body is the message object. A cached copy of
+// the message is refreshed from the response; use
+// DCC_CacheChannelMessage when you need a pawn DCC_Message handle.
+native bool:DCC_FetchMessage(const channel_id[], const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET channel history; body is a JSON array of message objects,
+// newest first. limit 1-100; give at most one cursor
+// (before_id / after_id / around_id, "" for none).
+native bool:DCC_FetchChannelMessages(const channel_id[], limit = 50, const before_id[] = "", const after_id[] = "", const around_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- send ----
+// POST a message with the fields DCC_SendChannelMessage lacks:
+// reply reference, allowed_mentions, sticker_ids (comma-separated,
+// max 3), flags and tts. content may be "" only with sticker_ids.
+// allowed_mentions_json example ("" = Discord default):
+//   "{\"parse\":[\"users\"],\"replied_user\":false}"
+//   "{\"parse\":[],\"users\":[\"123456789012345678\"]}"
+// Body of the callback is the created message object.
+native bool:DCC_SendMessageEx(const channel_id[], const content[], const reply_message_id[] = "", bool:fail_if_reply_missing = true, const allowed_mentions_json[] = "", const sticker_ids[] = "", flags = 0, bool:tts = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a message with one file attachment (multipart). The file is
+// read from the server disk (max 25 MiB) before queueing; filename
+// and content_type default to the file's base name and
+// "application/octet-stream". If the file cannot be read, the
+// callback (when given) is called with status 0 and the native
+// returns true; without a callback it returns false. For more
+// than one file, or an attachment description, use
+// DCC_UploadRestFile with a hand-built payload_json.
+native bool:DCC_SendMessageWithAttachment(const channel_id[], const content[], const file_path[], const filename[] = "", const content_type[] = "", const reply_message_id[] = "", const allowed_mentions_json[] = "", const sticker_ids[] = "", flags = 0, const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a poll message. question max 300 chars; answers is
+// '|' separated ("Yes|No|Maybe"), 1-10 answers of max 55 chars;
+// duration_hours 1-768. Body is the created message object.
+native bool:DCC_CreatePollMessage(const channel_id[], const question[], const answers[], const content[] = "", duration_hours = 24, bool:allow_multiselect = false, layout_type = DCC_POLL_LAYOUT_DEFAULT, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- edit / delete / crosspost ----
+// PATCH a message by id. set_content=false leaves the content
+// untouched (content="" with set_content=true clears it).
+// embeds_json is a JSON array of embed objects ("[]" removes all
+// embeds, "" leaves them). flags: -1 = unchanged, otherwise
+// DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS and/or 0. Attachments are kept;
+// replacing them needs DCC_SendRestRequest/DCC_UploadRestFile.
+// A cached copy is refreshed from the response.
+native bool:DCC_EditMessageById(const channel_id[], const message_id[], const content[], bool:set_content = true, const embeds_json[] = "", const allowed_mentions_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE one message by id (204, empty body). The cached copy, if
+// any, is evicted on success.
+native bool:DCC_DeleteMessageById(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Bulk delete: message_ids is comma-separated, 2-100 ids, each
+// younger than 2 weeks (Discord rule; older ids fail the whole
+// request with 400). Cached copies are evicted on success.
+native bool:DCC_BulkDeleteMessages(const channel_id[], const message_ids[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Crosspost an announcement-channel message to following channels.
+// Body is the message object.
+native bool:DCC_CrosspostMessage(const channel_id[], const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- pins ----
+// Pin / unpin (204, empty body). A cached copy's pinned flag
+// (DCC_IsMessagePinned) is updated on success.
+native bool:DCC_PinMessage(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_UnpinMessage(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET channel pins. Body:
+// {"items":[{"pinned_at":"...","message":{...}}],"has_more":bool}
+// limit 1-50; before_timestamp is an ISO8601 pinned_at cursor
+// ("" for the first page).
+native bool:DCC_FetchChannelPins(const channel_id[], const before_timestamp[] = "", limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- reactions ----
+// Add / remove the bot's own reaction (204, empty body).
+native bool:DCC_AddMessageReaction(const channel_id[], const message_id[], const emoji[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_RemoveOwnMessageReaction(const channel_id[], const message_id[], const emoji[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Remove one user's reaction. Needs MANAGE_MESSAGES.
+native bool:DCC_RemoveUserMessageReaction(const channel_id[], const message_id[], const emoji[], const user_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Remove every reaction of one emoji / all reactions at all.
+// Needs MANAGE_MESSAGES.
+native bool:DCC_RemoveMessageEmojiReactions(const channel_id[], const message_id[], const emoji[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_RemoveAllMessageReactions(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET the users who reacted with an emoji; body is a JSON array of
+// user objects. reaction_type: -1 = Discord default (normal),
+// DCC_REACTION_TYPE_NORMAL, DCC_REACTION_TYPE_BURST.
+// after_user_id paginates ("" = first page), limit 1-100.
+native bool:DCC_FetchMessageReactions(const channel_id[], const message_id[], const emoji[], reaction_type = -1, const after_user_id[] = "", limit = 25, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- polls ----
+// GET voters of one poll answer; body is {"users":[...]}.
+// answer_id is the 1-based answer index. after_user_id paginates,
+// limit 1-100.
+native bool:DCC_FetchPollAnswerVoters(const channel_id[], const message_id[], answer_id, const after_user_id[] = "", limit = 25, const callback[] = "", const format[] = "", {Float, _}:...);
+// End (expire) a poll early. Body is the updated message object;
+// a cached copy is refreshed.
+native bool:DCC_EndPoll(const channel_id[], const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- cached-message field getters ----
+// Same shape as the existing message getters. Fields the payload
+// that built/updated the cache entry did not carry read as the
+// sentinel noted per native, never as garbage. MESSAGE_UPDATE
+// refreshes these on the cached entry before
+// DCC_OnMessageUpdate fires.
+// type: Discord message type (0 = DEFAULT, 19 = REPLY, ...),
+// -1 when unknown.
+native bool:DCC_GetMessageType(DCC_Message:message, &type);
+native bool:DCC_IsMessagePinned(DCC_Message:message, &bool:is_pinned);
+// ISO8601 timestamps; edited is "" when never edited/unknown.
+// Destination needs 33+ cells.
+native bool:DCC_GetMessageTimestamp(DCC_Message:message, dest[], max_size = sizeof dest);
+native bool:DCC_GetMessageEditedTimestamp(DCC_Message:message, dest[], max_size = sizeof dest);
+// Raw message flags bitfield (0 when none/unknown).
+native bool:DCC_GetMessageFlags(DCC_Message:message, &flags);
+native bool:DCC_GetMessageAttachmentCount(DCC_Message:message, &count);
+native bool:DCC_GetMessageEmbedCount(DCC_Message:message, &count);
+native bool:DCC_HasMessagePoll(DCC_Message:message, &bool:has_poll);
+
+// ---- forwards ----
+// Unlike DCC_OnMessageDelete / DCC_OnMessageReaction, these fire
+// even when the message is not cached: snowflake strings are
+// always passed, pawn ids are DCC_INVALID_* for uncached objects,
+// and guild_id is "" for DMs (guild is then resolved through the
+// cached channel when possible).
+
+// A message was edited (or its embeds resolved). The cache is
+// refreshed before this fires. message is DCC_INVALID_MESSAGE
+// only when the update payload was partial (e.g. embed-only) and
+// the message was not cached; a full payload for an uncached
+// message is cached for the duration of this forward, like
+// DCC_OnMessageCreate (call DCC_SetMessagePersistent to keep it).
+forward DCC_OnMessageUpdate(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+// Messages were bulk-deleted. message_ids holds `count` ids.
+// Cached copies are evicted after this forward returns, so
+// getters still work inside it.
+forward DCC_OnMessageDeleteBulk(DCC_Channel:channel, DCC_Guild:guild, const channel_id[], const guild_id[], const message_ids[][DCC_ID_SIZE], count);
+// A message was pinned or unpinned in a channel.
+// last_pin_timestamp is the ISO8601 time of the newest pin, or
+// "" when the last pin was removed.
+forward DCC_OnChannelPinsUpdate(DCC_Channel:channel, DCC_Guild:guild, const channel_id[], const guild_id[], const last_pin_timestamp[]);
+// A user voted / removed a vote on a poll. answer_id is the
+// 1-based answer index. Needs the GUILD_MESSAGE_POLLS /
+// DIRECT_MESSAGE_POLLS intent (both in DCC_INTENT_ALL).
+forward DCC_OnMessagePollVoteAdd(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
+forward DCC_OnMessagePollVoteRemove(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
+// A user started typing. timestamp is unix seconds.
+forward DCC_OnTypingStart(DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const channel_id[], const guild_id[], const user_id[], timestamp);

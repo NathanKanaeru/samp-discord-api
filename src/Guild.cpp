@@ -315,11 +315,96 @@ void Guild::UpdateMemberVoiceChannel(UserId_t user_id, ChannelId_t const &channe
 	}
 }
 
+namespace
+{
+	// Nullable string field: string sets, explicit null clears,
+	// absent/wrong type keeps the previous value.
+	void UpdateNullableString(json const &data, const char *key,
+		std::string &dest)
+	{
+		json const *value = utils::FindJsonValue(data, key);
+		if (value == nullptr)
+			return;
+		if (value->is_null())
+			dest.clear();
+		else if (value->is_string())
+			dest = value->get<std::string>();
+	}
+
+	void UpdateIntField(json const &data, const char *key, int &dest)
+	{
+		std::int64_t value = 0;
+		if (utils::TryGetJsonInt(data, key, value)
+			&& value >= -1000000 && value <= 1000000)
+			dest = static_cast<int>(value);
+	}
+
+	void UpdateCountField(json const &data, const char *key, long long &dest)
+	{
+		std::int64_t value = 0;
+		if (utils::TryGetJsonInt(data, key, value) && value >= 0)
+			dest = static_cast<long long>(value);
+	}
+
+	void UpdateBoolField(json const &data, const char *key, bool &dest)
+	{
+		bool value = false;
+		if (utils::TryGetJsonBool(data, key, value))
+			dest = value;
+	}
+}
+
 void Guild::Update(json const &data)
 {
 	utils::TryGetJsonString(data, "name", m_Name, m_Name);
 
 	utils::TryGetJsonString(data, "owner_id", m_OwnerId, m_OwnerId);
+
+	// Phase-2 fields. Every accessor is type-strict and leaves the
+	// previous value alone when the field is absent (partial
+	// GUILD_UPDATE / REST modify responses) or mistyped.
+	UpdateNullableString(data, "description", m_Description);
+	UpdateNullableString(data, "icon", m_Icon);
+	UpdateNullableString(data, "banner", m_Banner);
+	UpdateNullableString(data, "splash", m_Splash);
+	UpdateNullableString(data, "vanity_url_code", m_VanityUrlCode);
+	utils::TryGetJsonString(data, "preferred_locale",
+		m_PreferredLocale, m_PreferredLocale);
+	UpdateNullableString(data, "system_channel_id", m_SystemChannelId);
+	UpdateNullableString(data, "rules_channel_id", m_RulesChannelId);
+	UpdateNullableString(data, "public_updates_channel_id",
+		m_PublicUpdatesChannelId);
+	UpdateNullableString(data, "afk_channel_id", m_AfkChannelId);
+	UpdateNullableString(data, "widget_channel_id", m_WidgetChannelId);
+	UpdateIntField(data, "verification_level", m_VerificationLevel);
+	UpdateIntField(data, "mfa_level", m_MfaLevel);
+	UpdateIntField(data, "premium_tier", m_PremiumTier);
+	UpdateIntField(data, "nsfw_level", m_NsfwLevel);
+	UpdateIntField(data, "explicit_content_filter",
+		m_ExplicitContentFilter);
+	UpdateIntField(data, "default_message_notifications",
+		m_DefaultMessageNotifications);
+	UpdateIntField(data, "afk_timeout", m_AfkTimeout);
+	UpdateIntField(data, "system_channel_flags", m_SystemChannelFlags);
+	UpdateCountField(data, "member_count", m_MemberCount);
+	UpdateCountField(data, "approximate_member_count",
+		m_ApproximateMemberCount);
+	UpdateCountField(data, "approximate_presence_count",
+		m_ApproximatePresenceCount);
+	UpdateBoolField(data, "widget_enabled", m_WidgetEnabled);
+	UpdateBoolField(data, "premium_progress_bar_enabled",
+		m_PremiumProgressBarEnabled);
+	if (utils::IsValidJson(data, "features", json::value_t::array))
+	{
+		m_Features.clear();
+		for (auto const &feature : data["features"])
+			if (feature.is_string())
+				m_Features.push_back(feature.get<std::string>());
+	}
+	if (utils::IsValidJson(data, "emojis", json::value_t::array))
+		m_EmojiCount = data["emojis"].size();
+	if (utils::IsValidJson(data, "stickers", json::value_t::array))
+		m_StickerCount = data["stickers"].size();
 
 	if (utils::IsValidJson(data, "roles", json::value_t::array)
 		&& RoleManager::Peek() != nullptr)
@@ -575,6 +660,59 @@ Guild::Member const &Guild::FindMember(Snowflake_t const &member)
 			return m;
 	}
 	return invalid_member;
+}
+
+namespace
+{
+	// Phase-2 dispatch helpers. Gateway payloads are validated and
+	// reduced to plain strings/ints on the WebSocket thread; cache
+	// mutation and the Pawn forward run on the main thread.
+	bool GetSnowflakeField(json const &data, const char *key,
+		Snowflake_t &dest)
+	{
+		return utils::TryGetJsonString(data, key, dest)
+			&& utils::IsValidSnowflake(dest);
+	}
+
+	// Optional snowflake: absent/null -> empty, present but invalid
+	// -> false (the whole event is dropped rather than forwarded
+	// with a garbage id).
+	bool GetOptionalSnowflakeField(json const &data, const char *key,
+		Snowflake_t &dest)
+	{
+		dest.clear();
+		json const *value = utils::FindJsonValue(data, key);
+		if (value == nullptr || value->is_null())
+			return true;
+		return value->is_string()
+			&& utils::IsValidSnowflake(dest = value->get<std::string>());
+	}
+
+	std::string GetOptionalStringField(json const &data, const char *key)
+	{
+		std::string dest;
+		utils::TryGetJsonString(data, key, dest);
+		if (dest.size() > 1024)
+			dest.resize(1024);
+		return dest;
+	}
+
+	int GetOptionalIntField(json const &data, const char *key, int fallback)
+	{
+		std::int64_t value = 0;
+		if (utils::TryGetJsonInt(data, key, value)
+			&& value >= -1000000000LL && value <= 1000000000LL)
+			return static_cast<int>(value);
+		return fallback;
+	}
+
+	void DispatchToMain(std::function<void()> &&func, const char *what)
+	{
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher == nullptr || !dispatcher->Dispatch(std::move(func)))
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"{} dispatch dropped (dispatcher full/stopped)", what);
+	}
 }
 
 void GuildManager::DrainPendingGuildCreates()
@@ -1178,7 +1316,325 @@ void GuildManager::Initialize()
 			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildMemberVoiceUpdate", guild->GetPawnId(), user->GetPawnId(), channel_pawn_id);
 		});
 	});
-	// TODO: events
+	// ------------------------------------------------------------------
+	// Phase-2 guild-domain dispatch forwards. Parameters are typed
+	// snowflake strings ("" when Discord omits the id) so they work
+	// for guilds/users that are not in the object cache; see
+	// src/inc/guild.inc.txt for the exact forward declarations.
+	// ------------------------------------------------------------------
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_BAN_ADD,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, user_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonValue(data, user_id, "user", "id")
+			|| !utils::IsValidSnowflake(user_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"guild_id\" and \"user.id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		std::string username;
+		json user_json;
+		if (utils::TryGetJsonObject(data, "user", user_json))
+			utils::TryGetJsonString(user_json, "username", username);
+		DispatchToMain([guild_id, user_id, username, user_json]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			mgr->NoteBanAdded(guild_id, user_id, "");
+			// Cache the banned user so DCC_FindUserById keeps working
+			// after the member object is gone.
+			if (!user_json.empty() && UserManager::Peek() != nullptr)
+				UserManager::Peek()->AddUser(user_json);
+			// forward DCC_OnGuildBanAdd(const guild_id[], const user_id[], const username[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildBanAdd",
+				guild_id.c_str(), user_id.c_str(), username.c_str());
+		}, "GUILD_BAN_ADD");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::GUILD_BAN_REMOVE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, user_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !utils::TryGetJsonValue(data, user_id, "user", "id")
+			|| !utils::IsValidSnowflake(user_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"guild_id\" and \"user.id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		std::string username;
+		json user_json;
+		if (utils::TryGetJsonObject(data, "user", user_json))
+			utils::TryGetJsonString(user_json, "username", username);
+		DispatchToMain([guild_id, user_id, username, user_json]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			mgr->NoteBanRemoved(guild_id, user_id);
+			if (!user_json.empty() && UserManager::Peek() != nullptr)
+				UserManager::Peek()->AddUser(user_json);
+			// forward DCC_OnGuildBanRemove(const guild_id[], const user_id[], const username[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildBanRemove",
+				guild_id.c_str(), user_id.c_str(), username.c_str());
+		}, "GUILD_BAN_REMOVE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::GUILD_INTEGRATIONS_UPDATE, [](json const &data)
+	{
+		Snowflake_t guild_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id))
+			return;
+		DispatchToMain([guild_id]()
+		{
+			// forward DCC_OnGuildIntegrationsUpdate(const guild_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnGuildIntegrationsUpdate", guild_id.c_str());
+		}, "GUILD_INTEGRATIONS_UPDATE");
+	});
+
+	// INTEGRATION_CREATE / INTEGRATION_UPDATE carry the integration
+	// object plus guild_id; INTEGRATION_DELETE carries only ids.
+	auto const register_integration_event =
+		[](WebSocket::Event event, const char *forward_name)
+	{
+		Network::Get()->WebSocket().RegisterEvent(event,
+			[forward_name](json const &data)
+		{
+			Snowflake_t guild_id, integration_id;
+			if (!GetSnowflakeField(data, "guild_id", guild_id)
+				|| !GetSnowflakeField(data, "id", integration_id))
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"invalid JSON: expected \"guild_id\" and \"id\" in \"{}\"",
+					utils::DumpJsonForLog(data));
+				return;
+			}
+			std::string const name = GetOptionalStringField(data, "name");
+			std::string const type = GetOptionalStringField(data, "type");
+			DispatchToMain([forward_name, guild_id, integration_id, name, type]()
+			{
+				// forward DCC_OnIntegrationCreate/Update(const guild_id[],
+				//     const integration_id[], const name[], const type[]);
+				pawn_cb::Error error;
+				pawn_cb::Callback::CallFirst(error, forward_name,
+					guild_id.c_str(), integration_id.c_str(),
+					name.c_str(), type.c_str());
+			}, forward_name);
+		});
+	};
+	register_integration_event(WebSocket::Event::INTEGRATION_CREATE,
+		"DCC_OnIntegrationCreate");
+	register_integration_event(WebSocket::Event::INTEGRATION_UPDATE,
+		"DCC_OnIntegrationUpdate");
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::INTEGRATION_DELETE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, integration_id, application_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "id", integration_id)
+			|| !GetOptionalSnowflakeField(data, "application_id",
+				application_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"guild_id\" and \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		DispatchToMain([guild_id, integration_id, application_id]()
+		{
+			// forward DCC_OnIntegrationDelete(const guild_id[],
+			//     const integration_id[], const application_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnIntegrationDelete",
+				guild_id.c_str(), integration_id.c_str(),
+				application_id.c_str());
+		}, "INTEGRATION_DELETE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::WEBHOOKS_UPDATE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, channel_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "channel_id", channel_id))
+			return;
+		DispatchToMain([guild_id, channel_id]()
+		{
+			// forward DCC_OnWebhooksUpdate(const guild_id[], const channel_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnWebhooksUpdate",
+				guild_id.c_str(), channel_id.c_str());
+		}, "WEBHOOKS_UPDATE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::INVITE_CREATE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, channel_id, inviter_id;
+		std::string code;
+		if (!GetOptionalSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "channel_id", channel_id)
+			|| !utils::TryGetJsonString(data, "code", code)
+			|| code.empty() || code.size() > 64)
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"channel_id\" and \"code\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		json inviter_json;
+		if (utils::TryGetJsonObject(data, "inviter", inviter_json))
+			utils::TryGetJsonString(inviter_json, "id", inviter_id);
+		if (!inviter_id.empty() && !utils::IsValidSnowflake(inviter_id))
+			inviter_id.clear();
+		int const max_age = GetOptionalIntField(data, "max_age", 0);
+		int const max_uses = GetOptionalIntField(data, "max_uses", 0);
+		int const uses = GetOptionalIntField(data, "uses", 0);
+		bool temporary = false;
+		utils::TryGetJsonBool(data, "temporary", temporary);
+		DispatchToMain([guild_id, channel_id, code, inviter_id,
+			max_age, max_uses, uses, temporary]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			GuildManager::CachedInvite invite;
+			invite.GuildId = guild_id;
+			invite.ChannelId = channel_id;
+			invite.InviterId = inviter_id;
+			invite.Uses = uses;
+			invite.MaxUses = max_uses;
+			invite.MaxAge = max_age;
+			invite.Temporary = temporary;
+			mgr->NoteInviteCreated(code, invite);
+			// forward DCC_OnInviteCreate(const guild_id[], const channel_id[],
+			//     const code[], const inviter_id[], max_age, max_uses,
+			//     bool:temporary, uses);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnInviteCreate",
+				guild_id.c_str(), channel_id.c_str(), code.c_str(),
+				inviter_id.c_str(), max_age, max_uses,
+				temporary ? 1 : 0, uses);
+		}, "INVITE_CREATE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::INVITE_DELETE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, channel_id;
+		std::string code;
+		if (!GetOptionalSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "channel_id", channel_id)
+			|| !utils::TryGetJsonString(data, "code", code)
+			|| code.empty() || code.size() > 64)
+			return;
+		DispatchToMain([guild_id, channel_id, code]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			mgr->NoteInviteDeleted(code);
+			// forward DCC_OnInviteDelete(const guild_id[],
+			//     const channel_id[], const code[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnInviteDelete",
+				guild_id.c_str(), channel_id.c_str(), code.c_str());
+		}, "INVITE_DELETE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::GUILD_AUDIT_LOG_ENTRY_CREATE, [](json const &data)
+	{
+		Snowflake_t guild_id, entry_id, user_id, target_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "id", entry_id)
+			|| !GetOptionalSnowflakeField(data, "user_id", user_id)
+			|| !GetOptionalSnowflakeField(data, "target_id", target_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"guild_id\" and \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		int const action_type = GetOptionalIntField(data, "action_type", -1);
+		std::string const reason = GetOptionalStringField(data, "reason");
+		DispatchToMain([guild_id, entry_id, user_id, action_type,
+			target_id, reason]()
+		{
+			// forward DCC_OnGuildAuditLogEntryCreate(const guild_id[],
+			//     const entry_id[], const user_id[], action_type,
+			//     const target_id[], const reason[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnGuildAuditLogEntryCreate", guild_id.c_str(),
+				entry_id.c_str(), user_id.c_str(), action_type,
+				target_id.c_str(), reason.c_str());
+		}, "GUILD_AUDIT_LOG_ENTRY_CREATE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::GUILD_EMOJIS_UPDATE, [](json const &data)
+	{
+		Snowflake_t guild_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !utils::IsValidJson(data, "emojis", json::value_t::array))
+			return;
+		int const emoji_count =
+			static_cast<int>(data["emojis"].size());
+		DispatchToMain([guild_id, emoji_count]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
+			if (guild)
+				guild->SetEmojiCount(
+					static_cast<std::size_t>(emoji_count));
+			// forward DCC_OnGuildEmojisUpdate(const guild_id[], emoji_count);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnGuildEmojisUpdate",
+				guild_id.c_str(), emoji_count);
+		}, "GUILD_EMOJIS_UPDATE");
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::GUILD_STICKERS_UPDATE, [](json const &data)
+	{
+		Snowflake_t guild_id;
+		if (!GetSnowflakeField(data, "guild_id", guild_id)
+			|| !utils::IsValidJson(data, "stickers", json::value_t::array))
+			return;
+		int const sticker_count =
+			static_cast<int>(data["stickers"].size());
+		DispatchToMain([guild_id, sticker_count]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			auto const &guild = mgr->FindGuildById(guild_id);
+			if (guild)
+				guild->SetStickerCount(
+					static_cast<std::size_t>(sticker_count));
+			// forward DCC_OnGuildStickersUpdate(const guild_id[], sticker_count);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnGuildStickersUpdate", guild_id.c_str(),
+				sticker_count);
+		}, "GUILD_STICKERS_UPDATE");
+	});
 }
 
 bool GuildManager::IsInitialized()
@@ -1374,6 +1830,14 @@ void GuildManager::DeleteGuild(Guild_t const &guild)
 	if (index_it != m_GuildIndex.end()
 		&& index_it->second == guild->GetPawnId())
 		m_GuildIndex.erase(index_it);
+	m_Bans.erase(guild->GetId());
+	for (auto it = m_Invites.begin(); it != m_Invites.end(); )
+	{
+		if (it->second.GuildId == guild->GetId())
+			it = m_Invites.erase(it);
+		else
+			++it;
+	}
 	m_Guilds.erase(guild->GetPawnId());
 }
 
@@ -1429,4 +1893,105 @@ Guild_t const &GuildManager::FindGuildById(Snowflake_t const &sfid)
 		}
 	}
 	return invalid_guild;
+}
+
+
+// ---------------------------------------------------------------------------
+// Ban/invite caches (main thread only). Caps keep a hostile or buggy
+// gateway stream from growing them without bound; eviction drops an
+// arbitrary oldest-ish entry (unordered_map begin) rather than failing.
+// ---------------------------------------------------------------------------
+namespace
+{
+	constexpr std::size_t kMaxCachedBansPerGuild = 10000;
+	constexpr std::size_t kMaxCachedBanGuilds = 1000;
+	constexpr std::size_t kMaxCachedInvites = 10000;
+}
+
+void GuildManager::NoteBanAdded(Snowflake_t const &guild_id,
+	Snowflake_t const &user_id, std::string const &reason)
+{
+	if (!utils::IsValidSnowflake(guild_id)
+		|| !utils::IsValidSnowflake(user_id))
+		return;
+	if (m_Bans.find(guild_id) == m_Bans.end()
+		&& m_Bans.size() >= kMaxCachedBanGuilds)
+		m_Bans.erase(m_Bans.begin());
+	auto &guild_bans = m_Bans[guild_id];
+	if (guild_bans.find(user_id) == guild_bans.end()
+		&& guild_bans.size() >= kMaxCachedBansPerGuild)
+		guild_bans.erase(guild_bans.begin());
+	guild_bans[user_id] = reason.size() > 512
+		? reason.substr(0, 512) : reason;
+}
+
+void GuildManager::NoteBanRemoved(Snowflake_t const &guild_id,
+	Snowflake_t const &user_id)
+{
+	auto const it = m_Bans.find(guild_id);
+	if (it == m_Bans.end())
+		return;
+	it->second.erase(user_id);
+	if (it->second.empty())
+		m_Bans.erase(it);
+}
+
+void GuildManager::ReplaceGuildBans(Snowflake_t const &guild_id,
+	std::unordered_map<Snowflake_t, std::string> bans)
+{
+	if (!utils::IsValidSnowflake(guild_id))
+		return;
+	if (bans.empty())
+	{
+		m_Bans.erase(guild_id);
+		return;
+	}
+	while (bans.size() > kMaxCachedBansPerGuild)
+		bans.erase(bans.begin());
+	if (m_Bans.find(guild_id) == m_Bans.end()
+		&& m_Bans.size() >= kMaxCachedBanGuilds)
+		m_Bans.erase(m_Bans.begin());
+	m_Bans[guild_id] = std::move(bans);
+}
+
+bool GuildManager::IsUserBanned(Snowflake_t const &guild_id,
+	Snowflake_t const &user_id) const
+{
+	auto const it = m_Bans.find(guild_id);
+	return it != m_Bans.end() && it->second.count(user_id) == 1;
+}
+
+std::size_t GuildManager::GetCachedBanCount(
+	Snowflake_t const &guild_id) const
+{
+	auto const it = m_Bans.find(guild_id);
+	return it == m_Bans.end() ? 0 : it->second.size();
+}
+
+void GuildManager::NoteInviteCreated(std::string const &code,
+	CachedInvite invite)
+{
+	if (code.empty() || code.size() > 64)
+		return;
+	if (m_Invites.find(code) == m_Invites.end()
+		&& m_Invites.size() >= kMaxCachedInvites)
+		m_Invites.erase(m_Invites.begin());
+	m_Invites[code] = std::move(invite);
+}
+
+void GuildManager::NoteInviteDeleted(std::string const &code)
+{
+	m_Invites.erase(code);
+}
+
+std::size_t GuildManager::GetCachedInviteCount() const
+{
+	return m_Invites.size();
+}
+
+GuildManager::CachedInvite const *GuildManager::FindCachedInvite(
+	std::string const &code) const
+{
+	auto const it = m_Invites.find(code);
+	return it == m_Invites.end() ? nullptr : &it->second;
 }

@@ -29,12 +29,21 @@ public:
 		GUILD_VOICE = 2,
 		GROUP_DM = 3,
 		GUILD_CATEGORY = 4,
-		GUILD_NEWS = 5,
-		GUILD_STORE = 6
-		// Discord also sends 10-16 (threads/stage/directory/forum/media).
-		// They are stored as their raw value cast to Type, exactly as
-		// before, so DCC_GetChannelType keeps returning the wire value;
-		// Channel.cpp treats every non-DM type as a guild channel.
+		GUILD_NEWS = 5, // pre-rename name of GUILD_ANNOUNCEMENT
+		GUILD_ANNOUNCEMENT = 5,
+		GUILD_STORE = 6, // removed by Discord; value kept for old data
+		// 7, 8 and 9 are unassigned upstream.
+		ANNOUNCEMENT_THREAD = 10,
+		PUBLIC_THREAD = 11,
+		PRIVATE_THREAD = 12,
+		GUILD_STAGE_VOICE = 13,
+		GUILD_DIRECTORY = 14,
+		GUILD_FORUM = 15,
+		GUILD_MEDIA = 16
+		// Unknown future values are still stored as their raw value
+		// cast to Type, so DCC_GetChannelType keeps returning the
+		// wire value; Channel.cpp treats every non-DM type as a
+		// guild channel.
 	};
 
 public:
@@ -64,7 +73,40 @@ private:
 	int m_Position = -1;
 	bool m_IsNsfw = false;
 
-	ChannelId_t m_ParentId = INVALID_CHANNEL_ID;
+	// Mutable: GetParentId() resolves the pawn id lazily from
+	// m_ParentSnowflake, because a thread/forum post can be cached
+	// before its parent channel (guild channel order in GUILD_CREATE
+	// is not guaranteed, and REST thread creates race the gateway).
+	// Main thread only, like the rest of the cache.
+	mutable ChannelId_t m_ParentId = INVALID_CHANNEL_ID;
+	Snowflake_t m_ParentSnowflake;
+
+	// Phase-2 channel fields (thread/forum/stage/voice). -1 / empty
+	// means "not seen in any payload yet", never a Discord default:
+	// getters must not invent e.g. a bitrate Discord did not send.
+	int m_Bitrate = -1;
+	int m_UserLimit = -1;
+	int m_RateLimitPerUser = -1;
+	int m_Flags = -1;
+	int m_DefaultAutoArchiveDuration = -1;
+	int m_DefaultThreadRateLimitPerUser = -1;
+	int m_DefaultSortOrder = -1;
+	int m_DefaultForumLayout = -1;
+	// Thread metadata (thread_metadata object).
+	bool m_IsArchived = false;
+	bool m_IsLocked = false;
+	bool m_IsInvitable = false;
+	int m_AutoArchiveDuration = -1;
+	Snowflake_t m_OwnerId;
+	Snowflake_t m_LastMessageId;
+	int m_MemberCount = -1;
+	int m_MessageCount = -1;
+	std::vector<Snowflake_t> m_AppliedTags;
+	// Stage instance state for GUILD_STAGE_VOICE channels, filled
+	// from STAGE_INSTANCE_* dispatches and stage-instance REST
+	// responses (the channel object itself carries neither field).
+	std::string m_StageTopic;
+	int m_StagePrivacyLevel = -1;
 
 public:
 	inline ChannelId_t GetPawnId() const
@@ -99,14 +141,54 @@ public:
 	{
 		return m_IsNsfw;
 	}
-	inline ChannelId_t GetParentId() const
+	// Defined in Channel.cpp: resolves (and caches) the parent pawn
+	// id from m_ParentSnowflake on first use after the parent lands
+	// in the cache. INVALID_CHANNEL_ID when there is no parent or
+	// the parent is not cached (yet); GetParentSnowflake() still
+	// tells the caller which parent Discord reported.
+	ChannelId_t GetParentId() const;
+	inline Snowflake_t const &GetParentSnowflake() const
 	{
-		return m_ParentId;
+		return m_ParentSnowflake;
 	}
 	inline bool IsValid() const
 	{
 		return m_Valid;
 	}
+	inline bool IsThread() const
+	{
+		return m_Type == Type::ANNOUNCEMENT_THREAD
+			|| m_Type == Type::PUBLIC_THREAD
+			|| m_Type == Type::PRIVATE_THREAD;
+	}
+	inline int GetBitrate() const { return m_Bitrate; }
+	inline int GetUserLimit() const { return m_UserLimit; }
+	inline int GetRateLimitPerUser() const { return m_RateLimitPerUser; }
+	inline int GetFlags() const { return m_Flags; }
+	inline int GetDefaultAutoArchiveDuration() const
+	{
+		return m_DefaultAutoArchiveDuration;
+	}
+	inline int GetDefaultThreadRateLimitPerUser() const
+	{
+		return m_DefaultThreadRateLimitPerUser;
+	}
+	inline int GetDefaultSortOrder() const { return m_DefaultSortOrder; }
+	inline int GetDefaultForumLayout() const { return m_DefaultForumLayout; }
+	inline bool IsArchived() const { return m_IsArchived; }
+	inline bool IsLocked() const { return m_IsLocked; }
+	inline bool IsInvitable() const { return m_IsInvitable; }
+	inline int GetAutoArchiveDuration() const { return m_AutoArchiveDuration; }
+	inline Snowflake_t const &GetOwnerId() const { return m_OwnerId; }
+	inline Snowflake_t const &GetLastMessageId() const { return m_LastMessageId; }
+	inline int GetMemberCount() const { return m_MemberCount; }
+	inline int GetMessageCount() const { return m_MessageCount; }
+	inline std::vector<Snowflake_t> const &GetAppliedTags() const
+	{
+		return m_AppliedTags;
+	}
+	inline std::string const &GetStageTopic() const { return m_StageTopic; }
+	inline int GetStagePrivacyLevel() const { return m_StagePrivacyLevel; }
 
 	void SendMessage(std::string &&msg, pawn_cb::Callback_t &&cb, EmbedId_t embed = INVALID_EMBED_ID, std::vector<ActionRowId_t> const &rows = {});
 	void SendEmbeddedMessage(const Embed_t & embed, std::string&& msg, pawn_cb::Callback_t&& cb);
@@ -116,8 +198,14 @@ public:
 	void SetChannelNsfw(bool const is_nsfw);
 	void SetChannelParentCategory(Channel_t const &parent);
 	void DeleteChannel();
+	// Merge a (partial or full) channel object into the cache entry:
+	// only fields present in `data` change, explicit JSON null clears
+	// topic/parent_id/last_message_id. Main thread only.
 	void Update(json const &data);
 	void UpdateParentChannel(Snowflake_t const &parent_id);
+	// Stage-instance payload fields; empty topic / negative privacy
+	// level clears the cached stage state (instance deleted).
+	void UpdateStageInstance(std::string const &topic, int privacy_level);
 };
 
 
@@ -173,6 +261,25 @@ public:
 
 	ChannelId_t AddChannel(json const &data, GuildId_t guild_id = 0);
 	ChannelId_t AddDMChannel(json const & data);
+	// AddChannel, but an already-cached channel is refreshed from
+	// `data` (Update + guild backfill/registration) instead of being
+	// returned untouched. REST responses (fetch/modify/thread
+	// create/archived lists) and THREAD_* dispatches use this so the
+	// cache never serves pre-request field values in the callback.
+	// Main thread only. INVALID_CHANNEL_ID on invalid JSON.
+	ChannelId_t UpsertChannel(json const &data, GuildId_t guild_id = 0);
+	// Erase from the cache and from the owning guild's channel list.
+	// Main thread only; false when the pawn id is not cached (a
+	// forward may have removed it already).
+	bool RemoveCachedChannel(ChannelId_t id);
+	// THREAD_LIST_SYNC pruning: drop cached threads of `guild_id`
+	// that Discord did not list. When `channel_ids` is non-empty
+	// only threads whose parent is in it are candidates (partial
+	// sync); empty means the sync covered the whole guild. No
+	// forwards are fired for pruned threads. Main thread only.
+	void PruneSyncedThreads(GuildId_t guild_id,
+		std::vector<Snowflake_t> const &channel_ids,
+		std::vector<Snowflake_t> const &keep_thread_ids);
 
 	void DeleteChannel(json const &data);
 

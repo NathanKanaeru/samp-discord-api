@@ -63,6 +63,42 @@ void Role::Update(json const &data)
 	m_Mentionable = mentionable;
 	_valid = valid && !m_Id.empty();
 
+	// Optional fields (phase 2): a missing/null/wrong-typed value
+	// keeps the previous one instead of invalidating the role --
+	// partial payloads must not wipe what a full payload stored.
+	// An explicit JSON null clears icon/unicode_emoji.
+	if (json const *icon = utils::FindJsonValue(data, "icon"))
+	{
+		if (icon->is_string())
+			m_Icon = icon->get<std::string>();
+		else if (icon->is_null())
+			m_Icon.clear();
+	}
+	if (json const *emoji = utils::FindJsonValue(data, "unicode_emoji"))
+	{
+		if (emoji->is_string())
+			m_UnicodeEmoji = emoji->get<std::string>();
+		else if (emoji->is_null())
+			m_UnicodeEmoji.clear();
+	}
+	bool managed = m_Managed;
+	if (utils::TryGetJsonBool(data, "managed", managed, managed))
+		m_Managed = managed;
+	std::uint64_t flags = m_Flags;
+	if (utils::TryGetJsonUInt(data, "flags", flags, flags))
+		m_Flags = flags;
+	if (json const *tags = utils::FindJsonValue(data, "tags"))
+	{
+		if (tags->is_object())
+		{
+			std::string dumped;
+			if (utils::TryDumpJson(*tags, dumped))
+				m_TagsJson = dumped;
+		}
+		else if (tags->is_null())
+			m_TagsJson.clear();
+	}
+
 	if (!_valid)
 	{
 		Logger::Get()->Log(samplog_LogLevel::ERROR,
@@ -102,6 +138,11 @@ RoleId_t RoleManager::AddRole(json const &data)
 	Role_t const &existing = FindRoleById(sfid);
 	if (existing)
 	{
+		// Refresh mutable fields: REST fetches and role-list
+		// responses re-add already-cached roles, and the fresh
+		// payload is newer than the cache (phase 2 member domain).
+		// Partial payloads keep old values per-field in Update().
+		existing->Update(data);
 		return existing->GetPawnId();
 	}
 

@@ -117,6 +117,297 @@ void DispatchSendMessageResult(pawn_cb::Callback_t cb, Http::Response response)
 		}
 	});
 }
+
+// --- Thread / stage-instance gateway handlers (phase 2) -----------
+// All of these run on the WebSocket thread, copy the payload once,
+// and Dispatch() the cache mutation + typed forward to the main
+// thread, exactly like CHANNEL_CREATE above. Threads and stage
+// channels live in the same Channel cache as every other channel
+// (types 10-13), so DCC_FindChannelById / DCC_GetChannelType /
+// DCC_SendChannelMessage work on them unchanged.
+
+Snowflake_t JsonSnowflake(json const &data, const char *key)
+{
+	Snowflake_t value;
+	utils::TryGetJsonValue(data, value, key);
+	return value;
+}
+
+// THREAD_CREATE / THREAD_UPDATE: payload is a full channel object.
+void DispatchThreadUpsert(json const &data, const char *forward_name)
+{
+	json payload = data;
+	PawnDispatcher::Get()->Dispatch(
+		[payload = std::move(payload), forward_name]() mutable
+	{
+		ChannelId_t const channel_id =
+			ChannelManager::Get()->UpsertChannel(payload);
+		if (channel_id == INVALID_CHANNEL_ID)
+			return;
+		pawn_cb::Error error;
+		pawn_cb::Callback::CallFirst(error, forward_name, channel_id);
+	});
+}
+
+// THREAD_DELETE: payload is partial ({id, guild_id, parent_id,
+// type}). The forward runs while the thread is still cached (an
+// uncached thread is synthesised from the partial payload first, so
+// the gamemode always gets a usable DCC_Channel), then the cache
+// entry is erased. DCC_OnChannelDelete is NOT fired for threads.
+void DispatchThreadDelete(json const &data)
+{
+	Snowflake_t const sfid = JsonSnowflake(data, "id");
+	if (sfid.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"THREAD_DELETE without channel id");
+		return;
+	}
+	json payload = data;
+	PawnDispatcher::Get()->Dispatch(
+		[sfid, payload = std::move(payload)]() mutable
+	{
+		ChannelId_t channel_id = INVALID_CHANNEL_ID;
+		Channel_t const &cached =
+			ChannelManager::Get()->FindChannelById(sfid);
+		if (cached)
+			channel_id = cached->GetPawnId();
+		else
+			channel_id = ChannelManager::Get()->AddChannel(payload);
+		if (channel_id == INVALID_CHANNEL_ID)
+			return;
+
+		pawn_cb::Error error;
+		pawn_cb::Callback::CallFirst(error, "DCC_OnThreadDelete", channel_id);
+
+		// The forward may have removed it already.
+		ChannelManager::Get()->RemoveCachedChannel(channel_id);
+	});
+}
+
+// THREAD_LIST_SYNC: {guild_id, channel_ids?, threads[], members[]}.
+// Every listed thread is upserted; cached threads Discord no longer
+// lists for the synced channels are pruned (see PruneSyncedThreads).
+void DispatchThreadListSync(json const &data)
+{
+	json payload = data;
+	PawnDispatcher::Get()->Dispatch([payload = std::move(payload)]() mutable
+	{
+		Snowflake_t const guild_sfid = JsonSnowflake(payload, "guild_id");
+		GuildId_t guild_id = INVALID_GUILD_ID;
+		if (!guild_sfid.empty())
+		{
+			Guild_t const &guild =
+				GuildManager::Get()->FindGuildById(guild_sfid);
+			if (guild)
+				guild_id = guild->GetPawnId();
+		}
+
+		std::vector<Snowflake_t> channel_ids;
+		if (json const *ids = utils::FindJsonValue(payload, "channel_ids"))
+		{
+			if (ids->is_array())
+			{
+				for (auto const &id : *ids)
+				{
+					if (id.is_string())
+						channel_ids.push_back(id.get<std::string>());
+				}
+			}
+		}
+
+		std::vector<Snowflake_t> thread_ids;
+		int thread_count = 0;
+		if (json const *threads = utils::FindJsonValue(payload, "threads"))
+		{
+			if (threads->is_array())
+			{
+				for (auto const &thread : *threads)
+				{
+					if (!thread.is_object())
+						continue;
+					Snowflake_t const sfid = JsonSnowflake(thread, "id");
+					if (ChannelManager::Get()->UpsertChannel(thread, guild_id)
+						!= INVALID_CHANNEL_ID)
+					{
+						++thread_count;
+						if (!sfid.empty())
+							thread_ids.push_back(sfid);
+					}
+				}
+			}
+		}
+
+		int member_count = 0;
+		if (json const *members = utils::FindJsonValue(payload, "members"))
+		{
+			if (members->is_array())
+				member_count = static_cast<int>(members->size());
+		}
+
+		if (guild_id != INVALID_GUILD_ID)
+		{
+			ChannelManager::Get()->PruneSyncedThreads(
+				guild_id, channel_ids, thread_ids);
+		}
+
+		// forward DCC_OnThreadListSync(DCC_Guild:guild, thread_count, member_count);
+		pawn_cb::Error error;
+		pawn_cb::Callback::CallFirst(error, "DCC_OnThreadListSync",
+			guild_id, thread_count, member_count);
+	});
+}
+
+// THREAD_MEMBER_UPDATE: a thread-member object ({id = thread id,
+// user_id, join_timestamp, flags, guild_id?}). The thread itself is
+// not synthesised (its type is unknown here); an uncached thread is
+// reported as DCC_INVALID_CHANNEL with the user id still delivered.
+void DispatchThreadMemberUpdate(json const &data)
+{
+	Snowflake_t const thread_sfid = JsonSnowflake(data, "id");
+	Snowflake_t const user_id = JsonSnowflake(data, "user_id");
+	int flags = 0;
+	utils::TryGetJsonValue(data, flags, "flags");
+	if (thread_sfid.empty() || user_id.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"THREAD_MEMBER_UPDATE without thread/user id");
+		return;
+	}
+	PawnDispatcher::Get()->Dispatch([thread_sfid, user_id, flags]()
+	{
+		ChannelId_t channel_id = INVALID_CHANNEL_ID;
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannelById(thread_sfid);
+		if (channel)
+			channel_id = channel->GetPawnId();
+
+		// forward DCC_OnThreadMemberUpdate(DCC_Channel:thread,
+		//     const user_id[], flags);
+		pawn_cb::Error error;
+		pawn_cb::Callback::CallFirst(error, "DCC_OnThreadMemberUpdate",
+			channel_id, user_id.c_str(), flags);
+	});
+}
+
+// THREAD_MEMBERS_UPDATE: {id, guild_id, member_count,
+// added_members?, removed_member_ids?}.
+void DispatchThreadMembersUpdate(json const &data)
+{
+	Snowflake_t const thread_sfid = JsonSnowflake(data, "id");
+	if (thread_sfid.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"THREAD_MEMBERS_UPDATE without thread id");
+		return;
+	}
+	int member_count = -1;
+	utils::TryGetJsonValue(data, member_count, "member_count");
+	int added_count = 0;
+	int removed_count = 0;
+	if (json const *added = utils::FindJsonValue(data, "added_members"))
+	{
+		if (added->is_array())
+			added_count = static_cast<int>(added->size());
+	}
+	if (json const *removed =
+			utils::FindJsonValue(data, "removed_member_ids"))
+	{
+		if (removed->is_array())
+			removed_count = static_cast<int>(removed->size());
+	}
+	PawnDispatcher::Get()->Dispatch(
+		[thread_sfid, member_count, added_count, removed_count]()
+	{
+		ChannelId_t channel_id = INVALID_CHANNEL_ID;
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannelById(thread_sfid);
+		if (channel)
+		{
+			channel_id = channel->GetPawnId();
+			if (member_count >= 0)
+				channel->Update(json{{"member_count", member_count}});
+		}
+
+		// forward DCC_OnThreadMembersUpdate(DCC_Channel:thread,
+		//     member_count, added_count, removed_count);
+		pawn_cb::Error error;
+		pawn_cb::Callback::CallFirst(error, "DCC_OnThreadMembersUpdate",
+			channel_id, member_count, added_count, removed_count);
+	});
+}
+
+// STAGE_INSTANCE_CREATE / UPDATE / DELETE: payload is a stage
+// instance ({id, guild_id, channel_id, topic, privacy_level, ...}),
+// not a channel. The stage channel is ensured in the cache (type
+// 13, synthesised when CHANNEL_CREATE has not landed yet) and the
+// instance topic/privacy are stored on it; on delete the stored
+// state is cleared after the forward, the channel itself stays.
+void DispatchStageInstance(json const &data, const char *forward_name,
+	bool deleted)
+{
+	Snowflake_t const channel_sfid = JsonSnowflake(data, "channel_id");
+	if (channel_sfid.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"stage instance event without channel_id");
+		return;
+	}
+	Snowflake_t const guild_sfid = JsonSnowflake(data, "guild_id");
+	std::string topic;
+	utils::TryGetJsonValue(data, topic, "topic");
+	int privacy_level = -1;
+	utils::TryGetJsonValue(data, privacy_level, "privacy_level");
+
+	PawnDispatcher::Get()->Dispatch(
+		[channel_sfid, guild_sfid, topic, privacy_level, forward_name, deleted]()
+	{
+		ChannelId_t channel_id = INVALID_CHANNEL_ID;
+		Channel_t const &cached =
+			ChannelManager::Get()->FindChannelById(channel_sfid);
+		if (cached)
+		{
+			channel_id = cached->GetPawnId();
+			if (cached->GetType() != Channel::Type::GUILD_STAGE_VOICE)
+			{
+				cached->Update(json{
+					{"type", static_cast<int>(Channel::Type::GUILD_STAGE_VOICE)},
+					{"guild_id", guild_sfid}});
+			}
+		}
+		else
+		{
+			json synth = json{
+				{"id", channel_sfid},
+				{"type", static_cast<int>(Channel::Type::GUILD_STAGE_VOICE)}};
+			if (!guild_sfid.empty())
+				synth["guild_id"] = guild_sfid;
+			channel_id = ChannelManager::Get()->AddChannel(synth);
+		}
+		if (channel_id == INVALID_CHANNEL_ID)
+			return;
+
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannel(channel_id);
+		if (channel && !deleted)
+			channel->UpdateStageInstance(topic, privacy_level);
+
+		// forward DCC_OnStageInstanceCreate(DCC_Channel:channel,
+		//     const topic[], privacy_level); (Update/Delete likewise)
+		pawn_cb::Error error;
+		pawn_cb::Callback::CallFirst(error, forward_name,
+			channel_id, topic.c_str(), privacy_level);
+
+		if (deleted)
+		{
+			// Re-find: the forward may have removed the channel.
+			Channel_t const &after =
+				ChannelManager::Get()->FindChannel(channel_id);
+			if (after)
+				after->UpdateStageInstance(std::string(), -1);
+		}
+	});
+}
 } // namespace
 
 
@@ -196,28 +487,136 @@ Channel::Channel(ChannelId_t pawn_id, Snowflake_t channel_id, Type type) :
 
 void Channel::Update(json const &data)
 {
-	utils::TryGetJsonValue(data, m_Name, "name"),
-	utils::TryGetJsonValue(data, m_Topic, "topic"),
-	utils::TryGetJsonValue(data, m_Position, "position"),
+	if (!data.is_object())
+		return;
+
+	// Type can change in place (text <-> announcement, and a stage
+	// channel synthesised from a stage-instance payload starts life
+	// as type 13 before CHANNEL_CREATE confirms it).
+	std::underlying_type<Type>::type type;
+	if (utils::TryGetJsonValue(data, type, "type"))
+		m_Type = static_cast<Type>(type);
+
+	utils::TryGetJsonValue(data, m_Name, "name");
+	// Explicit null clears the topic; TryGetJsonValue alone would
+	// keep the stale value forever.
+	if (json const *topic = utils::FindJsonValue(data, "topic"))
+	{
+		if (topic->is_null())
+			m_Topic.clear();
+		else
+			utils::TryGetJsonValue(data, m_Topic, "topic");
+	}
+	utils::TryGetJsonValue(data, m_Position, "position");
 	utils::TryGetJsonValue(data, m_IsNsfw, "nsfw");
+	utils::TryGetJsonValue(data, m_Bitrate, "bitrate");
+	utils::TryGetJsonValue(data, m_UserLimit, "user_limit");
+	utils::TryGetJsonValue(data, m_RateLimitPerUser, "rate_limit_per_user");
+	utils::TryGetJsonValue(data, m_Flags, "flags");
+	utils::TryGetJsonValue(data, m_DefaultAutoArchiveDuration,
+		"default_auto_archive_duration");
+	utils::TryGetJsonValue(data, m_DefaultThreadRateLimitPerUser,
+		"default_thread_rate_limit_per_user");
+	utils::TryGetJsonValue(data, m_DefaultSortOrder, "default_sort_order");
+	utils::TryGetJsonValue(data, m_DefaultForumLayout, "default_forum_layout");
+	utils::TryGetJsonValue(data, m_OwnerId, "owner_id");
+	utils::TryGetJsonValue(data, m_MemberCount, "member_count");
+	utils::TryGetJsonValue(data, m_MessageCount, "message_count");
+	if (json const *last = utils::FindJsonValue(data, "last_message_id"))
+	{
+		if (last->is_null())
+			m_LastMessageId.clear();
+		else
+			utils::TryGetJsonValue(data, m_LastMessageId, "last_message_id");
+	}
+	if (json const *parent = utils::FindJsonValue(data, "parent_id"))
+	{
+		if (parent->is_null())
+			UpdateParentChannel(Snowflake_t());
+		else
+		{
+			Snowflake_t parent_id;
+			if (utils::TryGetJsonValue(data, parent_id, "parent_id"))
+				UpdateParentChannel(parent_id);
+		}
+	}
+	if (json const *meta = utils::FindJsonValue(data, "thread_metadata"))
+	{
+		if (meta->is_object())
+		{
+			utils::TryGetJsonValue(*meta, m_IsArchived, "archived");
+			utils::TryGetJsonValue(*meta, m_IsLocked, "locked");
+			utils::TryGetJsonValue(*meta, m_IsInvitable, "invitable");
+			utils::TryGetJsonValue(*meta, m_AutoArchiveDuration,
+				"auto_archive_duration");
+		}
+	}
+	if (json const *tags = utils::FindJsonValue(data, "applied_tags"))
+	{
+		if (tags->is_array())
+		{
+			std::vector<Snowflake_t> parsed;
+			for (auto const &tag : *tags)
+			{
+				if (tag.is_string())
+					parsed.push_back(tag.get<std::string>());
+			}
+			m_AppliedTags = std::move(parsed);
+		}
+	}
+
+	// Guild backfill: a channel cached before its guild (gateway
+	// race, REST fetch of an uncached channel, synthesised stage
+	// channel) joins the guild as soon as a payload names a guild
+	// that is cached by then. Guild::AddChannel de-duplicates.
+	if (m_GuildId == INVALID_GUILD_ID
+		&& m_Type != Type::DM && m_Type != Type::GROUP_DM)
+	{
+		std::string guild_id_str;
+		if (utils::TryGetJsonValue(data, guild_id_str, "guild_id")
+			&& !guild_id_str.empty())
+		{
+			Guild_t const &guild = GuildManager::Get()->FindGuildById(guild_id_str);
+			if (guild)
+			{
+				m_GuildId = guild->GetPawnId();
+				guild->AddChannel(m_PawnId);
+			}
+		}
+	}
 }
 
 void Channel::UpdateParentChannel(Snowflake_t const &parent_id)
 {
-	if (parent_id.length() < 1)
-	{
-		m_ParentId = 0;
+	m_ParentSnowflake = parent_id;
+	m_ParentId = INVALID_CHANNEL_ID;
+	if (parent_id.empty())
 		return;
-	}
 
+	// Not an error when the parent is not cached yet: the snowflake
+	// is kept and GetParentId() resolves it lazily. (The old code
+	// logged an error and dropped the parent entirely.)
 	Channel_t const &channel = ChannelManager::Get()->FindChannelById(parent_id);
-	if (!channel)
+	if (channel)
+		m_ParentId = channel->GetPawnId();
+}
+
+ChannelId_t Channel::GetParentId() const
+{
+	if (m_ParentId == INVALID_CHANNEL_ID && !m_ParentSnowflake.empty())
 	{
-		Logger::Get()->Log(samplog_LogLevel::ERROR,
-			"can't update parent channel \"parent_id\" not cached \"{}\"", parent_id);
-		return;
+		Channel_t const &channel =
+			ChannelManager::Get()->FindChannelById(m_ParentSnowflake);
+		if (channel)
+			m_ParentId = channel->GetPawnId();
 	}
-	m_ParentId = channel->GetPawnId();
+	return m_ParentId;
+}
+
+void Channel::UpdateStageInstance(std::string const &topic, int privacy_level)
+{
+	m_StageTopic = topic;
+	m_StagePrivacyLevel = privacy_level;
 }
 
 void Channel::SendMessage(std::string &&msg, pawn_cb::Callback_t &&cb, EmbedId_t embedid, std::vector<ActionRowId_t> const &rows)
@@ -482,25 +881,24 @@ void ChannelManager::Initialize()
 		{
 			json const &data = payload;
 
-			Channel_t const &channel = ChannelManager::Get()->FindChannelById(sfid);
-			if (!channel)
+			// Upsert, not update-only: a thread/forum/stage channel
+			// whose CHANNEL_CREATE was missed (or that only ever
+			// existed via REST) must still enter the cache with its
+			// real type instead of being dropped as "not cached".
+			// Update() merges parent_id/thread_metadata/etc.
+			ChannelId_t const channel_id =
+				ChannelManager::Get()->UpsertChannel(data);
+			if (channel_id == INVALID_CHANNEL_ID)
 			{
 				Logger::Get()->Log(samplog_LogLevel::ERROR,
-					"can't update channel: channel id \"{}\" not cached", sfid);
+					"can't update channel: invalid channel JSON for id \"{}\"",
+					sfid);
 				return;
-			}
-
-			channel->Update(data);
-			if (channel->GetType() != Channel::Type::GUILD_CATEGORY)
-			{
-				Snowflake_t parent_id;
-				utils::TryGetJsonValue(data, parent_id, "parent_id");
-				channel->UpdateParentChannel(parent_id);
 			}
 
 			// forward DCC_OnChannelUpdate(DCC_Channel:channel);
 			pawn_cb::Error error;
-			pawn_cb::Callback::CallFirst(error, "DCC_OnChannelUpdate", channel->GetPawnId());
+			pawn_cb::Callback::CallFirst(error, "DCC_OnChannelUpdate", channel_id);
 		});
 	});
 
@@ -508,6 +906,34 @@ void ChannelManager::Initialize()
 	{
 		ChannelManager::Get()->DeleteChannel(data);
 	});
+
+	// Threads (types 10-12) share the Channel cache; their forwards
+	// are distinct from DCC_OnChannel* so a gamemode can tell a
+	// thread apart without checking DCC_GetChannelType first.
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::THREAD_CREATE,
+		[](json const &data) { DispatchThreadUpsert(data, "DCC_OnThreadCreate"); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::THREAD_UPDATE,
+		[](json const &data) { DispatchThreadUpsert(data, "DCC_OnThreadUpdate"); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::THREAD_DELETE,
+		[](json const &data) { DispatchThreadDelete(data); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::THREAD_LIST_SYNC,
+		[](json const &data) { DispatchThreadListSync(data); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::THREAD_MEMBER_UPDATE,
+		[](json const &data) { DispatchThreadMemberUpdate(data); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::THREAD_MEMBERS_UPDATE,
+		[](json const &data) { DispatchThreadMembersUpdate(data); });
+
+	// Stage instances: the stage channel (type 13) is cached like
+	// any channel; topic/privacy live on it (DCC_GetStageInstanceTopic).
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::STAGE_INSTANCE_CREATE,
+		[](json const &data)
+		{ DispatchStageInstance(data, "DCC_OnStageInstanceCreate", false); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::STAGE_INSTANCE_UPDATE,
+		[](json const &data)
+		{ DispatchStageInstance(data, "DCC_OnStageInstanceUpdate", false); });
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::STAGE_INSTANCE_DELETE,
+		[](json const &data)
+		{ DispatchStageInstance(data, "DCC_OnStageInstanceDelete", true); });
 
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [this](json const &data)
 	{
@@ -726,6 +1152,111 @@ ChannelId_t ChannelManager::AddDMChannel(json const& data)
 	return id;
 }
 
+ChannelId_t ChannelManager::UpsertChannel(json const &data, GuildId_t guild_id/* = 0*/)
+{
+	Snowflake_t sfid;
+	if (!utils::TryGetJsonValue(data, sfid, "id") || sfid.empty())
+	{
+		if (Logger::Get()->IsLogLevelEnabled(samplog_LogLevel::ERROR))
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+		return INVALID_CHANNEL_ID;
+	}
+
+	Channel_t const &existing = FindChannelById(sfid);
+	if (!existing)
+	{
+		ChannelId_t const id = AddChannel(data, guild_id);
+		if (id != INVALID_CHANNEL_ID && guild_id != INVALID_GUILD_ID)
+		{
+			// AddChannel with a known guild id skips the ctor's
+			// guild-list registration; do it here (de-duplicated).
+			Guild_t const &guild = GuildManager::Get()->FindGuild(guild_id);
+			if (guild)
+				guild->AddChannel(id);
+		}
+		return id;
+	}
+
+	ChannelId_t const pawn_id = existing->GetPawnId();
+	if (guild_id != INVALID_GUILD_ID
+		&& existing->GetGuildId() == INVALID_GUILD_ID)
+		existing->m_GuildId = guild_id;
+	existing->Update(data);
+	if (existing->GetGuildId() != INVALID_GUILD_ID)
+	{
+		Guild_t const &guild =
+			GuildManager::Get()->FindGuild(existing->GetGuildId());
+		if (guild)
+			guild->AddChannel(pawn_id);
+	}
+	return pawn_id;
+}
+
+bool ChannelManager::RemoveCachedChannel(ChannelId_t id)
+{
+	Channel_t const &channel = FindChannel(id);
+	if (!channel)
+		return false;
+	GuildId_t const guild_id = channel->GetGuildId();
+	if (guild_id != INVALID_GUILD_ID)
+	{
+		Guild_t const &guild = GuildManager::Get()->FindGuild(guild_id);
+		if (guild)
+			guild->RemoveChannel(id);
+	}
+	return EraseChannel(id);
+}
+
+void ChannelManager::PruneSyncedThreads(GuildId_t guild_id,
+	std::vector<Snowflake_t> const &channel_ids,
+	std::vector<Snowflake_t> const &keep_thread_ids)
+{
+	// Collect first: RemoveCachedChannel mutates m_Channels.
+	std::vector<ChannelId_t> stale;
+	for (auto const &entry : m_Channels)
+	{
+		Channel_t const &channel = entry.second;
+		if (!channel || !channel->IsThread()
+			|| channel->GetGuildId() != guild_id)
+			continue;
+		bool keep = false;
+		for (auto const &id : keep_thread_ids)
+		{
+			if (id == channel->GetId())
+			{
+				keep = true;
+				break;
+			}
+		}
+		if (keep)
+			continue;
+		if (!channel_ids.empty())
+		{
+			bool synced_parent = false;
+			for (auto const &id : channel_ids)
+			{
+				if (id == channel->GetParentSnowflake())
+				{
+					synced_parent = true;
+					break;
+				}
+			}
+			if (!synced_parent)
+				continue;
+		}
+		stale.push_back(entry.first);
+	}
+	for (ChannelId_t const id : stale)
+		RemoveCachedChannel(id);
+	if (!stale.empty())
+	{
+		Logger::Get()->Log(samplog_LogLevel::DEBUG,
+			"THREAD_LIST_SYNC pruned {} stale thread(s)", stale.size());
+	}
+}
+
 void ChannelManager::DeleteChannel(json const &data)
 {
 	// Called from the CHANNEL_DELETE gateway handler (WebSocket
@@ -741,34 +1272,34 @@ void ChannelManager::DeleteChannel(json const &data)
 		return;
 	}
 
-	PawnDispatcher::Get()->Dispatch([sfid]()
+	json payload = data;
+	PawnDispatcher::Get()->Dispatch([sfid, payload = std::move(payload)]() mutable
 	{
+		ChannelId_t pawn_id = INVALID_CHANNEL_ID;
 		Channel_t const &channel = ChannelManager::Get()->FindChannelById(sfid);
-		if (!channel)
+		if (channel)
 		{
-			Logger::Get()->Log(samplog_LogLevel::ERROR,
-				"can't delete channel: channel id \"{}\" not cached", sfid);
-			return;
+			pawn_id = channel->GetPawnId();
 		}
-
-		ChannelId_t const pawn_id = channel->GetPawnId();
-		GuildId_t const guild_id = channel->GetGuildId();
+		else
+		{
+			// CHANNEL_DELETE carries the full channel object, so a
+			// channel that was never cached (missed create, REST-only
+			// thread/forum/stage) can still be reported to the
+			// gamemode instead of being dropped silently. It is
+			// erased again right after the forward.
+			pawn_id = ChannelManager::Get()->AddChannel(payload);
+			if (pawn_id == INVALID_CHANNEL_ID)
+				return;
+		}
 
 		// forward DCC_OnChannelDelete(DCC_Channel:channel);
 		pawn_cb::Error error;
 		pawn_cb::Callback::CallFirst(error, "DCC_OnChannelDelete", pawn_id);
 
-		// The forward may have removed the channel already; only
-		// touch the guild list / cache if it is still there
-		// (audit-threading #9).
-		if (!ChannelManager::Get()->FindChannel(pawn_id))
-			return;
-
-		Guild_t const &guild = GuildManager::Get()->FindGuild(guild_id);
-		if (guild)
-			guild->RemoveChannel(pawn_id);
-
-		ChannelManager::Get()->EraseChannel(pawn_id);
+		// The forward may have removed the channel already
+		// (audit-threading #9); RemoveCachedChannel checks.
+		ChannelManager::Get()->RemoveCachedChannel(pawn_id);
 	});
 
 }

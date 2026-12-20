@@ -1,0 +1,290 @@
+// ---------------------------------------------------------------------------
+// Phase-2 guild domain (integrator: paste into discord-connector.inc.in).
+//
+// Conventions: guild/user/role/integration ids are snowflake strings.
+// Async natives return bool (true = queued, false = invalid arguments,
+// nothing sent and no callback). The optional callback runs exactly
+// once on the main thread as
+//     public Callback(status, const body[], <format arguments...>)
+// status = HTTP status (0 = never sent / network failure), body = raw
+// JSON truncated to 64 KiB (parse it with the DCC_Json* helpers).
+// Empty callback = fire-and-forget. audit_reason is sent as
+// X-Audit-Log-Reason ("" for none). Existing handle-based natives
+// (DCC_SetGuildName, DCC_CreateGuildChannel, DCC_CreateGuildMemberBan,
+// DCC_RemoveGuildMemberBan, ...) are unchanged.
+// ---------------------------------------------------------------------------
+
+// Guild verification level (DCC_GetGuildVerificationLevel /
+// "verification_level" in DCC_ModifyGuild options).
+enum DCC_GuildVerificationLevel
+{
+	DCC_GUILD_VERIFICATION_NONE = 0,
+	DCC_GUILD_VERIFICATION_LOW = 1,
+	DCC_GUILD_VERIFICATION_MEDIUM = 2,
+	DCC_GUILD_VERIFICATION_HIGH = 3,
+	DCC_GUILD_VERIFICATION_VERY_HIGH = 4
+};
+
+// Guild MFA level (DCC_ModifyGuildMfaLevel / DCC_GetGuildMfaLevel).
+enum DCC_GuildMfaLevel
+{
+	DCC_GUILD_MFA_NONE = 0,
+	DCC_GUILD_MFA_ELEVATED = 1
+};
+
+// Guild premium (boost) tier (DCC_GetGuildPremiumTier).
+enum DCC_GuildPremiumTier
+{
+	DCC_GUILD_PREMIUM_NONE = 0,
+	DCC_GUILD_PREMIUM_TIER_1 = 1,
+	DCC_GUILD_PREMIUM_TIER_2 = 2,
+	DCC_GUILD_PREMIUM_TIER_3 = 3
+};
+
+// "system_channel_flags" bits for DCC_ModifyGuild options.
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_JOIN_NOTIFICATIONS            (1 << 0)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_PREMIUM_SUBSCRIPTIONS         (1 << 1)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_GUILD_REMINDER_NOTIFICATIONS  (1 << 2)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_JOIN_NOTIFICATION_REPLIES     (1 << 3)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_ROLE_SUBSCRIPTION_NOTIFICATIONS         (1 << 4)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_ROLE_SUBSCRIPTION_NOTIFICATION_REPLIES  (1 << 5)
+
+// Onboarding "mode" for DCC_ModifyGuildOnboarding options.
+#define DCC_ONBOARDING_MODE_DEFAULT   0
+#define DCC_ONBOARDING_MODE_ADVANCED  1
+
+// Audit log action types (DCC_FetchGuildAuditLog action_type filter
+// and DCC_OnGuildAuditLogEntryCreate).
+#define DCC_AUDIT_GUILD_UPDATE                            1
+#define DCC_AUDIT_CHANNEL_CREATE                          10
+#define DCC_AUDIT_CHANNEL_UPDATE                          11
+#define DCC_AUDIT_CHANNEL_DELETE                          12
+#define DCC_AUDIT_CHANNEL_OVERWRITE_CREATE                13
+#define DCC_AUDIT_CHANNEL_OVERWRITE_UPDATE                14
+#define DCC_AUDIT_CHANNEL_OVERWRITE_DELETE                15
+#define DCC_AUDIT_MEMBER_KICK                             20
+#define DCC_AUDIT_MEMBER_PRUNE                            21
+#define DCC_AUDIT_MEMBER_BAN_ADD                          22
+#define DCC_AUDIT_MEMBER_BAN_REMOVE                       23
+#define DCC_AUDIT_MEMBER_UPDATE                           24
+#define DCC_AUDIT_MEMBER_ROLE_UPDATE                      25
+#define DCC_AUDIT_MEMBER_MOVE                             26
+#define DCC_AUDIT_MEMBER_DISCONNECT                       27
+#define DCC_AUDIT_BOT_ADD                                 28
+#define DCC_AUDIT_ROLE_CREATE                             30
+#define DCC_AUDIT_ROLE_UPDATE                             31
+#define DCC_AUDIT_ROLE_DELETE                             32
+#define DCC_AUDIT_INVITE_CREATE                           40
+#define DCC_AUDIT_INVITE_UPDATE                           41
+#define DCC_AUDIT_INVITE_DELETE                           42
+#define DCC_AUDIT_WEBHOOK_CREATE                          50
+#define DCC_AUDIT_WEBHOOK_UPDATE                          51
+#define DCC_AUDIT_WEBHOOK_DELETE                          52
+#define DCC_AUDIT_EMOJI_CREATE                            60
+#define DCC_AUDIT_EMOJI_UPDATE                            61
+#define DCC_AUDIT_EMOJI_DELETE                            62
+#define DCC_AUDIT_MESSAGE_DELETE                          72
+#define DCC_AUDIT_MESSAGE_BULK_DELETE                     73
+#define DCC_AUDIT_MESSAGE_PIN                             74
+#define DCC_AUDIT_MESSAGE_UNPIN                           75
+#define DCC_AUDIT_INTEGRATION_CREATE                      80
+#define DCC_AUDIT_INTEGRATION_UPDATE                      81
+#define DCC_AUDIT_INTEGRATION_DELETE                      82
+#define DCC_AUDIT_STAGE_INSTANCE_CREATE                   83
+#define DCC_AUDIT_STAGE_INSTANCE_UPDATE                   84
+#define DCC_AUDIT_STAGE_INSTANCE_DELETE                   85
+#define DCC_AUDIT_STICKER_CREATE                          90
+#define DCC_AUDIT_STICKER_UPDATE                          91
+#define DCC_AUDIT_STICKER_DELETE                          92
+#define DCC_AUDIT_GUILD_SCHEDULED_EVENT_CREATE            100
+#define DCC_AUDIT_GUILD_SCHEDULED_EVENT_UPDATE            101
+#define DCC_AUDIT_GUILD_SCHEDULED_EVENT_DELETE            102
+#define DCC_AUDIT_THREAD_CREATE                           110
+#define DCC_AUDIT_THREAD_UPDATE                           111
+#define DCC_AUDIT_THREAD_DELETE                           112
+#define DCC_AUDIT_APPLICATION_COMMAND_PERMISSION_UPDATE   120
+#define DCC_AUDIT_SOUNDBOARD_SOUND_CREATE                 121
+#define DCC_AUDIT_SOUNDBOARD_SOUND_UPDATE                 122
+#define DCC_AUDIT_SOUNDBOARD_SOUND_DELETE                 123
+#define DCC_AUDIT_AUTO_MODERATION_RULE_CREATE             124
+#define DCC_AUDIT_AUTO_MODERATION_RULE_UPDATE             125
+#define DCC_AUDIT_AUTO_MODERATION_RULE_DELETE             126
+#define DCC_AUDIT_AUTO_MODERATION_BLOCK_MESSAGE           127
+#define DCC_AUDIT_AUTO_MODERATION_FLAG_TO_CHANNEL         128
+#define DCC_AUDIT_AUTO_MODERATION_USER_COMMUNICATION_DISABLED 129
+#define DCC_AUDIT_AUTO_MODERATION_QUARANTINE_USER         130
+#define DCC_AUDIT_CREATOR_MONETIZATION_REQUEST_CREATED    131
+#define DCC_AUDIT_CREATOR_MONETIZATION_TERMS_ACCEPTED     132
+#define DCC_AUDIT_ONBOARDING_PROMPT_CREATE                133
+#define DCC_AUDIT_ONBOARDING_PROMPT_UPDATE                134
+#define DCC_AUDIT_ONBOARDING_PROMPT_DELETE                135
+#define DCC_AUDIT_ONBOARDING_CREATE                       136
+#define DCC_AUDIT_ONBOARDING_UPDATE                       137
+#define DCC_AUDIT_HOME_SETTINGS_CREATE                    138
+#define DCC_AUDIT_HOME_SETTINGS_UPDATE                    139
+#define DCC_AUDIT_VOICE_CHANNEL_STATUS_UPDATE             140
+#define DCC_AUDIT_VOICE_CHANNEL_START_TIME_UPDATE         141
+
+// --- guild core -------------------------------------------------------------
+// POST /guilds (deprecated; bots normally cannot create guilds).
+// options_json: icon, verification_level, default_message_notifications,
+// explicit_content_filter, roles, channels, afk_channel_id, afk_timeout,
+// system_channel_id, system_channel_flags.
+native bool:DCC_CreateGuild(const name[], const options_json[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id} (?with_counts=true when with_counts)
+native bool:DCC_FetchGuild(const guild_id[], bool:with_counts = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{guild.id}. options_json: name, verification_level,
+// default_message_notifications, explicit_content_filter, afk_channel_id,
+// afk_timeout, icon, owner_id, splash, banner, system_channel_id,
+// system_channel_flags, rules_channel_id, public_updates_channel_id,
+// preferred_locale, features, description, premium_progress_bar_enabled,
+// safety_alerts_channel_id. Snowflakes are strings (null clears where
+// Discord allows); icon/splash/banner are image data URIs or null.
+native bool:DCC_ModifyGuild(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /guilds/{guild.id} (deprecated, owner only)
+native bool:DCC_DeleteGuild(const guild_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/preview
+native bool:DCC_FetchGuildPreview(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/channels (REST fetch; also fills the channel cache)
+native bool:DCC_FetchGuildChannels(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{guild.id}/channels. positions_json: JSON array of
+// {id, position?, lock_permissions?, parent_id?}.
+// GET /guilds/{guild.id}/threads/active
+native bool:DCC_FetchGuildActiveThreads(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /users/@me/guilds/{guild.id}
+// GET /users/@me/guilds (REST fetch; DCC_GetAllGuilds stays the cache read)
+native bool:DCC_FetchCurrentUserGuilds(const before[] = "", const after[] = "", limit = 200, bool:with_counts = false, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- bans and prune ---------------------------------------------------------
+// GET /guilds/{guild.id}/bans
+native bool:DCC_FetchGuildBans(const guild_id[], limit = 1000, const before[] = "", const after[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/bans/{user.id} (404 = not banned)
+native bool:DCC_FetchGuildBan(const guild_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /guilds/{guild.id}/bans/{user.id}. Works for uncached users;
+// delete_message_seconds 0-604800; reason via X-Audit-Log-Reason.
+native bool:DCC_CreateGuildBan(const guild_id[], const user_id[], delete_message_seconds = 0, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /guilds/{guild.id}/bans/{user.id}
+native bool:DCC_RemoveGuildBan(const guild_id[], const user_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /guilds/{guild.id}/bulk-ban. user_ids_json: JSON array of
+// 1-200 user snowflake strings.
+native bool:DCC_BulkBanGuildMembers(const guild_id[], const user_ids_json[], delete_message_seconds = 0, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/prune. include_roles: comma-separated role ids.
+native bool:DCC_FetchGuildPruneCount(const guild_id[], days = 7, const include_roles[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /guilds/{guild.id}/prune
+native bool:DCC_BeginGuildPrune(const guild_id[], days = 7, bool:compute_prune_count = true, const include_roles[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- widget, vanity, welcome screen, onboarding -----------------------------
+// GET /guilds/{guild.id}/vanity-url
+native bool:DCC_FetchGuildVanityUrl(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/widget (settings)
+native bool:DCC_FetchGuildWidget(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{guild.id}/widget (channel_id "" clears it)
+native bool:DCC_ModifyGuildWidget(const guild_id[], bool:enabled, const channel_id[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/widget.json (public widget data)
+native bool:DCC_FetchGuildWidgetJson(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/welcome-screen
+native bool:DCC_FetchGuildWelcomeScreen(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{guild.id}/welcome-screen. options_json: enabled,
+// description, welcome_channels.
+native bool:DCC_ModifyGuildWelcomeScreen(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/onboarding
+native bool:DCC_FetchGuildOnboarding(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /guilds/{guild.id}/onboarding. options_json: prompts,
+// default_channel_ids, enabled, mode (full object required by Discord).
+native bool:DCC_ModifyGuildOnboarding(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- templates --------------------------------------------------------------
+// POST /guilds/{guild.id}/templates
+native bool:DCC_CreateGuildTemplate(const guild_id[], const name[], const description[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/templates
+native bool:DCC_FetchGuildTemplates(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/templates/{template.code}
+native bool:DCC_FetchGuildTemplate(const template_code[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{guild.id}/templates/{template.code}
+// (empty name = unchanged; description "" clears it)
+native bool:DCC_ModifyGuildTemplate(const guild_id[], const template_code[], const name[], const description[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /guilds/{guild.id}/templates/{template.code} (sync)
+native bool:DCC_SyncGuildTemplate(const guild_id[], const template_code[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /guilds/{guild.id}/templates/{template.code}
+native bool:DCC_DeleteGuildTemplate(const guild_id[], const template_code[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /guilds/templates/{template.code} (deprecated). icon: image
+// data URI or "" for none.
+native bool:DCC_CreateGuildFromTemplate(const template_code[], const name[], const icon[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- integrations, audit log, MFA, incident actions -------------------------
+// GET /guilds/{guild.id}/integrations
+native bool:DCC_FetchGuildIntegrations(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /guilds/{guild.id}/integrations/{integration.id}
+native bool:DCC_DeleteGuildIntegration(const guild_id[], const integration_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/audit-logs. user_id/before "" and
+// action_type -1 omit the filter; limit 1-100.
+native bool:DCC_FetchGuildAuditLog(const guild_id[], const user_id[] = "", action_type = -1, const before[] = "", limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /guilds/{guild.id}/mfa (level: DCC_GUILD_MFA_*)
+native bool:DCC_ModifyGuildMfaLevel(const guild_id[], level, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /guilds/{guild.id}/incident-actions. ISO8601 timestamps;
+// "" disables the action.
+native bool:DCC_ModifyGuildIncidentActions(const guild_id[], const invites_disabled_until[], const dms_disabled_until[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- invites, regions, search, verification, computed permissions -----------
+// GET /guilds/{guild.id}/invites (also fills the invite cache)
+native bool:DCC_FetchGuildInvites(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/regions
+native bool:DCC_FetchGuildVoiceRegions(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /voice/regions
+native bool:DCC_FetchVoiceRegions(const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/messages/search (at least one filter;
+// limit 1-25, offset 0-9975)
+native bool:DCC_SearchGuildMessages(const guild_id[], const content[] = "", const author_id[] = "", const channel_id[] = "", limit = 25, offset = 0, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/member-verification (unstable upstream)
+native bool:DCC_FetchGuildMemberVerification(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /guilds/{guild.id}/member-verification (unstable upstream).
+// options_json: enabled, version, description, terms, form_fields.
+native bool:DCC_ModifyGuildMemberVerification(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/permissions/member/{user.id}
+native bool:DCC_FetchGuildMemberPermissions(const guild_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/permissions/role/{role.id}
+native bool:DCC_FetchGuildRolePermissions(const guild_id[], const role_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// --- synchronous helpers / cache getters ------------------------------------
+// Builds the public widget JSON URL (no request is sent).
+native bool:DCC_GetGuildWidgetJsonUrl(const guild_id[], dest[], max_size = sizeof dest);
+// Builds the widget PNG URL; style: "", "shield", "banner1".."banner4".
+native bool:DCC_GetGuildWidgetPngUrl(const guild_id[], const style[] = "", dest[], max_size = sizeof dest);
+// Cached guild fields (empty/-1 = absent in the last guild payload).
+native bool:DCC_GetGuildDescription(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildIcon(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildBanner(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildVanityUrlCode(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildSystemChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildVerificationLevel(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildMfaLevel(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildPremiumTier(DCC_Guild:guild, &tier);
+// Discord's member_count total (-1 unknown), not the cache size.
+native bool:DCC_GetGuildCachedMemberCount(DCC_Guild:guild, &count);
+native bool:DCC_GetGuildEmojiCount(DCC_Guild:guild, &count);
+native bool:DCC_GetGuildStickerCount(DCC_Guild:guild, &count);
+native bool:DCC_GetGuildFeatureCount(DCC_Guild:guild, &count);
+native bool:DCC_GetGuildFeature(DCC_Guild:guild, offset, dest[], max_size = sizeof dest);
+// Ban/invite cache lookups (false can mean "not cached"; use the
+// fetch natives for an authoritative answer).
+native bool:DCC_IsGuildUserBanned(const guild_id[], const user_id[]);
+native bool:DCC_GetCachedGuildBanCount(const guild_id[], &count);
+native bool:DCC_GetCachedInviteCount(&count);
+native bool:DCC_GetCachedInviteGuild(const code[], dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedInviteChannel(const code[], dest[], max_size = sizeof dest);
+
+// --- forwards ---------------------------------------------------------------
+// Snowflake-string parameters ("" when Discord omits the id), so they
+// also fire for guilds/users that are not in the object cache.
+forward DCC_OnGuildBanAdd(const guild_id[], const user_id[], const username[]);
+forward DCC_OnGuildBanRemove(const guild_id[], const user_id[], const username[]);
+forward DCC_OnGuildIntegrationsUpdate(const guild_id[]);
+forward DCC_OnIntegrationCreate(const guild_id[], const integration_id[], const name[], const type[]);
+forward DCC_OnIntegrationUpdate(const guild_id[], const integration_id[], const name[], const type[]);
+forward DCC_OnIntegrationDelete(const guild_id[], const integration_id[], const application_id[]);
+forward DCC_OnWebhooksUpdate(const guild_id[], const channel_id[]);
+forward DCC_OnInviteCreate(const guild_id[], const channel_id[], const code[], const inviter_id[], max_age, max_uses, bool:temporary, uses);
+forward DCC_OnInviteDelete(const guild_id[], const channel_id[], const code[]);
+forward DCC_OnGuildAuditLogEntryCreate(const guild_id[], const entry_id[], const user_id[], action_type, const target_id[], const reason[]);
+forward DCC_OnGuildEmojisUpdate(const guild_id[], emoji_count);
+forward DCC_OnGuildStickersUpdate(const guild_id[], sticker_count);

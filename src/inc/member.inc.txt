@@ -1,0 +1,298 @@
+// =====================================================================
+// Member / role / user domain (phase 2 typed surface).
+// Integrator: paste this fragment into discord-connector.inc.in.
+//
+// Shared contract for the REST natives below:
+//  * ids are Discord snowflakes as decimal strings, so uncached
+//    objects can be addressed; the older handle-based natives
+//    (DCC_RemoveGuildMember, DCC_AddGuildMemberRole, ...) are
+//    unchanged and keep working from the cache.
+//  * the trailing (callback, format, ...) triple is optional:
+//    callback == "" is fire-and-forget. Otherwise the public runs
+//    on the main thread as
+//        public Callback(status, const body[], <format args...>)
+//    status = HTTP status (0 = never sent / network failure),
+//    body = raw JSON response truncated to 64 KiB. Format
+//    specifiers: d, i, f, b, s, a+size ("r" is rejected). Large
+//    bodies need heap room: consider #pragma dynamic.
+//  * the native returns false when the arguments are invalid and
+//    nothing was queued -- the callback is then NOT called. True
+//    means queued; the callback then runs exactly once unless the
+//    script unloads first or the dispatcher is stopped.
+//  * audit_reason is sent as X-Audit-Log-Reason ("" = none,
+//    max 512 chars, no control characters).
+//  * options_json is a JSON object string validated against the
+//    endpoint's field set before sending; unknown keys are
+//    rejected. An absent key leaves the field unchanged, an
+//    explicit JSON null clears nullable fields (nick, channel_id,
+//    communication_disabled_until, avatar, banner, bio, color,
+//    icon, unicode_emoji, request_to_speak_timestamp).
+//  * on a 2xx response the user/role/member/DM-channel cache is
+//    refreshed BEFORE the callback runs.
+// =====================================================================
+
+// Permission bitfield constants. A Pawn cell is 32 bit and a
+// Discord permission bitfield is 64 bit, so every permission is a
+// (LO, HI) pair holding the low/high 32 bits of (1 << bit):
+//   DCC_PermissionHas(perms, DCC_PERMISSION_KICK_MEMBERS_LO,
+//       DCC_PERMISSION_KICK_MEMBERS_HI)
+// Combine permissions by OR-ing the LO parts and the HI parts
+// separately. Bit 47 is unassigned upstream; the highest assigned
+// bit is BYPASS_SLOWMODE (52). DCC_PERMISSION_USE_APPLICATION_
+// COMMANDS_LO is 0x80000000, i.e. a negative cell -- the bit
+// pattern is what counts. Note the pre-existing
+// DCC_GetRolePermissions returns (&perm_high, &perm_low), the
+// opposite order of the helpers below.
+#define DCC_PERMISSION_CREATE_INSTANT_INVITE_LO (1) // 1 << 0
+#define DCC_PERMISSION_CREATE_INSTANT_INVITE_HI (0)
+#define DCC_PERMISSION_KICK_MEMBERS_LO (2) // 1 << 1
+#define DCC_PERMISSION_KICK_MEMBERS_HI (0)
+#define DCC_PERMISSION_BAN_MEMBERS_LO (4) // 1 << 2
+#define DCC_PERMISSION_BAN_MEMBERS_HI (0)
+#define DCC_PERMISSION_ADMINISTRATOR_LO (8) // 1 << 3
+#define DCC_PERMISSION_ADMINISTRATOR_HI (0)
+#define DCC_PERMISSION_MANAGE_CHANNELS_LO (16) // 1 << 4
+#define DCC_PERMISSION_MANAGE_CHANNELS_HI (0)
+#define DCC_PERMISSION_MANAGE_GUILD_LO (32) // 1 << 5
+#define DCC_PERMISSION_MANAGE_GUILD_HI (0)
+#define DCC_PERMISSION_ADD_REACTIONS_LO (64) // 1 << 6
+#define DCC_PERMISSION_ADD_REACTIONS_HI (0)
+#define DCC_PERMISSION_VIEW_AUDIT_LOG_LO (128) // 1 << 7
+#define DCC_PERMISSION_VIEW_AUDIT_LOG_HI (0)
+#define DCC_PERMISSION_PRIORITY_SPEAKER_LO (256) // 1 << 8
+#define DCC_PERMISSION_PRIORITY_SPEAKER_HI (0)
+#define DCC_PERMISSION_STREAM_LO (512) // 1 << 9
+#define DCC_PERMISSION_STREAM_HI (0)
+#define DCC_PERMISSION_VIEW_CHANNEL_LO (1024) // 1 << 10
+#define DCC_PERMISSION_VIEW_CHANNEL_HI (0)
+#define DCC_PERMISSION_SEND_MESSAGES_LO (2048) // 1 << 11
+#define DCC_PERMISSION_SEND_MESSAGES_HI (0)
+#define DCC_PERMISSION_SEND_TTS_MESSAGES_LO (4096) // 1 << 12
+#define DCC_PERMISSION_SEND_TTS_MESSAGES_HI (0)
+#define DCC_PERMISSION_MANAGE_MESSAGES_LO (8192) // 1 << 13
+#define DCC_PERMISSION_MANAGE_MESSAGES_HI (0)
+#define DCC_PERMISSION_EMBED_LINKS_LO (16384) // 1 << 14
+#define DCC_PERMISSION_EMBED_LINKS_HI (0)
+#define DCC_PERMISSION_ATTACH_FILES_LO (32768) // 1 << 15
+#define DCC_PERMISSION_ATTACH_FILES_HI (0)
+#define DCC_PERMISSION_READ_MESSAGE_HISTORY_LO (65536) // 1 << 16
+#define DCC_PERMISSION_READ_MESSAGE_HISTORY_HI (0)
+#define DCC_PERMISSION_MENTION_EVERYONE_LO (131072) // 1 << 17
+#define DCC_PERMISSION_MENTION_EVERYONE_HI (0)
+#define DCC_PERMISSION_USE_EXTERNAL_EMOJIS_LO (262144) // 1 << 18
+#define DCC_PERMISSION_USE_EXTERNAL_EMOJIS_HI (0)
+#define DCC_PERMISSION_VIEW_GUILD_INSIGHTS_LO (524288) // 1 << 19
+#define DCC_PERMISSION_VIEW_GUILD_INSIGHTS_HI (0)
+#define DCC_PERMISSION_CONNECT_LO (1048576) // 1 << 20
+#define DCC_PERMISSION_CONNECT_HI (0)
+#define DCC_PERMISSION_SPEAK_LO (2097152) // 1 << 21
+#define DCC_PERMISSION_SPEAK_HI (0)
+#define DCC_PERMISSION_MUTE_MEMBERS_LO (4194304) // 1 << 22
+#define DCC_PERMISSION_MUTE_MEMBERS_HI (0)
+#define DCC_PERMISSION_DEAFEN_MEMBERS_LO (8388608) // 1 << 23
+#define DCC_PERMISSION_DEAFEN_MEMBERS_HI (0)
+#define DCC_PERMISSION_MOVE_MEMBERS_LO (16777216) // 1 << 24
+#define DCC_PERMISSION_MOVE_MEMBERS_HI (0)
+#define DCC_PERMISSION_USE_VAD_LO (33554432) // 1 << 25
+#define DCC_PERMISSION_USE_VAD_HI (0)
+#define DCC_PERMISSION_CHANGE_NICKNAME_LO (67108864) // 1 << 26
+#define DCC_PERMISSION_CHANGE_NICKNAME_HI (0)
+#define DCC_PERMISSION_MANAGE_NICKNAMES_LO (134217728) // 1 << 27
+#define DCC_PERMISSION_MANAGE_NICKNAMES_HI (0)
+#define DCC_PERMISSION_MANAGE_ROLES_LO (268435456) // 1 << 28
+#define DCC_PERMISSION_MANAGE_ROLES_HI (0)
+#define DCC_PERMISSION_MANAGE_WEBHOOKS_LO (536870912) // 1 << 29
+#define DCC_PERMISSION_MANAGE_WEBHOOKS_HI (0)
+#define DCC_PERMISSION_MANAGE_GUILD_EXPRESSIONS_LO (1073741824) // 1 << 30
+#define DCC_PERMISSION_MANAGE_GUILD_EXPRESSIONS_HI (0)
+// pre-rename alias (same bit 30)
+#define DCC_PERMISSION_MANAGE_EMOJIS_AND_STICKERS_LO (1073741824)
+#define DCC_PERMISSION_MANAGE_EMOJIS_AND_STICKERS_HI (0)
+#define DCC_PERMISSION_USE_APPLICATION_COMMANDS_LO (0x80000000) // 1 << 31
+#define DCC_PERMISSION_USE_APPLICATION_COMMANDS_HI (0)
+#define DCC_PERMISSION_REQUEST_TO_SPEAK_LO (0) // 1 << 32
+#define DCC_PERMISSION_REQUEST_TO_SPEAK_HI (1)
+#define DCC_PERMISSION_MANAGE_EVENTS_LO (0) // 1 << 33
+#define DCC_PERMISSION_MANAGE_EVENTS_HI (2)
+#define DCC_PERMISSION_MANAGE_THREADS_LO (0) // 1 << 34
+#define DCC_PERMISSION_MANAGE_THREADS_HI (4)
+#define DCC_PERMISSION_CREATE_PUBLIC_THREADS_LO (0) // 1 << 35
+#define DCC_PERMISSION_CREATE_PUBLIC_THREADS_HI (8)
+#define DCC_PERMISSION_CREATE_PRIVATE_THREADS_LO (0) // 1 << 36
+#define DCC_PERMISSION_CREATE_PRIVATE_THREADS_HI (16)
+#define DCC_PERMISSION_USE_EXTERNAL_STICKERS_LO (0) // 1 << 37
+#define DCC_PERMISSION_USE_EXTERNAL_STICKERS_HI (32)
+#define DCC_PERMISSION_SEND_MESSAGES_IN_THREADS_LO (0) // 1 << 38
+#define DCC_PERMISSION_SEND_MESSAGES_IN_THREADS_HI (64)
+#define DCC_PERMISSION_USE_EMBEDDED_ACTIVITIES_LO (0) // 1 << 39
+#define DCC_PERMISSION_USE_EMBEDDED_ACTIVITIES_HI (128)
+#define DCC_PERMISSION_MODERATE_MEMBERS_LO (0) // 1 << 40
+#define DCC_PERMISSION_MODERATE_MEMBERS_HI (256)
+#define DCC_PERMISSION_VIEW_CREATOR_MONETIZATION_ANALYTICS_LO (0) // 1 << 41
+#define DCC_PERMISSION_VIEW_CREATOR_MONETIZATION_ANALYTICS_HI (512)
+#define DCC_PERMISSION_USE_SOUNDBOARD_LO (0) // 1 << 42
+#define DCC_PERMISSION_USE_SOUNDBOARD_HI (1024)
+#define DCC_PERMISSION_CREATE_GUILD_EXPRESSIONS_LO (0) // 1 << 43
+#define DCC_PERMISSION_CREATE_GUILD_EXPRESSIONS_HI (2048)
+#define DCC_PERMISSION_CREATE_EVENTS_LO (0) // 1 << 44
+#define DCC_PERMISSION_CREATE_EVENTS_HI (4096)
+#define DCC_PERMISSION_USE_EXTERNAL_SOUNDS_LO (0) // 1 << 45
+#define DCC_PERMISSION_USE_EXTERNAL_SOUNDS_HI (8192)
+#define DCC_PERMISSION_SEND_VOICE_MESSAGES_LO (0) // 1 << 46
+#define DCC_PERMISSION_SEND_VOICE_MESSAGES_HI (16384)
+#define DCC_PERMISSION_SET_VOICE_CHANNEL_STATUS_LO (0) // 1 << 48
+#define DCC_PERMISSION_SET_VOICE_CHANNEL_STATUS_HI (65536)
+#define DCC_PERMISSION_SEND_POLLS_LO (0) // 1 << 49
+#define DCC_PERMISSION_SEND_POLLS_HI (131072)
+#define DCC_PERMISSION_USE_EXTERNAL_APPS_LO (0) // 1 << 50
+#define DCC_PERMISSION_USE_EXTERNAL_APPS_HI (262144)
+#define DCC_PERMISSION_PIN_MESSAGES_LO (0) // 1 << 51
+#define DCC_PERMISSION_PIN_MESSAGES_HI (524288)
+#define DCC_PERMISSION_BYPASS_SLOWMODE_LO (0) // 1 << 52
+#define DCC_PERMISSION_BYPASS_SLOWMODE_HI (1048576)
+
+// User flags (DCC_GetUserFlags / DCC_GetUserPublicFlags low cell;
+// the high cell is currently always 0).
+#define DCC_USER_FLAG_STAFF (1) // 1 << 0
+#define DCC_USER_FLAG_PARTNER (2) // 1 << 1
+#define DCC_USER_FLAG_HYPESQUAD (4) // 1 << 2
+#define DCC_USER_FLAG_BUG_HUNTER_LEVEL_1 (8) // 1 << 3
+#define DCC_USER_FLAG_HYPESQUAD_ONLINE_HOUSE_1 (64) // 1 << 6
+#define DCC_USER_FLAG_HYPESQUAD_ONLINE_HOUSE_2 (128) // 1 << 7
+#define DCC_USER_FLAG_HYPESQUAD_ONLINE_HOUSE_3 (256) // 1 << 8
+#define DCC_USER_FLAG_PREMIUM_EARLY_SUPPORTER (512) // 1 << 9
+#define DCC_USER_FLAG_TEAM_PSEUDO_USER (1024) // 1 << 10
+#define DCC_USER_FLAG_BUG_HUNTER_LEVEL_2 (16384) // 1 << 14
+#define DCC_USER_FLAG_VERIFIED_BOT (65536) // 1 << 16
+#define DCC_USER_FLAG_VERIFIED_DEVELOPER (131072) // 1 << 17
+#define DCC_USER_FLAG_CERTIFIED_MODERATOR (262144) // 1 << 18
+#define DCC_USER_FLAG_BOT_HTTP_INTERACTIONS (524288) // 1 << 19
+#define DCC_USER_FLAG_ACTIVE_DEVELOPER (4194304) // 1 << 22
+
+// Guild member flags (the "flags" option of DCC_ModifyGuildMember).
+#define DCC_MEMBER_FLAG_DID_REJOIN (1) // 1 << 0
+#define DCC_MEMBER_FLAG_COMPLETED_ONBOARDING (2) // 1 << 1
+#define DCC_MEMBER_FLAG_BYPASSES_VERIFICATION (4) // 1 << 2
+#define DCC_MEMBER_FLAG_STARTED_ONBOARDING (8) // 1 << 3
+#define DCC_MEMBER_FLAG_IS_GUEST (16) // 1 << 4
+#define DCC_MEMBER_FLAG_STARTED_HOME_ACTIONS (32) // 1 << 5
+#define DCC_MEMBER_FLAG_COMPLETED_HOME_ACTIONS (64) // 1 << 6
+#define DCC_MEMBER_FLAG_AUTOMOD_QUARANTINED_USERNAME (128) // 1 << 7
+#define DCC_MEMBER_FLAG_DM_SETTINGS_UPSELL_ACKNOWLEDGED (512) // 1 << 9
+
+// Role flags (DCC_GetRoleFlags low cell).
+#define DCC_ROLE_FLAG_IN_PROMPT (1) // 1 << 0
+
+//  guild members (REST, by snowflake id)
+native bool:DCC_FetchGuildMember(const guild_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_ListGuildMembers(const guild_id[], limit = 100, const after_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...); // limit 1..1000, after_id = page cursor
+native bool:DCC_SearchGuildMembers(const guild_id[], const query[], limit = 25, const callback[] = "", const format[] = "", {Float, _}:...); // limit 1..1000
+// access_token = the user's OAuth2 token (scope guilds.join); a bot
+// token alone cannot add members. options_json keys: nick, roles
+// (array of role id strings), mute, deaf. 201 = added (body is the
+// member object), 204 = already a member.
+native bool:DCC_AddGuildMember(const guild_id[], const user_id[], const access_token[], const options_json[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// options_json keys: nick (string/null), roles (array, replaces
+// all), mute, deaf, channel_id (voice channel id/null =
+// disconnect), communication_disabled_until (ISO8601/null = lift
+// timeout), flags (DCC_MEMBER_FLAG_*).
+native bool:DCC_ModifyGuildMember(const guild_id[], const user_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// until = ISO8601 timestamp (max 28 days ahead) or "" to lift.
+native bool:DCC_TimeoutGuildMember(const guild_id[], const user_id[], const until[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// The bot's own member object. options_json keys: nick, avatar,
+// banner (data:image/...;base64,... URI or null), bio.
+native bool:DCC_ModifyCurrentGuildMember(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchCurrentUserGuildMember(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_KickGuildMember(const guild_id[], const user_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_AddGuildMemberRoleById(const guild_id[], const user_id[], const role_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_RemoveGuildMemberRoleById(const guild_id[], const user_id[], const role_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// user_id "" = the bot itself (@me).
+native bool:DCC_GetGuildVoiceState(const guild_id[], const user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// options_json keys: channel_id, suppress,
+// request_to_speak_timestamp (ISO8601/null, @me only).
+native bool:DCC_ModifyGuildVoiceState(const guild_id[], const user_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+//  guild roles (REST, by snowflake id)
+native bool:DCC_ListGuildRoles(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchGuildRole(const guild_id[], const role_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Full field set; options_json keys: name, permissions (decimal
+// string), color (0..0xFFFFFF), hoist, mentionable, icon
+// (data URI/null), unicode_emoji (string/null). "" = default role.
+native bool:DCC_CreateGuildRoleEx(const guild_id[], const options_json[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_ModifyGuildRole(const guild_id[], const role_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteGuildRoleById(const guild_id[], const role_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// positions_json = JSON array of {"id": role_id, "position": n};
+// the response body is the full role list.
+native bool:DCC_ModifyGuildRolePositions(const guild_id[], const positions_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Body maps role id -> member count. Discord has no endpoint for
+// the member ids of one role; derive them from DCC_ListGuildMembers.
+native bool:DCC_GetGuildRoleMemberCounts(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+//  role cache getters (fields the original surface did not expose)
+native bool:DCC_IsRoleManaged(DCC_Role:role, &bool:is_managed);
+native bool:DCC_GetRoleIcon(DCC_Role:role, dest[], max_size = sizeof dest); // icon hash, "" = none
+native bool:DCC_GetRoleUnicodeEmoji(DCC_Role:role, dest[], max_size = sizeof dest);
+native bool:DCC_GetRoleFlags(DCC_Role:role, &flags_low, &flags_high);
+native bool:DCC_GetRoleTags(DCC_Role:role, dest[], max_size = sizeof dest); // compact JSON, "" = absent
+
+//  users / DM / group DM (REST)
+native bool:DCC_FetchUser(const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchCurrentUser(const callback[] = "", const format[] = "", {Float, _}:...);
+// options_json keys: username, avatar, banner (data URI/null).
+// Discord rate-limits bot username/avatar changes heavily.
+native bool:DCC_ModifyCurrentUser(const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_ListCurrentUserGuilds(limit = 200, const before_id[] = "", const after_id[] = "", bool:with_counts = false, const callback[] = "", const format[] = "", {Float, _}:...); // limit 1..200
+native bool:DCC_LeaveGuild(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Created channel is cached before the callback; read its id from
+// the body with DCC_JsonGetString(body, "id", ...).
+native bool:DCC_CreateDMChannel(const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// access_tokens_json = JSON array of recipient OAuth2 tokens
+// (scope gdm.join, 1..10); nicks_json = optional JSON object
+// mapping user id -> nickname.
+native bool:DCC_CreateGroupDMChannel(const access_tokens_json[], const nicks_json[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_AddGroupDMRecipient(const channel_id[], const user_id[], const access_token[], const nick[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_RemoveGroupDMRecipient(const channel_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// The next four routes require an OAuth2 user token on Discord's
+// side; with the plugin's bot token they are expected to answer
+// 401. They exist so the typed surface is complete and the status
+// is visible in the callback.
+native bool:DCC_ListCurrentUserConnections(const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_GetApplicationRoleConnection(const application_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// options_json keys: platform_name, platform_username, metadata
+// (object of string/number/bool values).
+native bool:DCC_UpdateApplicationRoleConnection(const application_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteApplicationRoleConnection(const application_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+//  user cache getters (fields the original surface did not expose)
+native bool:DCC_GetUserGlobalName(DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_GetUserAvatar(DCC_User:user, dest[], max_size = sizeof dest); // avatar hash, "" = none
+native bool:DCC_GetUserBanner(DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_GetUserAccentColor(DCC_User:user, &color); // -1 = none
+native bool:DCC_GetUserFlags(DCC_User:user, &flags_low, &flags_high);
+native bool:DCC_GetUserPublicFlags(DCC_User:user, &flags_low, &flags_high);
+native bool:DCC_GetUserPremiumType(DCC_User:user, &premium_type); // 0 none, 1 Classic, 2 Nitro, 3 Basic
+
+//  permission bitfield helpers (synchronous)
+// permissions = decimal-string bitfield as Discord sends it;
+// (permission_low, permission_high) = a DCC_PERMISSION_*_LO/_HI
+// pair (OR several together per half). DCC_PermissionHas requires
+// every bit, DCC_PermissionHasAny at least one. An unparseable
+// permissions string returns false.
+native bool:DCC_PermissionHas(const permissions[], permission_low, permission_high);
+native bool:DCC_PermissionHasAny(const permissions[], permission_low, permission_high);
+native bool:DCC_PermissionsToString(permission_low, permission_high, dest[], max_size = sizeof dest); // dest needs 21 cells
+native bool:DCC_PermissionsFromString(const permissions[], &permission_low, &permission_high);
+
+//  forwards (member/role)
+// DCC_OnGuildMemberAdd/Update/Remove and
+// DCC_OnGuildRoleCreate/Update/Delete already exist above.
+// Full voice state; the older DCC_OnGuildMemberVoiceUpdate
+// (channel only) keeps firing first, unchanged. Pawn ids are 0
+// when the object is not cached; the snowflake strings always
+// carry the real ids. channel_id and
+// request_to_speak_timestamp are "" when Discord sends null.
+forward DCC_OnVoiceStateUpdate(DCC_Guild:guild, DCC_User:user, DCC_Channel:channel, const guild_id[], const user_id[], const channel_id[], bool:mute, bool:deaf, bool:self_mute, bool:self_deaf, bool:self_stream, bool:self_video, bool:suppress, const request_to_speak_timestamp[], const session_id[]);
+// Full presence; DCC_OnGuildMemberUpdate still fires from
+// PRESENCE_UPDATE as before. activities_json/client_status_json
+// are compact JSON ("[]"/"{}" when absent, truncated at 8 KiB).
+forward DCC_OnPresenceUpdate(DCC_Guild:guild, DCC_User:user, const guild_id[], const user_id[], const status[], const activities_json[], const client_status_json[]);
