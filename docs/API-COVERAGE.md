@@ -2,6 +2,8 @@
 
 Disusun 21 Desember 2026 dari kode repo `NathanKanaeru/samp-discord-api` (HEAD awal `ece9437`) dan dokumentasi Discord/discord.js yang diakses pada tanggal yang sama. Belum diverifikasi ke bot Discord live; status di bawah adalah hasil pembacaan kode, bukan hasil uji live.
 
+Diperbarui 21 Desember 2026 sesudah **gelombang domain A** terintegrasi dan build hijau: permukaan typed message/guild/channel/member (native snowflake + callback, forward dispatch baru) diverifikasi terhadap `src/natives_*.cpp`, `discord-connector.inc.in`, dan handler di `src/*.cpp`. Cakupan naik dari 22,5% menjadi **55,7%**; rincian per bagian ada di ringkasan di bawah. Escape hatch generik tetap tidak dihitung menaikkan baris.
+
 ## Cara membaca dan cara menghitung
 
 - **ADA** — endpoint/event/intent bisa dipakai dari Pawn lewat native/forward yang ada, atau berjalan internal dengan benar untuk keperluan plugin. Kekurangan kecil seperti audit log reason dicatat di kolom pemetaan tetapi tidak menurunkan status.
@@ -18,22 +20,22 @@ Catatan penghitungan: native generik `DCC_SendRestRequest`/`DCC_UploadRestFile` 
 
 | Bagian | Total | ADA | PARSIAL | BELUM | N/A | Cakupan |
 |---|---:|---:|---:|---:|---:|---:|
-| REST endpoint | 253 | 13 | 33 | 191 | 16 | 12,4% |
-| Gateway dispatch event | 79 | 14 | 10 | 55 | 0 | 24,1% |
-| Gateway send event | 8 | 1 | 7 | 0 | 0 | 56,3% |
+| REST endpoint | 253 | 111 | 14 | 113 | 15 | 49,6% |
+| Gateway dispatch event | 79 | 43 | 8 | 28 | 0 | 59,5% |
+| Gateway send event | 8 | 2 | 6 | 0 | 0 | 62,5% |
 | Gateway receive opcode (non-dispatch) | 4 | 4 | 0 | 0 | 0 | 100% |
 | Gateway intent | 21 | 21 | 0 | 0 | 0 | 100% |
-| **Total** | **365** | **54** | **49** | **246** | **16** | **22,5%** |
+| **Total** | **365** | **181** | **28** | **141** | **15** | **55,7%** |
 
-Jadi dari 365 item terenumerasi, 16 N/A, tersisa 349 item yang menjadi target: 54 ADA, 49 PARSIAL, 246 BELUM. Cakupan **22,5%** dengan bobot PARSIAL setengah, atau **15,5%** bila hanya ADA penuh yang dihitung. (Baseline awal 20,9%: 47/52/250; naik sesudah gelombang kestabilan 1-2 mengaktifkan USER_UPDATE dan intent penuh.)
+Jadi dari 365 item terenumerasi, 15 N/A, tersisa 350 item yang menjadi target: 181 ADA, 28 PARSIAL, 141 BELUM. Cakupan **55,7%** dengan bobot PARSIAL setengah, atau **51,7%** bila hanya ADA penuh yang dihitung. (Riwayat: baseline awal 20,9% 47/52/250 dari 349 target; 22,5% 54/49/246 sesudah gelombang kestabilan 1-2; gelombang domain A 21 Desember 2026 menaikkan ke angka di atas dan memindahkan add-member dari N/A ke target karena token OAuth2 user adalah parameter native, sehingga target menjadi 350.) Angka ringkasan dihitung dari tabel di bawah dengan skrip penghitung, bukan diketik manual; baris send-event ringkasan lama (1 ADA/7 PARSIAL) ternyata tidak cocok dengan tabelnya (2/6) dan sudah dikoreksi.
 
 Angka ini akan berubah bila Discord menambah endpoint/event/intent; ledger ini adalah potret per 21 Desember 2026, termasuk endpoint yang relatif baru seperti computed permissions, invite target-users, application identities, lobby, `CHANNEL_INFO`, dan voice channel status/start-time update.
 
 ## Inventaris permukaan plugin saat ini
 
-### Native Pawn (145 deklarasi di discord-connector.inc.in)
+### Native Pawn (338 deklarasi di discord-connector.inc.in)
 
-Dari 145 deklarasi `native` di `discord-connector.inc.in`, 143 terdaftar di `native_list` pada `src/main.cpp` dan terdeklarasi di `src/natives.hpp`; dua sisanya adalah alias Pawn `DCC_GetRoleColour = DCC_GetRoleColor` dan `DCC_SetEmbedColour = DCC_SetEmbedColor`. Ada juga 2 `stock` pembungkus: `DCC_ClearBotNickname` dan `DCC_ClearBotActivity`. Nama `DCC_SetCommandPermission` hanya muncul di dalam komentar di `src/natives.cpp`, tidak terdaftar, dan tidak dihitung sebagai native yang ada.
+Dari 338 deklarasi `native` di `discord-connector.inc.in`, 336 terdaftar: 153 di `native_list` pada `src/main.cpp` (termasuk escape hatch generik `DCC_SendRestRequest`/`Ex`, `DCC_UploadRestFile`, dan helper JSON) ditambah gelombang domain A — 28 `message_native_list`, 63 `guild_native_list`, 43 `channel_native_list`, 49 `member_native_list` — dan dua sisanya adalah alias Pawn `DCC_GetRoleColour = DCC_GetRoleColor` dan `DCC_SetEmbedColour = DCC_SetEmbedColor`. Native gelombang A memakai snowflake string + callback `(status, body[], args...)` sehingga objek tak ter-cache bisa diakses; daftar persisnya ada di kolom pemetaan tabel REST. Ada juga 2 `stock` pembungkus: `DCC_ClearBotNickname` dan `DCC_ClearBotActivity`. Nama `DCC_SetCommandPermission` hanya muncul di dalam komentar di `src/natives.cpp`, tidak terdaftar, dan tidak dihitung sebagai native yang ada. Kategori di bawah adalah inventaris pra-gelombang-A (145 deklarasi saat itu).
 
 - **channels** (18): `DCC_FindChannelByName`, `DCC_FindChannelById`, `DCC_GetChannelId`, `DCC_GetChannelType`, `DCC_GetChannelGuild`, `DCC_GetChannelName`, `DCC_GetChannelTopic`, `DCC_GetChannelPosition`, `DCC_IsChannelNsfw`, `DCC_GetChannelParentCategory`, `DCC_SendChannelMessage`, `DCC_SendChannelMessageEx`, `DCC_SetChannelName`, `DCC_SetChannelTopic`, `DCC_SetChannelPosition`, `DCC_SetChannelNsfw`, `DCC_SetChannelParentCategory`, `DCC_DeleteChannel`
 - **messages** (16): `DCC_GetMessageId`, `DCC_GetMessageChannel`, `DCC_GetMessageAuthor`, `DCC_GetMessageContent`, `DCC_IsMessageTts`, `DCC_IsMessageMentioningEveryone`, `DCC_GetMessageUserMentionCount`, `DCC_GetMessageUserMention`, `DCC_GetMessageRoleMentionCount`, `DCC_GetMessageRoleMention`, `DCC_DeleteMessage`, `DCC_GetCreatedMessage`, `DCC_DeleteInternalMessage`, `DCC_EditMessage`, `DCC_SetMessagePersistent`, `DCC_CacheChannelMessage`
@@ -51,7 +53,7 @@ Dari 145 deklarasi `native` di `discord-connector.inc.in`, 143 terdaftar di `nat
 - **modals** (3): `DCC_CreateModal`, `DCC_AddModalInput`, `DCC_AddModalComponent`
 - **interaction retrieval** (8): `DCC_GetInteractionMenuValue`, `DCC_GetInteractionMenuCount`, `DCC_GetModalInputValue`, `DCC_GetModalSelectCount`, `DCC_GetModalSelectValue`, `DCC_GetModalAttachmentCount`, `DCC_GetModalAttachmentId`, `DCC_GetModalAttachmentUrl`
 
-### Forward/callback Pawn (18)
+### Forward/callback Pawn (48)
 
 - `forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);`
 - `forward DCC_OnChannelCreate(DCC_Channel:channel);`
@@ -72,11 +74,13 @@ Dari 145 deklarasi `native` di `discord-connector.inc.in`, 143 terdaftar di `nat
 - `forward DCC_OnGuildRoleUpdate(DCC_Guild:guild, DCC_Role:role);`
 - `forward DCC_OnGuildRoleDelete(DCC_Guild:guild, DCC_Role:role);`
 
+Forward tambahan: `DCC_OnRawGatewayEvent` (mentah opt-in, tidak dihitung menaikkan baris) dan 29 forward gelombang domain A — message: `DCC_OnMessageUpdate`, `DCC_OnMessageDeleteBulk`, `DCC_OnChannelPinsUpdate`, `DCC_OnMessagePollVoteAdd`, `DCC_OnMessagePollVoteRemove`, `DCC_OnTypingStart`; guild: `DCC_OnGuildBanAdd`, `DCC_OnGuildBanRemove`, `DCC_OnGuildIntegrationsUpdate`, `DCC_OnIntegrationCreate`, `DCC_OnIntegrationUpdate`, `DCC_OnIntegrationDelete`, `DCC_OnWebhooksUpdate`, `DCC_OnInviteCreate`, `DCC_OnInviteDelete`, `DCC_OnGuildAuditLogEntryCreate`, `DCC_OnGuildEmojisUpdate`, `DCC_OnGuildStickersUpdate`; channel: `DCC_OnThreadCreate`, `DCC_OnThreadUpdate`, `DCC_OnThreadDelete`, `DCC_OnThreadListSync`, `DCC_OnThreadMemberUpdate`, `DCC_OnThreadMembersUpdate`, `DCC_OnStageInstanceCreate`, `DCC_OnStageInstanceUpdate`, `DCC_OnStageInstanceDelete`; member: `DCC_OnVoiceStateUpdate`, `DCC_OnPresenceUpdate`. Semua 48 nama forward di .inc punya pemanggil di `src/*.cpp` (dicek mekanis).
+
 Catatan inventaris: `DCC_OnUserUpdate` aktif sejak gelombang kestabilan 2 (handler + map event); belum terverifikasi bot live. `DCC_OnGuildMemberUpdate` terpicu dari dua sumber: `GUILD_MEMBER_UPDATE` dan `PRESENCE_UPDATE`. `DCC_OnMessageReaction` menampung empat dispatch reaksi lewat enum `DCC_MessageReactionType`, tetapi hanya untuk pesan ter-cache.
 
 ### Enum dan konstanta di .inc
 
-- `DCC_ChannelType`: hanya `GUILD_TEXT=0`, `DM=1`, `GUILD_VOICE=2`, `GROUP_DM=3`, `GUILD_CATEGORY=4`. Belum ada announcement (5), announcement thread (10), public thread (11), private thread (12), stage voice (13), directory (14), forum (15), media (16).
+- `DCC_ChannelType`: lengkap 0-16 sejak gelombang A, termasuk announcement (5), announcement thread (10), public thread (11), private thread (12), stage voice (13), directory (14), forum (15), media (16). Konstanta baru lain: `DCC_INTENT_*`, `DCC_PERMISSION_*_LO/_HI`, `DCC_AUDIT_*`, flag message/channel, archive duration, stage privacy, forum sort/layout, invite target.
 - `DCC_ComponentType`: action row (1), button (2), string select (3), text input (4), user select (5), role select (6), mentionable select (7), channel select (8), label (18), file upload (19). Belum ada section (9), text display (10), thumbnail (11), media gallery (12), file (13), separator (14), container (17), dan komponen V2 lain.
 - `DCC_ButtonStyle`: primary, secondary, success, danger, link. Belum ada premium (6, butuh sku_id).
 - `DCC_CommandOptionType`: sub-command (1), sub-command group (2), string (3), integer (4), boolean (5), user (6), channel (7), role (8). Belum ada mentionable (9), number (10), attachment (11).
@@ -85,14 +89,14 @@ Catatan inventaris: `DCC_OnUserUpdate` aktif sejak gelombang kestabilan 2 (handl
 
 ### Intent yang didukung
 
-Tidak ada konstanta intent bernama di `.inc`. Intent diatur sebagai angka mentah lewat env `DCC_BOT_INTENTS` atau config `discord_bot_intents` (`src/main.cpp`), diteruskan ke Identify di `src/WebSocket.cpp`. Default-nya `ALL_INTENTS 131071` (bit 0–16), yang pada saat ditulis memang semua intent, tetapi sekarang tidak lagi: `AUTO_MODERATION_CONFIGURATION (1<<20)`, `AUTO_MODERATION_EXECUTION (1<<21)`, `GUILD_MESSAGE_POLLS (1<<24)`, dan `DIRECT_MESSAGE_POLLS (1<<25)` tidak termasuk. Nilai semua intent saat ini adalah `53608447`. Tiga intent privileged (`GUILD_MEMBERS`, `GUILD_PRESENCES`, `MESSAGE_CONTENT`) termasuk default, jadi bot yang belum mengaktifkannya di Developer Portal akan ditutup Discord dengan close code 4014; plugin mencatat pesan khusus untuk itu.
+Konstanta intent bernama `DCC_INTENT_*` tersedia di `.inc`, termasuk `DCC_INTENT_ALL (53608447)`. Intent juga bisa diatur sebagai angka mentah lewat env `DCC_BOT_INTENTS` atau config `discord_bot_intents` (`src/main.cpp`), diteruskan ke Identify di `src/WebSocket.cpp`; default-nya `ALL_INTENTS 53608447`, yaitu semua 21 intent termasuk auto-moderation dan poll. Tiga intent privileged (`GUILD_MEMBERS`, `GUILD_PRESENCES`, `MESSAGE_CONTENT`) termasuk default, jadi bot yang belum mengaktifkannya di Developer Portal akan ditutup Discord dengan close code 4014; plugin mencatat pesan khusus untuk itu.
 
 ### Jalur internal yang sudah ada (bukan permukaan Pawn)
 
-- REST base `/api/v10` di `src/Http.cpp`, dengan penanganan bucket rate limit dan 429. Tidak ada header `X-Audit-Log-Reason` di mana pun, tidak ada multipart/form-data untuk upload file, dan tidak ada `allowed_mentions`/`message_reference`/`attachments` pada pengiriman pesan.
+- REST base `/api/v10` di `src/Http.cpp`, dengan penanganan bucket rate limit dan 429, header `X-Audit-Log-Reason` lewat `Http::RequestOptions.audit_reason`, dan multipart/form-data untuk upload file (`DCC_UploadRestFile`, `DCC_SendMessageWithAttachment`). Pengiriman pesan typed mendukung `allowed_mentions`/`message_reference`/satu attachment; batasnya dicatat di baris POST message.
 - Gateway `wss://gateway.discord.gg/?encoding=json&v=10` di-hardcode; tanpa sharding, tanpa kompresi, tanpa `resume_gateway_url`, tanpa ETF.
 - Cache guild/channel/user/role/member/message diisi dari `READY`, `GUILD_CREATE`, `GUILD_MEMBERS_CHUNK`, dan event update tertentu. Banyak getter Pawn membaca cache ini, bukan REST; objek yang belum ter-cache umumnya tidak bisa diambil.
-- Enum event `WebSocket::Event` punya 63 nama dan map dispatch di `WebSocket.cpp` mengenali 58 nama dispatch unik, tetapi hanya 23 dispatch yang punya handler aktif (termasuk `READY` yang didaftarkan beberapa manager). Sisanya dibuang diam-diam. Enum juga memuat nama yang bukan dispatch Discord saat ini: `MESSAGE_CONTENT` (itu intent), `PRESENCES_REPLACE`, dan `STAGE_INSTANCE_REMOVE`.
+- Handler dispatch aktif kini mencakup 43 baris ADA + 8 PARSIAL pada tabel dispatch (termasuk `READY`/`GUILD_MEMBERS_CHUNK` internal); dispatch BELUM yang sudah ada di map `WebSocket.cpp` tetapi tanpa handler payload-nya dibuang, kecuali bila `DCC_OnRawGatewayEvent` opt-in diaktifkan gamemode (tidak dihitung menaikkan baris).
 
 ## Tabel REST API v10 per domain
 
@@ -131,9 +135,9 @@ Tidak ada konstanta intent bernama di `.inc`. Intent diatur sebagai angka mentah
 | `POST /oauth2/device/authorize` | N/A | Device authorization flow untuk user, bukan bot |
 | `GET /applications/{application.id}/role-connections/metadata` | BELUM | - |
 | `PUT /applications/{application.id}/role-connections/metadata` | BELUM | - |
-| `GET /users/@me/applications/{application.id}/role-connection` | N/A | Butuh OAuth2 token user pemilik role connection |
-| `PUT /users/@me/applications/{application.id}/role-connection` | N/A | Butuh OAuth2 token user |
-| `DELETE /users/@me/applications/{application.id}/role-connection` | N/A | Butuh OAuth2 token user |
+| `GET /users/@me/applications/{application.id}/role-connection` | N/A | Butuh OAuth2 bearer token user sebagai auth itu sendiri; native typed `DCC_GetApplicationRoleConnection` ada tetapi bot token diperkirakan 401, jadi tetap di luar target bot-token |
+| `PUT /users/@me/applications/{application.id}/role-connection` | N/A | Butuh OAuth2 bearer token user sebagai auth itu sendiri; native typed `DCC_UpdateApplicationRoleConnection` ada tetapi bot token diperkirakan 401, jadi tetap di luar target bot-token |
+| `DELETE /users/@me/applications/{application.id}/role-connection` | N/A | Butuh OAuth2 bearer token user sebagai auth itu sendiri; native typed `DCC_DeleteApplicationRoleConnection` ada tetapi bot token diperkirakan 401, jadi tetap di luar target bot-token |
 | `GET /applications/{application.id}/emojis` | BELUM | Emoji aplikasi belum ada; DCC_CreateEmoji hanya objek lokal untuk reaksi/komponen |
 | `POST /applications/{application.id}/emojis` | BELUM | - |
 | `GET /applications/{application.id}/emojis/{emoji.id}` | BELUM | - |
@@ -159,133 +163,133 @@ Tidak ada konstanta intent bernama di `.inc`. Intent diatur sebagai angka mentah
 | `GET /skus/{sku.id}/subscriptions` | BELUM | - |
 | `GET /skus/{sku.id}/subscriptions/{subscription.id}` | BELUM | - |
 
-### Guild inti, widget, welcome, onboarding, audit, integration (27 item: 0 ADA, 2 PARSIAL, 23 BELUM, 2 N/A)
+### Guild inti, widget, welcome, onboarding, audit, integration (27 item: 23 ADA, 2 PARSIAL, 0 BELUM, 2 N/A)
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
-| `POST /guilds` | N/A | Deprecated dan bot tidak bisa membuat guild |
-| `GET /guilds/{guild.id}` | PARSIAL | Dari cache GUILD_CREATE; getter hanya id, name, owner_id, roles, members, channels; tanpa REST fetch dan with_counts |
-| `PATCH /guilds/{guild.id}` | PARSIAL | `DCC_SetGuildName` hanya name; tanpa icon, splash, banner, owner, region, afk, system channel, verification, dsb |
-| `DELETE /guilds/{guild.id}` | N/A | Deprecated, hanya owner guild |
-| `GET /guilds/{guild.id}/preview` | BELUM | - |
-| `GET /guilds/{guild.id}/widget` | BELUM | - |
-| `PATCH /guilds/{guild.id}/widget` | BELUM | - |
-| `GET /guilds/{guild.id}/widget.json` | BELUM | - |
-| `GET /guilds/{guild.id}/widget.png` | BELUM | - |
-| `GET /guilds/{guild.id}/vanity-url` | BELUM | - |
-| `GET /guilds/{guild.id}/welcome-screen` | BELUM | - |
-| `PATCH /guilds/{guild.id}/welcome-screen` | BELUM | - |
-| `GET /guilds/{guild.id}/onboarding` | BELUM | - |
-| `PUT /guilds/{guild.id}/onboarding` | BELUM | - |
-| `PUT /guilds/{guild.id}/incident-actions` | BELUM | Invites/paused DMs incident actions belum ada |
-| `POST /guilds/{guild.id}/mfa` | BELUM | Modify guild MFA level belum ada |
-| `GET /guilds/{guild.id}/audit-logs` | BELUM | Audit log REST belum ada, event gateway-nya juga tanpa handler |
-| `GET /guilds/{guild.id}/integrations` | BELUM | - |
-| `DELETE /guilds/{guild.id}/integrations/{integration.id}` | BELUM | - |
-| `GET /guilds/{guild.id}/invites` | BELUM | Lihat juga domain Invite |
-| `GET /guilds/{guild.id}/regions` | BELUM | Voice regions guild belum ada |
-| `GET /voice/regions` | BELUM | - |
-| `GET /guilds/{guild.id}/messages/search` | BELUM | Search messages in guild belum ada |
-| `GET /guilds/{guild.id}/member-verification` | BELUM | Member verification, ditandai unstable di discord-api-types |
-| `PATCH /guilds/{guild.id}/member-verification` | BELUM | Unstable |
-| `GET /guilds/{guild.id}/permissions/member/{user.id}` | BELUM | Computed permissions member, endpoint baru |
-| `GET /guilds/{guild.id}/permissions/role/{role.id}` | BELUM | Computed permissions role, endpoint baru |
+| `POST /guilds` | N/A | Deprecated dan bot tidak bisa membuat guild; native typed `DCC_CreateGuild` ada tetapi Discord menolaknya untuk bot, error terlihat di callback |
+| `GET /guilds/{guild.id}` | ADA | `DCC_FetchGuild` (REST, with_counts) + getter cache field guild; callback body JSON utuh |
+| `PATCH /guilds/{guild.id}` | ADA | `DCC_ModifyGuild` options_json field penuh (whitelist tervalidasi) + `DCC_SetGuildName` lama |
+| `DELETE /guilds/{guild.id}` | N/A | Deprecated, hanya owner guild; native typed `DCC_DeleteGuild` ada tetapi ditolak Discord untuk bot |
+| `GET /guilds/{guild.id}/preview` | ADA | `DCC_FetchGuildPreview` |
+| `GET /guilds/{guild.id}/widget` | ADA | `DCC_FetchGuildWidget` |
+| `PATCH /guilds/{guild.id}/widget` | ADA | `DCC_ModifyGuildWidget` (enabled/channel) |
+| `GET /guilds/{guild.id}/widget.json` | ADA | `DCC_FetchGuildWidgetJson`; URL builder sinkron `DCC_GetGuildWidgetJsonUrl` |
+| `GET /guilds/{guild.id}/widget.png` | PARSIAL | Hanya URL builder typed `DCC_GetGuildWidgetPngUrl` (style tervalidasi); binary PNG tidak di-fetch |
+| `GET /guilds/{guild.id}/vanity-url` | ADA | `DCC_FetchGuildVanityUrl` |
+| `GET /guilds/{guild.id}/welcome-screen` | ADA | `DCC_FetchGuildWelcomeScreen` |
+| `PATCH /guilds/{guild.id}/welcome-screen` | ADA | `DCC_ModifyGuildWelcomeScreen` options_json |
+| `GET /guilds/{guild.id}/onboarding` | ADA | `DCC_FetchGuildOnboarding` |
+| `PUT /guilds/{guild.id}/onboarding` | ADA | `DCC_ModifyGuildOnboarding` options_json; Discord menuntut objek penuh, body parsial dijawab 400 di callback |
+| `PUT /guilds/{guild.id}/incident-actions` | ADA | `DCC_ModifyGuildIncidentActions` (timestamp ISO8601 atau kosong=null) |
+| `POST /guilds/{guild.id}/mfa` | ADA | `DCC_ModifyGuildMfaLevel` |
+| `GET /guilds/{guild.id}/audit-logs` | ADA | `DCC_FetchGuildAuditLog` (user/action_type/before/limit); konstanta `DCC_AUDIT_*` di .inc |
+| `GET /guilds/{guild.id}/integrations` | ADA | `DCC_FetchGuildIntegrations` |
+| `DELETE /guilds/{guild.id}/integrations/{integration.id}` | ADA | `DCC_DeleteGuildIntegration` |
+| `GET /guilds/{guild.id}/invites` | ADA | `DCC_FetchGuildInvites`; invite ter-cache untuk lookup sinkron |
+| `GET /guilds/{guild.id}/regions` | ADA | `DCC_FetchGuildVoiceRegions` |
+| `GET /voice/regions` | ADA | `DCC_FetchVoiceRegions` |
+| `GET /guilds/{guild.id}/messages/search` | PARSIAL | `DCC_SearchGuildMessages` subset filter typed (content/author/channel/limit/offset); filter lain hanya lewat escape hatch generik |
+| `GET /guilds/{guild.id}/member-verification` | ADA | `DCC_FetchGuildMemberVerification`; endpoint unstable di sisi Discord |
+| `PATCH /guilds/{guild.id}/member-verification` | ADA | `DCC_ModifyGuildMemberVerification` options_json; unstable |
+| `GET /guilds/{guild.id}/permissions/member/{user.id}` | ADA | `DCC_FetchGuildMemberPermissions` (computed permissions, endpoint baru) |
+| `GET /guilds/{guild.id}/permissions/role/{role.id}` | ADA | `DCC_FetchGuildRolePermissions` (computed permissions, endpoint baru) |
 
-### Channel & permission overwrite (12 item: 1 ADA, 5 PARSIAL, 6 BELUM, 0 N/A)
-
-| Endpoint | Status | Pemetaan / catatan |
-|---|---|---|
-| `GET /guilds/{guild.id}/channels` | PARSIAL | Dari cache; `DCC_GetGuildChannel` dan `DCC_GetGuildChannelCount`, tanpa REST fetch |
-| `POST /guilds/{guild.id}/channels` | PARSIAL | `DCC_CreateGuildChannel` hanya name dan type; enum type Pawn hanya 0-4, tanpa topic, parent, overwrites, bitrate, user_limit, rate_limit, forum tags, default sort/reaction, dsb |
-| `PATCH /guilds/{guild.id}/channels` | PARSIAL | Bulk posisi tidak dipanggil; yang ada `DCC_SetChannelPosition` per channel lewat PATCH /channels/{id} |
-| `GET /channels/{channel.id}` | PARSIAL | Dari cache; getter id, type, guild, name, topic, position, nsfw, parent; tanpa REST fetch dan field lain |
-| `PATCH /channels/{channel.id}` | PARSIAL | Setter terpisah name, topic, position, nsfw, parent_category; tanpa bitrate, user_limit, rate_limit_per_user, overwrites, archived/locked, applied_tags, default_auto_archive_duration, flags, dsb |
-| `DELETE /channels/{channel.id}` | ADA | `DCC_DeleteChannel`; juga menutup DM/group DM/thread |
-| `PUT /channels/{channel.id}/permissions/{overwrite.id}` | BELUM | Edit channel permission overwrite belum ada sama sekali |
-| `DELETE /channels/{channel.id}/permissions/{overwrite.id}` | BELUM | - |
-| `GET /channels/{channel.id}/permissions/member/{user.id}` | BELUM | Computed permissions member di channel, endpoint baru |
-| `GET /channels/{channel.id}/permissions/role/{role.id}` | BELUM | Computed permissions role di channel, endpoint baru |
-| `POST /channels/{channel.id}/followers` | BELUM | Follow announcement channel belum ada |
-| `PUT /channels/{channel.id}/voice-status` | BELUM | Set voice channel status belum ada |
-
-### Member, role, ban, prune (27 item: 5 ADA, 12 PARSIAL, 9 BELUM, 1 N/A)
+### Channel & permission overwrite (12 item: 8 ADA, 2 PARSIAL, 2 BELUM, 0 N/A)
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
-| `GET /guilds/{guild.id}/members` | PARSIAL | Cache member dari GUILD_CREATE, chunk, dan Request Guild Members internal; `DCC_GetGuildMember`/`Count`; tanpa REST list, limit, after |
-| `GET /guilds/{guild.id}/members/{user.id}` | PARSIAL | Dari cache; nickname, roles, presence status, voice channel; tanpa REST fetch dan field member lain |
-| `PUT /guilds/{guild.id}/members/{user.id}` | N/A | Add guild member butuh OAuth2 access_token user yang memberi consent; di luar model bot-token plugin |
-| `PATCH /guilds/{guild.id}/members/{user.id}` | PARSIAL | `DCC_SetGuildMemberNickname` dan `DCC_SetGuildMemberVoiceChannel`; tanpa roles array, mute, deaf, flags, communication_disabled_until (timeout) |
-| `DELETE /guilds/{guild.id}/members/{user.id}` | ADA | `DCC_RemoveGuildMember` (kick); tanpa audit log reason |
-| `PATCH /guilds/{guild.id}/members/@me` | PARSIAL | Modify current member belum dipakai; nickname bot masih lewat endpoint nick lama di bawah, tanpa avatar/banner/bio per guild |
-| `PATCH /guilds/{guild.id}/members/@me/nick` | PARSIAL | `DCC_SetBotNickname`; endpoint deprecated, penggantinya PATCH members/@me |
-| `PUT /guilds/{guild.id}/members/{user.id}/roles/{role.id}` | ADA | `DCC_AddGuildMemberRole`; tanpa audit log reason |
-| `DELETE /guilds/{guild.id}/members/{user.id}/roles/{role.id}` | ADA | `DCC_RemoveGuildMemberRole`; tanpa audit log reason |
-| `GET /guilds/{guild.id}/members/search` | BELUM | Search guild members belum ada |
-| `GET /users/@me/guilds/{guild.id}/member` | BELUM | Current user guild member belum ada |
-| `GET /users/@me/guilds` | PARSIAL | Dari cache; `DCC_GetAllGuilds`, tanpa REST fetch, before/after/limit, with_counts |
-| `DELETE /users/@me/guilds/{guild.id}` | BELUM | Leave guild belum ada |
-| `GET /guilds/{guild.id}/roles` | PARSIAL | Dari cache; `DCC_GetGuildRole`/`Count`, tanpa REST fetch |
-| `POST /guilds/{guild.id}/roles` | PARSIAL | `DCC_CreateGuildRole` hanya name; tanpa permissions, color, hoist, mentionable, icon, unicode_emoji saat create |
-| `PATCH /guilds/{guild.id}/roles` | PARSIAL | `DCC_SetGuildRolePosition` satu role per panggilan; tanpa bulk array dan audit reason |
-| `GET /guilds/{guild.id}/roles/{role.id}` | PARSIAL | Dari cache; id, name, color, permissions, hoist, position, mentionable; tanpa icon, unicode_emoji, flags, tags, managed |
-| `PATCH /guilds/{guild.id}/roles/{role.id}` | PARSIAL | Setter terpisah name, permissions, color, hoist, mentionable; tanpa icon dan unicode_emoji |
-| `DELETE /guilds/{guild.id}/roles/{role.id}` | ADA | `DCC_DeleteGuildRole`; tanpa audit log reason |
-| `GET /guilds/{guild.id}/roles/member-counts` | BELUM | - |
-| `GET /guilds/{guild.id}/bans` | BELUM | List bans belum ada |
-| `GET /guilds/{guild.id}/bans/{user.id}` | BELUM | Get ban belum ada |
-| `PUT /guilds/{guild.id}/bans/{user.id}` | PARSIAL | `DCC_CreateGuildMemberBan`; reason dikirim sebagai query string tanpa URL-encoding, tanpa delete_message_seconds, dan hanya untuk member ter-cache |
-| `DELETE /guilds/{guild.id}/bans/{user.id}` | ADA | `DCC_RemoveGuildMemberBan`; butuh handle DCC_User dari cache, tanpa audit log reason |
-| `POST /guilds/{guild.id}/bulk-ban` | BELUM | - |
-| `GET /guilds/{guild.id}/prune` | BELUM | Get guild prune count belum ada |
-| `POST /guilds/{guild.id}/prune` | BELUM | Begin guild prune belum ada |
+| `GET /guilds/{guild.id}/channels` | ADA | `DCC_FetchGuildChannels` (REST, hasil di-cache) + getter cache `DCC_GetGuildChannel`/`Count` |
+| `POST /guilds/{guild.id}/channels` | PARSIAL | `DCC_CreateGuildChannel` hanya name dan type (enum type .inc kini 0-16); tanpa topic, parent, overwrites, bitrate, user_limit, rate_limit, forum tags, default sort/reaction, dsb saat create |
+| `PATCH /guilds/{guild.id}/channels` | ADA | `DCC_ModifyGuildChannelPositions` bulk (CSV id:position[:parent[:lock]]); cache posisi/parent diperbarui sesudah 204 |
+| `GET /channels/{channel.id}` | ADA | `DCC_FetchChannel` by snowflake (hasil di-upsert ke cache) + getter cache termasuk bitrate/user_limit/rate_limit/flags/thread metadata |
+| `PATCH /channels/{channel.id}` | PARSIAL | `DCC_ModifyChannel` (name/topic/nsfw/rate_limit/parent/position/bitrate/user_limit/flags) + varian `DCC_ModifyThread` dan `DCC_ModifyForumChannel`; belum rtc_region, video_quality_mode, dan permission_overwrites array pada PATCH yang sama (overwrite lewat endpoint tersendiri di bawah) |
+| `DELETE /channels/{channel.id}` | ADA | `DCC_DeleteChannel` + varian callback/audit `DCC_DeleteChannelEx`; juga menutup DM/group DM/thread |
+| `PUT /channels/{channel.id}/permissions/{overwrite.id}` | ADA | `DCC_PutChannelPermissionOverwrite` (allow/deny bitfield string, type role/member) |
+| `DELETE /channels/{channel.id}/permissions/{overwrite.id}` | ADA | `DCC_DeleteChannelPermissionOverwrite` |
+| `GET /channels/{channel.id}/permissions/member/{user.id}` | BELUM | Computed permissions member di channel belum ada (varian level guild sudah ADA) |
+| `GET /channels/{channel.id}/permissions/role/{role.id}` | BELUM | Computed permissions role di channel belum ada (varian level guild sudah ADA) |
+| `POST /channels/{channel.id}/followers` | ADA | `DCC_FollowAnnouncementChannel` |
+| `PUT /channels/{channel.id}/voice-status` | ADA | `DCC_SetVoiceChannelStatus` (kosong mengosongkan status); forward gateway status-nya masih BELUM, lihat dispatch |
 
-### Message, reaction, pin, poll (18 item: 4 ADA, 3 PARSIAL, 11 BELUM, 0 N/A)
+### Member, role, ban, prune (27 item: 26 ADA, 1 PARSIAL, 0 BELUM, 0 N/A)
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
-| `GET /channels/{channel.id}/messages` | BELUM | Get channel message history belum ada |
-| `POST /channels/{channel.id}/messages` | PARSIAL | `DCC_SendChannelMessage`, `DCC_SendChannelMessageEx`, `DCC_SendChannelEmbedMessage`; content, satu embed, components; tanpa file/attachment upload, reply/message_reference, allowed_mentions, tts, flags, sticker_ids, poll, nonce, thread_name/forum post, soundboard, enforce_nonce |
-| `GET /channels/{channel.id}/messages/{message.id}` | PARSIAL | `DCC_CacheChannelMessage` fetch dan cache satu pesan; getter pesan terbatas, lihat catatan field |
-| `PATCH /channels/{channel.id}/messages/{message.id}` | PARSIAL | `DCC_EditMessage` content dan embed; payload memakai field embed tunggal, tanpa components, flags, allowed_mentions, attachments |
-| `DELETE /channels/{channel.id}/messages/{message.id}` | ADA | `DCC_DeleteMessage`; tanpa audit log reason |
-| `POST /channels/{channel.id}/messages/bulk-delete` | BELUM | - |
-| `POST /channels/{channel.id}/messages/{message.id}/crosspost` | BELUM | - |
-| `PUT /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me` | ADA | `DCC_CreateReaction` |
-| `DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me` | BELUM | Delete own reaction belum ada; DCC_DeleteMessageReaction menghapus semua reaksi emoji itu, lebih destruktif |
-| `DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/{user.id}` | BELUM | Delete user reaction belum ada |
-| `GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}` | BELUM | Get reactions (list user) belum ada |
-| `DELETE /channels/{channel.id}/messages/{message.id}/reactions` | ADA | `DCC_DeleteMessageReaction` tanpa emoji |
-| `DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}` | ADA | `DCC_DeleteMessageReaction` dengan emoji |
-| `GET /channels/{channel.id}/messages/pins` | BELUM | Get channel pins belum ada |
-| `PUT /channels/{channel.id}/messages/pins/{message.id}` | BELUM | Pin message belum ada |
-| `DELETE /channels/{channel.id}/messages/pins/{message.id}` | BELUM | Unpin message belum ada |
-| `GET /channels/{channel.id}/polls/{message.id}/answers/{answer_id}` | BELUM | Get poll answer voters belum ada; membuat poll juga belum bisa karena field poll di create message tidak ada |
-| `POST /channels/{channel.id}/polls/{message.id}/expire` | BELUM | Expire poll belum ada |
+| `GET /guilds/{guild.id}/members` | ADA | `DCC_ListGuildMembers` (REST limit 1-1000 + after, hasil mengisi cache) + getter cache |
+| `GET /guilds/{guild.id}/members/{user.id}` | ADA | `DCC_FetchGuildMember` by snowflake + getter cache nickname/roles/presence/voice |
+| `PUT /guilds/{guild.id}/members/{user.id}` | ADA | `DCC_AddGuildMember`: access_token OAuth2 user yang consent adalah parameter native yang disuplai gamemode (pola discord.js guild.members.add), jadi jalurnya nyata dengan bot token; masuk target sejak gelombang A |
+| `PATCH /guilds/{guild.id}/members/{user.id}` | ADA | `DCC_ModifyGuildMember` options_json (nick/roles/mute/deaf/channel_id/communication_disabled_until/flags) + wrapper `DCC_TimeoutGuildMember` |
+| `DELETE /guilds/{guild.id}/members/{user.id}` | ADA | `DCC_RemoveGuildMember` (handle) + `DCC_KickGuildMember` by snowflake dengan audit reason |
+| `PATCH /guilds/{guild.id}/members/@me` | ADA | `DCC_ModifyCurrentGuildMember` (nick/avatar/banner/bio per guild) |
+| `PATCH /guilds/{guild.id}/members/@me/nick` | PARSIAL | `DCC_SetBotNickname`; endpoint deprecated, penggantinya PATCH members/@me yang kini ADA |
+| `PUT /guilds/{guild.id}/members/{user.id}/roles/{role.id}` | ADA | `DCC_AddGuildMemberRole` + `DCC_AddGuildMemberRoleById` (audit reason) |
+| `DELETE /guilds/{guild.id}/members/{user.id}/roles/{role.id}` | ADA | `DCC_RemoveGuildMemberRole` + `DCC_RemoveGuildMemberRoleById` (audit reason) |
+| `GET /guilds/{guild.id}/members/search` | ADA | `DCC_SearchGuildMembers` |
+| `GET /users/@me/guilds/{guild.id}/member` | ADA | `DCC_FetchCurrentUserGuildMember` |
+| `GET /users/@me/guilds` | ADA | `DCC_ListCurrentUserGuilds` (limit/before/after/with_counts) dan `DCC_FetchCurrentUserGuilds` (domain guild) + cache `DCC_GetAllGuilds` |
+| `DELETE /users/@me/guilds/{guild.id}` | ADA | `DCC_LeaveGuild` by snowflake |
+| `GET /guilds/{guild.id}/roles` | ADA | `DCC_ListGuildRoles` (REST, hasil mengisi cache) + getter cache |
+| `POST /guilds/{guild.id}/roles` | ADA | `DCC_CreateGuildRoleEx` field penuh (permissions/color/hoist/mentionable/icon/unicode_emoji); `DCC_CreateGuildRole` lama hanya name tetap ada |
+| `PATCH /guilds/{guild.id}/roles` | ADA | `DCC_ModifyGuildRolePositions` bulk array posisi + `DCC_SetGuildRolePosition` lama |
+| `GET /guilds/{guild.id}/roles/{role.id}` | ADA | `DCC_FetchGuildRole` + getter cache termasuk icon/unicode_emoji/managed/flags/tags |
+| `PATCH /guilds/{guild.id}/roles/{role.id}` | ADA | `DCC_ModifyGuildRole` options_json field penuh + setter terpisah lama |
+| `DELETE /guilds/{guild.id}/roles/{role.id}` | ADA | `DCC_DeleteGuildRole` + `DCC_DeleteGuildRoleById` (audit reason) |
+| `GET /guilds/{guild.id}/roles/member-counts` | ADA | `DCC_GetGuildRoleMemberCounts` |
+| `GET /guilds/{guild.id}/bans` | ADA | `DCC_FetchGuildBans` (hasil mengisi cache ban) |
+| `GET /guilds/{guild.id}/bans/{user.id}` | ADA | `DCC_FetchGuildBan` |
+| `PUT /guilds/{guild.id}/bans/{user.id}` | ADA | `DCC_CreateGuildBan` by snowflake (delete_message_seconds 0-604800, audit reason, user tak ter-cache bisa); `DCC_CreateGuildMemberBan` lama tetap ada |
+| `DELETE /guilds/{guild.id}/bans/{user.id}` | ADA | `DCC_RemoveGuildBan` by snowflake + `DCC_RemoveGuildMemberBan` lama |
+| `POST /guilds/{guild.id}/bulk-ban` | ADA | `DCC_BulkBanGuildMembers` (1-200 user id) |
+| `GET /guilds/{guild.id}/prune` | ADA | `DCC_FetchGuildPruneCount` (days/include_roles) |
+| `POST /guilds/{guild.id}/prune` | ADA | `DCC_BeginGuildPrune` (days/include_roles/compute_prune_count) |
 
-### Thread, forum, media (12 item: 0 ADA, 0 PARSIAL, 12 BELUM, 0 N/A)
-
-| Endpoint | Status | Pemetaan / catatan |
-|---|---|---|
-| `POST /channels/{channel.id}/threads` | BELUM | Start thread without message dan forum/media thread belum ada |
-| `POST /channels/{channel.id}/messages/{message.id}/threads` | BELUM | Start thread from message belum ada |
-| `GET /guilds/{guild.id}/threads/active` | BELUM | List active guild threads belum ada |
-| `GET /channels/{channel.id}/threads/archived/public` | BELUM | - |
-| `GET /channels/{channel.id}/threads/archived/private` | BELUM | - |
-| `GET /channels/{channel.id}/users/@me/threads/archived/private` | BELUM | List joined private archived threads belum ada |
-| `GET /channels/{thread.id}/thread-members` | BELUM | - |
-| `GET /channels/{thread.id}/thread-members/{user.id}` | BELUM | - |
-| `PUT /channels/{thread.id}/thread-members/@me` | BELUM | Join thread belum ada |
-| `PUT /channels/{thread.id}/thread-members/{user.id}` | BELUM | Add thread member belum ada |
-| `DELETE /channels/{thread.id}/thread-members/@me` | BELUM | Leave thread belum ada |
-| `DELETE /channels/{thread.id}/thread-members/{user.id}` | BELUM | Remove thread member belum ada |
-
-### Invite (11 item: 0 ADA, 0 PARSIAL, 11 BELUM, 0 N/A)
+### Message, reaction, pin, poll (18 item: 16 ADA, 2 PARSIAL, 0 BELUM, 0 N/A)
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
-| `GET /channels/{channel.id}/invites` | BELUM | - |
-| `POST /channels/{channel.id}/invites` | BELUM | Create channel invite belum ada |
+| `GET /channels/{channel.id}/messages` | ADA | `DCC_FetchChannelMessages` (limit 1-100, before/after/around) |
+| `POST /channels/{channel.id}/messages` | PARSIAL | `DCC_SendMessageEx` (reply/message_reference, allowed_mentions, sticker_ids, flags, tts), `DCC_SendMessageWithAttachment` (multipart 1 file), `DCC_CreatePollMessage`, plus jalur lama embed/components; belum components/embeds di native send baru, multi-attachment/description, nonce/enforce_nonce, thread_name/forum post, soundboard |
+| `GET /channels/{channel.id}/messages/{message.id}` | ADA | `DCC_FetchMessage` body utuh + refresh cache; getter field bertambah (type/pinned/timestamp/edited/flags/jumlah attachment+embed/has_poll) |
+| `PATCH /channels/{channel.id}/messages/{message.id}` | PARSIAL | `DCC_EditMessageById` (content keep/clear, embeds array maks 10, allowed_mentions, flags) + `DCC_EditMessage` lama; components dan penggantian attachments belum |
+| `DELETE /channels/{channel.id}/messages/{message.id}` | ADA | `DCC_DeleteMessage` + `DCC_DeleteMessageById` (audit reason, evict cache) |
+| `POST /channels/{channel.id}/messages/bulk-delete` | ADA | `DCC_BulkDeleteMessages` (2-100 id, dedupe, audit reason) |
+| `POST /channels/{channel.id}/messages/{message.id}/crosspost` | ADA | `DCC_CrosspostMessage` |
+| `PUT /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me` | ADA | `DCC_CreateReaction` + `DCC_AddMessageReaction` by snowflake (emoji dinormalisasi + URL-encode) |
+| `DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/@me` | ADA | `DCC_RemoveOwnMessageReaction` |
+| `DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}/{user.id}` | ADA | `DCC_RemoveUserMessageReaction` (audit reason) |
+| `GET /channels/{channel.id}/messages/{message.id}/reactions/{emoji}` | ADA | `DCC_FetchMessageReactions` (type/after/limit) |
+| `DELETE /channels/{channel.id}/messages/{message.id}/reactions` | ADA | `DCC_DeleteMessageReaction` tanpa emoji + `DCC_RemoveAllMessageReactions` by snowflake (audit reason) |
+| `DELETE /channels/{channel.id}/messages/{message.id}/reactions/{emoji}` | ADA | `DCC_DeleteMessageReaction` dengan emoji + `DCC_RemoveMessageEmojiReactions` by snowflake (audit reason) |
+| `GET /channels/{channel.id}/messages/pins` | ADA | `DCC_FetchChannelPins` (before/limit 1-50) |
+| `PUT /channels/{channel.id}/messages/pins/{message.id}` | ADA | `DCC_PinMessage` (audit reason, flag pinned cache diperbarui) |
+| `DELETE /channels/{channel.id}/messages/pins/{message.id}` | ADA | `DCC_UnpinMessage` (audit reason) |
+| `GET /channels/{channel.id}/polls/{message.id}/answers/{answer_id}` | ADA | `DCC_FetchPollAnswerVoters`; membuat poll lewat `DCC_CreatePollMessage` |
+| `POST /channels/{channel.id}/polls/{message.id}/expire` | ADA | `DCC_EndPoll` |
+
+### Thread, forum, media (12 item: 12 ADA, 0 PARSIAL, 0 BELUM, 0 N/A)
+
+| Endpoint | Status | Pemetaan / catatan |
+|---|---|---|
+| `POST /channels/{channel.id}/threads` | ADA | `DCC_CreateThread` (public/private/announcement) + `DCC_CreateForumThread` (forum/media + starter message + applied_tags) |
+| `POST /channels/{channel.id}/messages/{message.id}/threads` | ADA | `DCC_CreateThreadFromMessage` |
+| `GET /guilds/{guild.id}/threads/active` | ADA | `DCC_ListActiveGuildThreads` dan `DCC_FetchGuildActiveThreads` (dua domain, hasil di-cache) |
+| `GET /channels/{channel.id}/threads/archived/public` | ADA | `DCC_ListPublicArchivedThreads` |
+| `GET /channels/{channel.id}/threads/archived/private` | ADA | `DCC_ListPrivateArchivedThreads` |
+| `GET /channels/{channel.id}/users/@me/threads/archived/private` | ADA | `DCC_ListJoinedPrivateArchivedThreads` |
+| `GET /channels/{thread.id}/thread-members` | ADA | `DCC_ListThreadMembers` (with_member/after/limit) |
+| `GET /channels/{thread.id}/thread-members/{user.id}` | ADA | `DCC_GetThreadMember` |
+| `PUT /channels/{thread.id}/thread-members/@me` | ADA | `DCC_JoinThread` |
+| `PUT /channels/{thread.id}/thread-members/{user.id}` | ADA | `DCC_AddThreadMember` |
+| `DELETE /channels/{thread.id}/thread-members/@me` | ADA | `DCC_LeaveThread` |
+| `DELETE /channels/{thread.id}/thread-members/{user.id}` | ADA | `DCC_RemoveThreadMember` |
+
+### Invite (11 item: 2 ADA, 0 PARSIAL, 9 BELUM, 0 N/A)
+
+| Endpoint | Status | Pemetaan / catatan |
+|---|---|---|
+| `GET /channels/{channel.id}/invites` | ADA | `DCC_GetChannelInvites` |
+| `POST /channels/{channel.id}/invites` | ADA | `DCC_CreateChannelInvite` (max_age/max_uses/temporary/unique/target stream/embedded app) |
 | `GET /invites/{invite.code}` | BELUM | Get invite belum ada |
 | `DELETE /invites/{invite.code}` | BELUM | Delete invite belum ada |
 | `GET /invites/{invite.code}/target-users` | BELUM | - |
@@ -354,7 +358,7 @@ Tidak ada konstanta intent bernama di `.inc`. Intent diatur sebagai angka mentah
 | `PATCH /webhooks/{application.id}/{interaction.token}/messages/{message.id}` | BELUM | Edit followup message belum ada |
 | `DELETE /webhooks/{application.id}/{interaction.token}/messages/{message.id}` | BELUM | Delete followup message belum ada |
 
-### Auto-moderation, scheduled event, stage instance, voice state (19 item: 0 ADA, 1 PARSIAL, 18 BELUM, 0 N/A)
+### Auto-moderation, scheduled event, stage instance, voice state (19 item: 8 ADA, 0 PARSIAL, 11 BELUM, 0 N/A)
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
@@ -369,40 +373,40 @@ Tidak ada konstanta intent bernama di `.inc`. Intent diatur sebagai angka mentah
 | `PATCH /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}` | BELUM | - |
 | `DELETE /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}` | BELUM | - |
 | `GET /guilds/{guild.id}/scheduled-events/{guild_scheduled_event.id}/users` | BELUM | - |
-| `POST /stage-instances` | BELUM | - |
-| `GET /stage-instances/{channel.id}` | BELUM | - |
-| `PATCH /stage-instances/{channel.id}` | BELUM | - |
-| `DELETE /stage-instances/{channel.id}` | BELUM | - |
-| `GET /guilds/{guild.id}/voice-states/@me` | BELUM | - |
-| `GET /guilds/{guild.id}/voice-states/{user.id}` | PARSIAL | Hanya channel voice dari cache lewat DCC_GetGuildMemberVoiceChannel; tanpa mute, deaf, self stream/video, request_to_speak_timestamp, suppress |
-| `PATCH /guilds/{guild.id}/voice-states/@me` | BELUM | Modify current user voice state (suppress, request to speak) belum ada |
-| `PATCH /guilds/{guild.id}/voice-states/{user.id}` | BELUM | Modify user voice state belum ada |
+| `POST /stage-instances` | ADA | `DCC_CreateStageInstance` |
+| `GET /stage-instances/{channel.id}` | ADA | `DCC_GetStageInstance` + getter cache topic/privacy |
+| `PATCH /stage-instances/{channel.id}` | ADA | `DCC_ModifyStageInstance` |
+| `DELETE /stage-instances/{channel.id}` | ADA | `DCC_DeleteStageInstance` |
+| `GET /guilds/{guild.id}/voice-states/@me` | ADA | `DCC_GetGuildVoiceState` dengan user_id kosong = @me |
+| `GET /guilds/{guild.id}/voice-states/{user.id}` | ADA | `DCC_GetGuildVoiceState` by snowflake; channel voice juga dari cache `DCC_GetGuildMemberVoiceChannel` |
+| `PATCH /guilds/{guild.id}/voice-states/@me` | ADA | `DCC_ModifyGuildVoiceState` user_id kosong (suppress/request_to_speak_timestamp) |
+| `PATCH /guilds/{guild.id}/voice-states/{user.id}` | ADA | `DCC_ModifyGuildVoiceState` (channel_id/suppress) |
 
-### User, DM, group DM, typing (9 item: 1 ADA, 3 PARSIAL, 4 BELUM, 1 N/A)
-
-| Endpoint | Status | Pemetaan / catatan |
-|---|---|---|
-| `GET /users/@me` | PARSIAL | User bot dari READY di cache; getter name, id, discriminator, bot, verified; tanpa native khusus current user dan field lain |
-| `PATCH /users/@me` | BELUM | Modify current user (username, avatar, banner) belum ada |
-| `GET /users/{user.id}` | PARSIAL | Hanya user ter-cache lewat DCC_FindUserById dan getter; tanpa REST fetch user belum ter-cache |
-| `POST /users/@me/channels` | PARSIAL | `DCC_CreatePrivateChannel` untuk DM satu recipient; varian group DM di baris berikut belum ada |
-| `POST /users/@me/channels (group DM)` | BELUM | Group DM dengan access_tokens dan nicks belum ada; path sama, body berbeda |
-| `PUT /channels/{channel.id}/recipients/{user.id}` | BELUM | Group DM add recipient belum ada |
-| `DELETE /channels/{channel.id}/recipients/{user.id}` | BELUM | Group DM remove recipient belum ada |
-| `GET /users/@me/connections` | N/A | Butuh OAuth2 token user |
-| `POST /channels/{channel.id}/typing` | ADA | `DCC_TriggerBotTypingIndicator` |
-
-### Guild template, gateway REST, lobby/activity (24 item: 0 ADA, 0 PARSIAL, 23 BELUM, 1 N/A)
+### User, DM, group DM, typing (9 item: 8 ADA, 0 PARSIAL, 0 BELUM, 1 N/A)
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
-| `GET /guilds/{guild.id}/templates` | BELUM | - |
-| `POST /guilds/{guild.id}/templates` | BELUM | - |
-| `PUT /guilds/{guild.id}/templates/{template.code}` | BELUM | Sync guild template belum ada |
-| `PATCH /guilds/{guild.id}/templates/{template.code}` | BELUM | - |
-| `DELETE /guilds/{guild.id}/templates/{template.code}` | BELUM | - |
-| `GET /guilds/templates/{template.code}` | BELUM | Get guild template belum ada |
-| `POST /guilds/templates/{template.code}` | N/A | Create guild from template deprecated |
+| `GET /users/@me` | ADA | `DCC_FetchCurrentUser` + user bot dari READY di cache |
+| `PATCH /users/@me` | ADA | `DCC_ModifyCurrentUser` (username/avatar/banner data-URI) |
+| `GET /users/{user.id}` | ADA | `DCC_FetchUser` by snowflake (user tak ter-cache bisa) + getter cache termasuk global_name/avatar/banner/flags/premium_type |
+| `POST /users/@me/channels` | ADA | `DCC_CreateDMChannel` + `DCC_CreatePrivateChannel` lama |
+| `POST /users/@me/channels (group DM)` | ADA | `DCC_CreateGroupDMChannel` (access_tokens + nicks JSON dari gamemode sesudah consent user) |
+| `PUT /channels/{channel.id}/recipients/{user.id}` | ADA | `DCC_AddGroupDMRecipient` dan `DCC_AddGroupDmRecipient` (dua domain, access_token tidak di-log) |
+| `DELETE /channels/{channel.id}/recipients/{user.id}` | ADA | `DCC_RemoveGroupDMRecipient` dan `DCC_RemoveGroupDmRecipient` |
+| `GET /users/@me/connections` | N/A | Butuh OAuth2 bearer token user sebagai auth itu sendiri; native typed `DCC_ListCurrentUserConnections` ada tetapi bot token diperkirakan 401, jadi tetap di luar target bot-token |
+| `POST /channels/{channel.id}/typing` | ADA | `DCC_TriggerBotTypingIndicator` + varian callback `DCC_TriggerChannelTyping` |
+
+### Guild template, gateway REST, lobby/activity (24 item: 6 ADA, 0 PARSIAL, 17 BELUM, 1 N/A)
+
+| Endpoint | Status | Pemetaan / catatan |
+|---|---|---|
+| `GET /guilds/{guild.id}/templates` | ADA | `DCC_FetchGuildTemplates` |
+| `POST /guilds/{guild.id}/templates` | ADA | `DCC_CreateGuildTemplate` (name/description) |
+| `PUT /guilds/{guild.id}/templates/{template.code}` | ADA | `DCC_SyncGuildTemplate` |
+| `PATCH /guilds/{guild.id}/templates/{template.code}` | ADA | `DCC_ModifyGuildTemplate` |
+| `DELETE /guilds/{guild.id}/templates/{template.code}` | ADA | `DCC_DeleteGuildTemplate` |
+| `GET /guilds/templates/{template.code}` | ADA | `DCC_FetchGuildTemplate` |
+| `POST /guilds/templates/{template.code}` | N/A | Create guild from template deprecated; native typed `DCC_CreateGuildFromTemplate` ada tetapi ditolak Discord untuk bot |
 | `GET /gateway` | BELUM | Gateway URL di-hardcode ke gateway.discord.gg, endpoint ini tidak dipanggil |
 | `GET /gateway/bot` | BELUM | Tanpa shard recommendation dan session start limit; plugin single-connection tanpa sharding |
 | `POST /lobbies` | BELUM | Lobby untuk Activities/social belum ada |
@@ -425,13 +429,13 @@ Tidak ada konstanta intent bernama di `.inc`. Intent diatur sebagai angka mentah
 
 | Endpoint | Status | Pemetaan / catatan |
 |---|---|---|
-| `GET /channels/{channel.id}/pins` | N/A | Deprecated, pengganti GET /channels/{channel.id}/messages/pins |
-| `PUT /channels/{channel.id}/pins/{message.id}` | N/A | Deprecated, pengganti PUT messages/pins |
-| `DELETE /channels/{channel.id}/pins/{message.id}` | N/A | Deprecated, pengganti DELETE messages/pins |
+| `GET /channels/{channel.id}/pins` | N/A | Deprecated, pengganti GET /channels/{channel.id}/messages/pins yang kini ADA |
+| `PUT /channels/{channel.id}/pins/{message.id}` | N/A | Deprecated, pengganti PUT messages/pins yang kini ADA |
+| `DELETE /channels/{channel.id}/pins/{message.id}` | N/A | Deprecated, pengganti DELETE messages/pins yang kini ADA |
 
 ## Tabel gateway dispatch event
 
-Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
+Total 79 dispatch: 43 ADA, 8 PARSIAL, 28 BELUM, 0 N/A.
 
 | Event | Status | Pemetaan / catatan |
 |---|---|---|
@@ -444,28 +448,28 @@ Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
 | `AUTO_MODERATION_RULE_DELETE` | BELUM | Ada di enum dan map, tanpa handler; intent default tidak mencakup |
 | `AUTO_MODERATION_ACTION_EXECUTION` | BELUM | Ada di enum dan map, tanpa handler; intent default tidak mencakup AUTO_MODERATION_EXECUTION |
 | `CHANNEL_CREATE` | ADA | `DCC_OnChannelCreate` |
-| `CHANNEL_UPDATE` | ADA | `DCC_OnChannelUpdate`; hanya channel ter-cache, field channel yang disimpan terbatas |
-| `CHANNEL_DELETE` | ADA | `DCC_OnChannelDelete`; hanya channel ter-cache |
+| `CHANNEL_UPDATE` | ADA | `DCC_OnChannelUpdate`; channel tak ter-cache kini di-upsert dengan type benar, bukan dibuang |
+| `CHANNEL_DELETE` | ADA | `DCC_OnChannelDelete`; channel tak ter-cache disintetis dari payload, forward tetap sekali lalu erase |
 | `CHANNEL_INFO` | BELUM | Tidak ada di enum/map; jawaban Request Channel Info opcode 43 |
-| `CHANNEL_PINS_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `THREAD_CREATE` | BELUM | Ada di enum dan map, tanpa handler; thread tidak masuk cache sebagai thread |
-| `THREAD_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `THREAD_DELETE` | BELUM | Ada di enum dan map, tanpa handler |
-| `THREAD_LIST_SYNC` | BELUM | Ada di enum dan map, tanpa handler |
-| `THREAD_MEMBER_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `THREAD_MEMBERS_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
+| `CHANNEL_PINS_UPDATE` | ADA | `DCC_OnChannelPinsUpdate` (channel/guild + snowflake + last_pin_timestamp, tetap terpicu walau tak ter-cache) |
+| `THREAD_CREATE` | ADA | `DCC_OnThreadCreate`; thread di-upsert ke cache dengan type 10-12 |
+| `THREAD_UPDATE` | ADA | `DCC_OnThreadUpdate`; cache thread diperbarui |
+| `THREAD_DELETE` | ADA | `DCC_OnThreadDelete` selagi ter-cache (payload parsial disintetis bila perlu), lalu cache di-erase |
+| `THREAD_LIST_SYNC` | ADA | `DCC_OnThreadListSync`; semua thread terdaftar di-upsert, thread basi channel yang di-sync di-prune |
+| `THREAD_MEMBER_UPDATE` | ADA | `DCC_OnThreadMemberUpdate` (thread tak ter-cache = invalid, user_id tetap terkirim) |
+| `THREAD_MEMBERS_UPDATE` | ADA | `DCC_OnThreadMembersUpdate`; member_count cache diperbarui |
 | `ENTITLEMENT_CREATE` | BELUM | Tidak ada di enum/map |
 | `ENTITLEMENT_UPDATE` | BELUM | Tidak ada di enum/map |
 | `ENTITLEMENT_DELETE` | BELUM | Tidak ada di enum/map |
 | `GUILD_CREATE` | ADA | `DCC_OnGuildCreate`; juga jalur lazy-load guild saat connect |
 | `GUILD_UPDATE` | ADA | `DCC_OnGuildUpdate`; field guild yang disimpan hanya name dan owner_id |
 | `GUILD_DELETE` | ADA | `DCC_OnGuildDelete`; unavailable karena outage dan bot keluar/kick tidak dibedakan ke Pawn |
-| `GUILD_AUDIT_LOG_ENTRY_CREATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `GUILD_BAN_ADD` | BELUM | Ada di enum dan map, tanpa handler |
-| `GUILD_BAN_REMOVE` | BELUM | Ada di enum dan map, tanpa handler |
-| `GUILD_EMOJIS_UPDATE` | BELUM | Ada di enum dan map, tanpa handler; emoji guild tidak di-cache |
-| `GUILD_STICKERS_UPDATE` | BELUM | Ada di enum dan map, tanpa handler; sticker tidak di-cache |
-| `GUILD_INTEGRATIONS_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
+| `GUILD_AUDIT_LOG_ENTRY_CREATE` | ADA | `DCC_OnGuildAuditLogEntryCreate` (guild/entry/user/action_type/target/reason) |
+| `GUILD_BAN_ADD` | ADA | `DCC_OnGuildBanAdd` (guild/user/username, user ikut di-cache, cache ban diperbarui) |
+| `GUILD_BAN_REMOVE` | ADA | `DCC_OnGuildBanRemove` |
+| `GUILD_EMOJIS_UPDATE` | ADA | `DCC_OnGuildEmojisUpdate` (guild + count masuk cache; objek emoji domain lain) |
+| `GUILD_STICKERS_UPDATE` | ADA | `DCC_OnGuildStickersUpdate` (guild + count masuk cache; objek sticker domain lain) |
+| `GUILD_INTEGRATIONS_UPDATE` | ADA | `DCC_OnGuildIntegrationsUpdate` |
 | `GUILD_MEMBER_ADD` | ADA | `DCC_OnGuildMemberAdd` |
 | `GUILD_MEMBER_REMOVE` | ADA | `DCC_OnGuildMemberRemove`; hanya bila guild dan user ter-cache |
 | `GUILD_MEMBER_UPDATE` | ADA | `DCC_OnGuildMemberUpdate`; nickname dan roles diperbarui, field member lain tidak disimpan |
@@ -483,37 +487,37 @@ Total 79 dispatch: 13 ADA, 10 PARSIAL, 56 BELUM, 0 N/A.
 | `GUILD_SOUNDBOARD_SOUND_DELETE` | BELUM | Tidak ada di enum/map |
 | `GUILD_SOUNDBOARD_SOUNDS_UPDATE` | BELUM | Tidak ada di enum/map |
 | `SOUNDBOARD_SOUNDS` | BELUM | Tidak ada di enum/map; jawaban Request Soundboard Sounds opcode 31 |
-| `INTEGRATION_CREATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `INTEGRATION_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `INTEGRATION_DELETE` | BELUM | Ada di enum dan map, tanpa handler |
+| `INTEGRATION_CREATE` | ADA | `DCC_OnIntegrationCreate` (guild/integration/name/type) |
+| `INTEGRATION_UPDATE` | ADA | `DCC_OnIntegrationUpdate` |
+| `INTEGRATION_DELETE` | ADA | `DCC_OnIntegrationDelete` (guild/integration/application) |
 | `INTERACTION_CREATE` | PARSIAL | Type 2 application command ke callback command, type 3 component dan type 5 modal submit ke DCC_OnInteraction; type 1 ping dan type 4 autocomplete tidak ditangani, resolved data terbatas |
-| `INVITE_CREATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `INVITE_DELETE` | BELUM | Ada di enum dan map, tanpa handler |
+| `INVITE_CREATE` | ADA | `DCC_OnInviteCreate` (guild/channel/code/inviter/max_age/max_uses/temporary/uses; guild kosong untuk DM), invite di-cache |
+| `INVITE_DELETE` | ADA | `DCC_OnInviteDelete` |
 | `MESSAGE_CREATE` | ADA | `DCC_OnMessageCreate`; isi content bergantung intent MESSAGE_CONTENT, field pesan yang disimpan terbatas, pesan dihapus dari cache sesudah callback kecuali persistent |
-| `MESSAGE_UPDATE` | BELUM | Ada di enum dan map, tanpa handler; edit pesan tidak diteruskan ke Pawn dan cache tidak diperbarui |
+| `MESSAGE_UPDATE` | ADA | `DCC_OnMessageUpdate`; cache di-refresh sebelum forward, snowflake selalu terkirim walau pesan tak ter-cache (payload parsial + tak ter-cache = message invalid) |
 | `MESSAGE_DELETE` | PARSIAL | `DCC_OnMessageDelete` hanya bila pesan masih ter-cache, misalnya persistent atau hasil DCC_CacheChannelMessage; pesan biasa sudah dihapus dari cache sesudah DCC_OnMessageCreate |
-| `MESSAGE_DELETE_BULK` | BELUM | Ada di enum dan map, tanpa handler |
+| `MESSAGE_DELETE_BULK` | ADA | `DCC_OnMessageDeleteBulk` (maks 100 message_id); cache di-evict sesudah forward |
 | `MESSAGE_REACTION_ADD` | PARSIAL | `DCC_OnMessageReaction` type REACTION_ADD, hanya bila pesan dan user ter-cache |
 | `MESSAGE_REACTION_REMOVE` | PARSIAL | `DCC_OnMessageReaction` type REACTION_REMOVE, hanya bila pesan dan user ter-cache |
 | `MESSAGE_REACTION_REMOVE_ALL` | PARSIAL | `DCC_OnMessageReaction` type REACTION_REMOVE_ALL, hanya bila pesan ter-cache, user dan emoji invalid |
 | `MESSAGE_REACTION_REMOVE_EMOJI` | PARSIAL | `DCC_OnMessageReaction` type REACTION_REMOVE_EMOJI, hanya bila pesan ter-cache, user invalid |
-| `MESSAGE_POLL_VOTE_ADD` | BELUM | Tidak ada di enum/map; intent default tidak mencakup GUILD_MESSAGE_POLLS dan DIRECT_MESSAGE_POLLS |
-| `MESSAGE_POLL_VOTE_REMOVE` | BELUM | Tidak ada di enum/map; intent default tidak mencakup poll intents |
-| `PRESENCE_UPDATE` | PARSIAL | Status disimpan untuk DCC_GetGuildMemberStatus dan diteruskan sebagai DCC_OnGuildMemberUpdate; activities, client_status, dan forward presence tersendiri tidak ada |
-| `STAGE_INSTANCE_CREATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `STAGE_INSTANCE_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
-| `STAGE_INSTANCE_DELETE` | BELUM | Ada di enum dan map, tanpa handler |
+| `MESSAGE_POLL_VOTE_ADD` | ADA | `DCC_OnMessagePollVoteAdd` (snowflake + answer_id); butuh intent poll yang kini termasuk default |
+| `MESSAGE_POLL_VOTE_REMOVE` | ADA | `DCC_OnMessagePollVoteRemove`; butuh intent poll yang kini termasuk default |
+| `PRESENCE_UPDATE` | ADA | `DCC_OnPresenceUpdate` (status + activities/client_status sebagai JSON ringkas) di samping jalur lama status cache + `DCC_OnGuildMemberUpdate` |
+| `STAGE_INSTANCE_CREATE` | ADA | `DCC_OnStageInstanceCreate` (channel/topic/privacy_level); state stage disimpan di cache channel |
+| `STAGE_INSTANCE_UPDATE` | ADA | `DCC_OnStageInstanceUpdate` |
+| `STAGE_INSTANCE_DELETE` | ADA | `DCC_OnStageInstanceDelete`; state stage dikosongkan sesudah forward, channel tetap ada |
 | `SUBSCRIPTION_CREATE` | BELUM | Tidak ada di enum/map |
 | `SUBSCRIPTION_UPDATE` | BELUM | Tidak ada di enum/map |
 | `SUBSCRIPTION_DELETE` | BELUM | Tidak ada di enum/map |
-| `TYPING_START` | BELUM | Ada di enum dan map, tanpa handler |
+| `TYPING_START` | ADA | `DCC_OnTypingStart` (channel/guild/user + snowflake + timestamp) |
 | `USER_UPDATE` | ADA | `DCC_OnUserUpdate`; handler aktif + terdaftar di map WebSocket sejak gelombang kestabilan 2 (belum uji live) |
 | `VOICE_CHANNEL_EFFECT_SEND` | BELUM | Tidak ada di enum/map |
-| `VOICE_CHANNEL_STATUS_UPDATE` | BELUM | Tidak ada di enum/map |
-| `VOICE_CHANNEL_START_TIME_UPDATE` | BELUM | Tidak ada di enum/map |
-| `VOICE_STATE_UPDATE` | PARSIAL | `DCC_OnGuildMemberVoiceUpdate` hanya channel; mute, deaf, self_mute, self_deaf, stream, video, suppress, request_to_speak tidak disimpan dan tidak diteruskan |
+| `VOICE_CHANNEL_STATUS_UPDATE` | BELUM | Ada di map WebSocket, tanpa handler; REST set status (`DCC_SetVoiceChannelStatus`) sudah ADA |
+| `VOICE_CHANNEL_START_TIME_UPDATE` | BELUM | Ada di map WebSocket, tanpa handler |
+| `VOICE_STATE_UPDATE` | ADA | `DCC_OnVoiceStateUpdate` field penuh (mute/deaf/self_mute/self_deaf/stream/video/suppress/request_to_speak_timestamp/session_id, snowflake selalu asli) di samping forward lama channel-saja |
 | `VOICE_SERVER_UPDATE` | BELUM | Ada di enum, tidak ada di map dan tanpa handler; voice transport belum ada |
-| `WEBHOOKS_UPDATE` | BELUM | Ada di enum dan map, tanpa handler |
+| `WEBHOOKS_UPDATE` | ADA | `DCC_OnWebhooksUpdate` (guild/channel) |
 
 ## Tabel gateway send event
 
@@ -569,28 +573,28 @@ Total 21 intent: semua termasuk default ALL_INTENTS 53608447, konstanta bernama 
 
 Bagian ini menjelaskan kenapa banyak baris berstatus PARSIAL, dan apa yang harus ikut dibangun agar setara discord.js, bukan sekadar menambah endpoint:
 
-- **Objek guild**: hanya id, name, owner_id yang disimpan. Icon, splash, banner, description, features, verification/mfa level, afk/system/rules channel, member/presence count, premium tier/count, locale, nsfw level, dan field lain tidak terekspos.
-- **Objek channel**: hanya id, type, guild, name, topic, position, nsfw, parent. Permission overwrites, bitrate, user_limit, rate_limit_per_user, last_message_id, rtc_region, video_quality_mode, thread metadata, forum tags, default reaction/sort/layout, flags, dan applied tags tidak terekspos.
-- **Objek message**: hanya id, author, channel, content, tts, mention_everyone, user mentions, role mentions. Timestamp, edited timestamp, attachments, embeds yang diterima, reactions, pinned, type, webhook_id, flags, message_reference, referenced_message, components, stickers, poll, interaction metadata, dan channel mentions tidak terekspos. Getter juga tidak ada untuk sebagian besar field itu.
-- **Objek user/member**: user hanya username, discriminator, bot, verified. Global name, avatar, banner, accent color, public flags, premium type, clan/primary guild tidak ada. Member hanya nickname, roles, presence status, voice channel; joined_at, premium_since, deaf/mute, flags, communication_disabled_until, avatar per guild tidak ada.
-- **Objek role**: name, color, hoist, position, permissions, mentionable. Icon, unicode_emoji, managed, flags, tags (bot_id, integration_id, premium_subscriber, subscription listing) tidak ada. Permissions diekspos sebagai high/low 32-bit, tanpa konstanta permission bernama.
+- **Objek guild**: cache kini menyimpan description, icon/banner/splash hash, vanity, locale, system/rules/public-updates/afk/widget channel id, verification/mfa/premium/nsfw/filter/notification level, afk_timeout, system_channel_flags, member + approximate counts, features, emoji/sticker count, dengan getter untuk sebagian; field selebihnya terbaca dari body JSON `DCC_FetchGuild`.
+- **Objek channel**: cache kini menyimpan bitrate, user_limit, rate_limit_per_user, flags, default archive/thread-rate/sort/layout, thread metadata (archived/locked/invitable), owner_id, last_message_id, member/message_count, applied_tags, parent snowflake, stage topic/privacy, dengan getter untuk sebagian. Permission overwrites, rtc_region, dan video_quality_mode belum terekspos dari cache (terbaca dari body `DCC_FetchChannel`).
+- **Objek message**: cache kini juga menyimpan type, pinned, flags, timestamp, edited_timestamp, webhook_id, referenced_message_id, jumlah attachment/embed/sticker, has_poll; getter ada untuk type/pinned/timestamp/edited/flags/jumlah attachment+embed/has_poll. Isi attachments/embeds/reactions/poll, components, interaction metadata, dan channel mentions tetap hanya via body JSON `DCC_FetchMessage`.
+- **Objek user/member**: user kini juga global_name, avatar, banner, locale, accent_color, flags, public_flags, premium_type dengan getter; clan/primary guild belum. Member dari cache tetap nickname/roles/presence/voice; field member penuh (joined_at, premium_since, deaf/mute, flags, communication_disabled_until, avatar per guild) terbaca dari body JSON fetch member dan bisa diubah lewat `DCC_ModifyGuildMember`/`DCC_ModifyCurrentGuildMember`.
+- **Objek role**: kini juga icon, unicode_emoji, managed, flags, tags (JSON ringkas) dengan getter. Permissions diekspos sebagai high/low 32-bit plus konstanta `DCC_PERMISSION_*_LO/_HI` dan helper `DCC_PermissionHas`/`HasAny`/`PermissionsToString`/`FromString`.
 - **Embed**: title, description, url, timestamp, color, footer, thumbnail, image, fields. Author tidak ada; hanya satu embed per pesan; tidak ada builder untuk embed yang diterima.
 - **Application command**: hanya chat-input dengan option dasar. Choices, autocomplete, channel_types, min/max value/length, name/description localizations, context menu command, contexts, integration_types, dan default_member_permissions penuh belum ada. Deskripsi dibatasi `DCC_COMMAND_DESCRIPTION_SIZE` 32+1 di .inc, jauh di bawah batas Discord 100 karakter.
 - **Interaction**: tidak ada autocomplete response, update/deferred-update component response, followup, original response fetch/delete, resolved data penuh (member, role, channel, attachment selain file upload modal), locale/guild_locale, entitlements, dan authorizing integration owners.
 - **Komponen**: button dan select menu dasar, text input, file upload, label. Select menu default values, channel types untuk channel select, dan komponen V2 (section, text display, thumbnail, media gallery, file, separator, container) belum ada; flag `IS_COMPONENTS_V2` juga tidak bisa dikirim.
-- **Upload file**: tidak ada multipart di lapisan HTTP, jadi attachment pesan, emoji/sticker/soundboard upload, avatar/icon/banner, dan webhook file semuanya terhalang di fondasi yang sama.
-- **Audit log reason**: tidak ada parameter reason pada kick, ban selain query string, role, channel, dan operasi moderasi lain; header `X-Audit-Log-Reason` tidak pernah dikirim.
+- **Upload file**: multipart ada di lapisan HTTP dan terpakai untuk attachment pesan satu file + escape hatch generik; emoji/sticker/soundboard upload dan webhook file menunggu domainnya, avatar/banner user lewat data-URI di `DCC_ModifyCurrentUser`.
+- **Audit log reason**: parameter `audit_reason` (header `X-Audit-Log-Reason`, maks 512 tanpa karakter kontrol) tersedia pada native typed gelombang A yang mendukungnya (kick/ban/role/channel/message/member/dsb); native handle lama tidak berubah.
 - **CDN**: tidak ada URL builder untuk avatar, guild icon/splash/banner, channel icon, role icon, emoji, sticker, attachment, dsb seperti `CDNRoutes` di discord-api-types.
-- **Voice**: tidak ada voice gateway, UDP, enkripsi, Opus, atau pemutaran audio; `VOICE_SERVER_UPDATE` dan Update Voice State belum ada. Ini subsistem tersendiri setara @discordjs/voice, bukan sekadar endpoint.
+- **Voice**: tidak ada voice gateway, UDP, enkripsi, Opus, atau pemutaran audio; `VOICE_SERVER_UPDATE` belum ada handler dan Update Voice State baru API C++ tanpa native Pawn. Ini subsistem tersendiri setara @discordjs/voice, bukan sekadar endpoint.
 - **Sharding dan session limit**: satu koneksi gateway, tanpa `GET /gateway/bot`, tanpa shard id/count di Identify, tanpa max_concurrency.
 
 ## Urutan prioritas yang disarankan (usulan, bukan keputusan)
 
-1. Fondasi yang membuka banyak baris sekaligus: handler generik untuk semua dispatch yang sudah di-map, forward baru, intent default diperbarui ke 53608447 plus konstanta bernama, multipart upload, audit log reason, dan REST fetch untuk objek belum ter-cache.
-2. Perbaikan yang sudah terdeklarasi tetapi mati: `USER_UPDATE`/`DCC_OnUserUpdate`, `MESSAGE_UPDATE`, `MESSAGE_DELETE_BULK`, ban add/remove, typing start, channel pins update.
-3. Domain yang paling sering dipakai bot SA-MP/open.mp: message history, bulk delete, pin, invite, permission overwrite, timeout member, thread/forum, webhook, emoji/sticker guild, scheduled event, auto-moderation.
-4. Interaction lengkap: autocomplete, update message, followup, original response, command edit/bulk/permission, context menu command, option type mentionable/number/attachment.
-5. Domain sisanya sampai ledger 100%: audit log, template, onboarding/welcome/widget/vanity/prune, stage, soundboard, poll, monetisasi, application emoji/identities, lobby/activity, computed permissions, channel info.
+Selesai per gelombang domain A (21 Desember 2026): fondasi handler/forward, intent penuh + konstanta, multipart, audit reason, REST fetch by snowflake, dan domain message/guild/channel/member termasuk thread/stage/pin/poll/timeout/permission overwrite.
+1. Domain BELUM terbesar berikutnya: emoji/sticker/soundboard guild (20), webhook (15), auto-moderation + scheduled event (11), invite by code + target-users (9), monetisasi (8), application command edit/bulk/permission (10 BELUM).
+2. Interaction lengkap: autocomplete, update message, followup, original response, context menu command, option type mentionable/number/attachment.
+3. Dispatch BELUM (28): auto-moderation, scheduled event, entitlement/subscription, integration sisa, voice channel status/start-time, dsb mengikuti domainnya.
+4. Sisa sampai 100%: application emoji/identities, lobby/activity, gateway REST + sharding, computed permissions level channel, channel info, send-event native Pawn (op 8/31/43/4).
 
 ## Sumber
 
