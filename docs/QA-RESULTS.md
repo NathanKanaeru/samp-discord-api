@@ -564,3 +564,14 @@ Gamemode uji 8 domain (message, channel, guild, emoji, interaction, automod, use
 
 - **Gejala:** `GET /guilds/{id}/soundboard-sounds` berbentuk `{"items":[...]}` tetapi hook cache hanya menerima array root; `retry_after` 429 di-clamp 120 detik padahal bucket edit channel ±600 detik, sehingga retry prematur membakar kuota retry.
 - **Perbaikan:** hook menerima kedua bentuk; clamp retry_after dinaikkan ke 900 detik.
+
+### Catatan run live 2 (2026-12-22, HEAD cb5953b)
+
+- 8 domain tuntas dalam ±3 menit: **527 PASS / 5 FAIL / 126 SKIP**
+  (message 89/1/10, channel 85/0/21, guild 76/0/25, emoji 59/0/6,
+  interaction 48/4/10, automod 28/0/22, user 101/0/32, error 41/0/0).
+- Bug 4–7 terverifikasi live: embed edit, reaksi hapus-satu, cache role,
+  soundboard, GitHub webhook, sticker packs semuanya lulus di run ini.
+- Sisa 5 FAIL: bulk-delete verify (message) dan 4 interaction
+  (command permissions 404/405 ×3, pawn command registration) —
+  sedang ditriase.
