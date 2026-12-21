@@ -142,6 +142,9 @@ native bool:DCC_FetchApplicationCommandPermissions(const guild_id[], const comma
 native bool:DCC_EditApplicationCommandPermissions(const guild_id[], const command_id[], const permissions_json[], const callback[] = "", const format[] = "", {Float, _}:...);
 // PUT overwrites for several commands at once:
 //   "[{\"id\":\"<command snowflake>\",\"permissions\":[...]}, ...]"
+// DEPRECATED: Discord disabled the batch PUT .../commands/permissions
+// endpoint (405, verified live 2026-12-22); use per-command
+// DCC_EditApplicationCommandPermissions instead.
 native bool:DCC_BulkEditGuildCommandPermissions(const guild_id[], const permissions_json[], const callback[] = "", const format[] = "", {Float, _}:...);
 // [Bearer] Wave D1 twins of the two PUTs above, authorized
 // with the user's OAuth2 access token (scope
@@ -153,6 +156,9 @@ native bool:DCC_BulkEditGuildCommandPermissions(const guild_id[], const permissi
 // tokens (and storing them safely) is the gamemode's job. The
 // plugin does not run the OAuth2 flow.
 native bool:DCC_ModifyApplicationCommandPermissionsEx(const guild_id[], const command_id[], const permissions_json[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
+// DEPRECATED: Discord disabled the batch PUT .../commands/permissions
+// endpoint (405, verified live 2026-12-22); use per-command
+// DCC_EditApplicationCommandPermissions instead.
 native bool:DCC_ModifyGuildApplicationCommandPermissionsEx(const guild_id[], const permissions_json[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
 
 // ---- interaction initial response ----

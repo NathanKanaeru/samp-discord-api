@@ -12,8 +12,10 @@ public OnGameModeInit()
 
     new cmd_name[33] = "test";
     new cmd_desc[33] = "Test all DCC extended features";
-    DCC_CreateCommand(cmd_name, cmd_desc, "OnTestCommand");
+    // Options first: DCC_CreateCommand consumes pending options and
+    // registers immediately.
     DCC_AddCommandOption("ping", "Send a ping embed", DCC_OPTION_BOOLEAN, false);
+    DCC_CreateCommand(cmd_name, cmd_desc, "OnTestCommand");
     
     // Intents this gamemode needs: guild/channel cache, guild messages
     // (the "!test-ping" handler) and their content. The plugin reads the

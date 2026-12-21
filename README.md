@@ -380,14 +380,16 @@ A modal can hold **up to 5 components** in total.
 ```pawn
 public OnGameModeInit()
 {
-    new DCC_Command:cmd = DCC_CreateCommand("teleport",
-        "Teleport a player to coordinates", "OnTeleportCommand");
-
+    // Options first: DCC_CreateCommand consumes pending options and
+    // registers the command with Discord immediately.
     new DCC_Option:p = DCC_AddCommandOption(
         "player", "Target player", DCC_OPTION_USER, true);
     DCC_AddCommandOption("x", "X coord", DCC_OPTION_INTEGER, true);
     DCC_AddCommandOption("y", "Y coord", DCC_OPTION_INTEGER, true);
     DCC_AddCommandOption("z", "Z coord", DCC_OPTION_INTEGER, true);
+
+    new DCC_Command:cmd = DCC_CreateCommand("teleport",
+        "Teleport a player to coordinates", "OnTeleportCommand");
     return 1;
 }
 

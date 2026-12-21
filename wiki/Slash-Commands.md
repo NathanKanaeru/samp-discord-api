@@ -49,7 +49,7 @@ DCC_AddCommandOption("playerid",  "Target player ID", DCC_OPTION_INTEGER, true);
 DCC_AddCommandOption("reason",    "Reason",           DCC_OPTION_STRING,  false);
 ```
 
-Options must be added **immediately** after `DCC_CreateCommand` and before any other `DCC_CreateCommand`. They attach to the most recently created command.
+Options must be added **before** `DCC_CreateCommand`: `DCC_AddCommandOption` queues pending options and the next `DCC_CreateCommand` consumes them and registers the command with Discord immediately. Options added after `DCC_CreateCommand` would leak into the *next* command created. Add required options before optional ones (Discord rejects required-after-optional).
 
 ### Option types
 
@@ -82,9 +82,6 @@ Discord groups commands into a 2-level tree at most:
 Build it like this:
 
 ```pawn
-new DCC_Command:cmd = DCC_CreateCommand("admin",
-    "Admin commands", "OnAdminCommand", true, guild);
-
 // Group: admin player ...
 new DCC_Option:player_group = DCC_AddCommandOption(
     "player", "Player management",
@@ -98,6 +95,10 @@ new DCC_Option:kick_sub = DCC_AddCommandOption(
 // Options of the kick sub-command
 DCC_AddCommandOption("playerid", "Target ID", DCC_OPTION_INTEGER, true,  kick_sub);
 DCC_AddCommandOption("reason",   "Reason",    DCC_OPTION_STRING,  false, kick_sub);
+
+// Create last: consumes the pending options above.
+new DCC_Command:cmd = DCC_CreateCommand("admin",
+    "Admin commands", "OnAdminCommand", true, guild);
 ```
 
 Pass the parent `DCC_Option:` as the fifth argument when nesting.
