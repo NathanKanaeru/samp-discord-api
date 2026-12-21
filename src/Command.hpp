@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <json.hpp>
 
@@ -40,7 +41,9 @@ private:
 	Command_t & m_CommandParent = InvalidCommand;
 	CommandOption_t & m_OptionParent = InvalidCommandOption;
 	COMMAND_OPTION_TYPE m_Type = COMMAND_OPTION_TYPE::OPTION_INVALID;
-	std::map<std::string, CommandOption_t> m_ChildOptions;
+	// Insertion order matters: Discord rejects required options
+	// after optional ones, so options must serialize in add order.
+	std::vector<std::pair<std::string, CommandOption_t>> m_ChildOptions;
 	std::string m_Name;
 	std::string m_Description;
 	bool m_Required = true;
@@ -54,7 +57,7 @@ public:
 
 	void AddOption(std::string const & name, CommandOption_t & option)
 	{
-		m_ChildOptions.insert(std::make_pair(name, std::move(option)));
+		m_ChildOptions.emplace_back(name, std::move(option));
 	}
 
 	void SetName(std::string name)
@@ -77,7 +80,7 @@ public:
 		return m_Type;
 	}
 
-	std::map<std::string, CommandOption_t> & GetChildOptions()
+	std::vector<std::pair<std::string, CommandOption_t>> & GetChildOptions()
 	{
 		return m_ChildOptions;
 	}
@@ -112,7 +115,7 @@ public:
 
 	void AddOption(std::string const & name, CommandOption_t & option)
 	{
-		m_Options.insert(std::make_pair(name, std::move(option)));
+		m_Options.emplace_back(name, std::move(option));
 	}
 
 	std::string const& GetName()
@@ -160,7 +163,7 @@ private:
 	std::string m_Description;
 	GuildId_t m_Guild = INVALID_GUILD_ID;
 	bool m_DefaultEveryone = true;
-	std::map<std::string, CommandOption_t> m_Options;
+	std::vector<std::pair<std::string, CommandOption_t>> m_Options;
 	//std::map<RoleId_t, bool> m_Permissions;
 	std::string m_Callback;
 	bool m_Valid = false;

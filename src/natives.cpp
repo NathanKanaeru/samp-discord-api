@@ -20,6 +20,7 @@
 #include "utils.hpp"
 #include <fmt/printf.h>
 #include <unordered_map>
+#include <map>
 #include <functional>
 #include <atomic>
 #include <exception>
@@ -37,7 +38,9 @@
 
 namespace
 {
-	std::unordered_map<cell, CommandOption_t> g_PendingCommandOptions;
+	// std::map: ids increase monotonically, so iteration is add
+	// order (required options must precede optional ones).
+	std::map<cell, CommandOption_t> g_PendingCommandOptions;
 	std::unordered_map<cell, CommandOption*> g_PendingCommandOptionIndex;
 	cell g_NextCommandOptionId = 1;
 

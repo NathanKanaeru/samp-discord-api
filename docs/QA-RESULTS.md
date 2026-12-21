@@ -575,3 +575,24 @@ Gamemode uji 8 domain (message, channel, guild, emoji, interaction, automod, use
 - Sisa 5 FAIL: bulk-delete verify (message) dan 4 interaction
   (command permissions 404/405 ×3, pawn command registration) —
   sedang ditriase.
+
+### Bug 8 — opsi slash command terserialisasi alfabetis, bukan urutan tambah
+
+- **Gejala:** `DCC_CreateCommand` dengan leaf required `text` lalu optional
+  `count` ditolak Discord 400 (required sesudah optional) karena opsi
+  disimpan di `std::map` berkunci nama dan pending options di
+  `unordered_map`.
+- **Perbaikan:** opsi command/child disimpan `vector` urutan tambah;
+  pending options `std::map` berkunci id monoton (iterasi = urutan tambah).
+
+### Catatan run live 3 (2026-12-22, HEAD bee8e78)
+
+- 9 domain (extra baru): **548 PASS / 2 FAIL / 127 SKIP**.
+- Handler pencatat forward terpasang: **44/83 forward terbukti fire**
+  dengan handler menerima argumen (43 + OnReady), 642 fire total.
+- Sisa FAIL: pawn-command-registered (bug 8) dan widget.png 404
+  code 10004 (widget guild nonaktif; tes kini skip beralasan).
+- Native terpanggil modul uji: 536/574 sebelum domain extra; extra
+  menutup upload file, widget png, getter CDN, error-path legacy
+  ban/kick, welcome/onboarding/incident/member-verification invalid,
+  dan 6 lobby Ex bearer palsu.
