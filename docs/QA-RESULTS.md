@@ -532,3 +532,15 @@ Entri awal di bawah sudah terbukti sebelum matriks ini dibuat (saat menyiapkan g
 - **Gejala:** plugin gagal dimuat server QA dengan undefined symbol `WebSocket::MAX_READ_MESSAGE_BYTES`, `WebSocket::MAX_QUEUED_WRITES`, dan `CommandInteraction::kMaxDataJsonBytes` — static const yang odr-used (diambil referensinya) tetapi tidak punya definisi out-of-line, sehingga lolos link shared library tetapi gagal saat loader menyelesaikan simbol.
 - **Item terkait:** seluruh permukaan plugin (plugin tidak termuat sama sekali).
 - **Perbaikan:** definisi ketiga konstanta ditambahkan, dan link plugin ditambah `--no-undefined` agar simbol tak terdefinisi gagal di waktu build, bukan di waktu load.
+
+### Bug 3 — 388 native domain tidak pernah terdaftar ke script
+
+- **Gejala:** gamemode uji yang memakai native domain (message/guild/channel/member/emoji/webhook/interaction/automod/application) gagal load dengan 388 "Function not registered". `AmxLoad` merantai `amx_Register` per daftar native dengan syarat `AMX_ERR_NONE`; daftar domain pertama mengembalikan error 19 (native terdaftar yang tidak dipakai script), sehingga semua daftar berikutnya diam-diam dilewati. Hanya 154 native inti yang terdaftar.
+- **Item terkait:** seluruh native di luar daftar inti.
+- **Perbaikan:** semua daftar didaftarkan tanpa syarat dan kegagalan per daftar dicatat di log server. Terverifikasi live: run berikutnya 0 "Function not registered".
+
+## Catatan run QA
+
+### Run 1 — 22 Des 2026 (open.mp 1.6.7 qemu-i386, guild testing)
+
+Gamemode uji 8 domain (message, channel, guild, emoji, interaction, automod, user, error): **429 PASS / 20 FAIL / 90 SKIP** dari uji yang terekseskusi. Domain interaction hang sesudah uji builder lokal (diinvestigasi), automod terlewat akibat bug watchdog gamemode uji (bukan plugin), keduanya diulang di run berikutnya. 20 FAIL ditriase per domain; status item matriks diperbarui sesudah uji ulang, bukan dari run ini saja. Catatan lingkungan: bucket PATCH channel Discord (2 edit/10 menit) dan widget.json membuat antrean REST plugin menunggu retry 429 sampai 120 detik per percobaan — perilaku retry benar, tetapi memblokir antrean di belakangnya.
