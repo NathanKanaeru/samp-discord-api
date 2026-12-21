@@ -502,6 +502,20 @@ void CommandManager::Initialize()
 					return;
 				}
 
+				// Generic forward first, for EVERY interaction:
+				// commands created via the typed JSON natives
+				// have no cached callback, and this is how the
+				// script still receives the interaction id.
+				// forward DCC_OnInteractionCreate(DCC_Interaction:interaction, DCC_User:user, type, const command_name[]);
+				{
+					CurrentInteractionSlot slot(interaction->GetPawnId());
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error,
+						"DCC_OnInteractionCreate",
+						interaction->GetPawnId(), userid, 2,
+						command_name.c_str());
+				}
+
 				CommandId_t const command_id = CommandManager::Get()
 					->FindCommandIdByName(command_name, interaction->GetGuildID());
 				Command_t const &command =
@@ -564,6 +578,15 @@ void CommandManager::Initialize()
 					return;
 				}
 
+				{
+					CurrentInteractionSlot slot(interaction->GetPawnId());
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error,
+						"DCC_OnInteractionCreate",
+						interaction->GetPawnId(), userid, 4,
+						command_name.c_str());
+				}
+
 				// forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user, const command_name[]);
 				{
 					CurrentInteractionSlot slot(interaction->GetPawnId());
@@ -614,6 +637,15 @@ void CommandManager::Initialize()
 
 				// Buttons (2) and select menus (3-8) and modal submits
 				// all surface through the same forward, as before.
+				{
+					CurrentInteractionSlot slot(interaction->GetPawnId());
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error,
+						"DCC_OnInteractionCreate",
+						interaction->GetPawnId(), userid, type,
+						custom_id.c_str());
+				}
+
 				// forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
 				{
 					CurrentInteractionSlot slot(interaction->GetPawnId());

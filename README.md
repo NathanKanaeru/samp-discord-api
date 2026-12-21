@@ -16,18 +16,43 @@
 
 ## Project status
 
-This fork is under a stability + full-coverage upgrade. Coverage is tracked
-honestly in [docs/API-COVERAGE.md](docs/API-COVERAGE.md): every Discord API
-v10 REST endpoint, gateway event, and intent is enumerated and marked
-present / partial / missing. Current status (21 Dec 2026, after the
-wave C full-field message/channel, interaction lifetime,
-application/Bearer, and voice dispatch + CDN/flags wave): **99.1%** of 349
-target items (343 present, 6 partial, 0 missing; partial counts half).
-Voice audio transport is tracked outside that ledger — see
-[docs/API-COVERAGE.md](docs/API-COVERAGE.md). The goal
-is 100% — the number only moves when an item is implemented and the build is
-green. Build instructions and the verified Linux recipe live in
-[docs/BUILDING.md](docs/BUILDING.md).
+Coverage is tracked honestly in [docs/API-COVERAGE.md](docs/API-COVERAGE.md):
+every Discord API v10 REST endpoint, gateway dispatch/send/receive event,
+and intent is enumerated and marked present / partial / missing. Current
+status (21 Dec 2026, after wave D — Bearer command-permission natives,
+chunk presences, interaction data JSON, full presence, zlib-stream
+transport, build green at `828a350` — plus the closing generic
+`DCC_OnInteractionCreate` forward): **100% of the ledger** — 349 present,
+0 partial, 0 missing of 349 target items. The last partial item,
+`INTERACTION_CREATE`, closed when the generic
+`DCC_OnInteractionCreate(interaction, user, type, command_name[])` forward
+started firing for every interaction type 2/3/4/5 before the specific
+forward, so application commands created through the JSON natives without
+a cached Pawn callback now reach Pawn with their interaction id. That 100%
+is the enumerated endpoint/event/opcode/intent ledger only — not a claim
+of audio or live parity; the explicit limits below still stand. The Pawn
+surface is **574 natives / 83 forwards** (`discord-connector.inc.in`).
+
+Honest limits, stated plainly:
+
+- **Not yet tested against a live Discord bot.** Coverage status comes from
+  code reading plus a green build; `pawncc` was also unavailable in the dev
+  VM, so the Pawn examples are checked against the `.inc` signatures, not
+  compiled. See [docs/TESTING.md](docs/TESTING.md).
+- **Voice audio transport is outside the ledger and not implemented**
+  (voice gateway, UDP/RTP, Opus, transport encryption/DAVE, audio pipeline —
+  the equivalent of the separate @discordjs/voice package). Voice
+  signalling, voice-state/server/status/start-time events, and soundboard
+  requests are covered.
+- **Attachment CDN URLs are signed** (`ex`/`is`/`hm`); signatures cannot be
+  minted locally, so the CDN builder reconstructs signed URLs from values
+  Discord issued instead of creating new ones.
+- **No publish/release yet** for this coverage work — build from source
+  (below) until a release is cut.
+
+Build instructions and the verified Linux recipe live in
+[docs/BUILDING.md](docs/BUILDING.md); per-native documentation is in the
+[wiki](wiki/Home.md) (also published to the GitHub Wiki).
 
 ## Table of Contents
 
@@ -99,18 +124,53 @@ public OnGameModeInit()
 
 ## Feature Matrix
 
-- **Discord API v10** — slash commands, application interactions, components.
-- **Persistent WebSocket** — gateway connection with intents, automatic reconnect.
-- **Interactive Components** — buttons (5 styles), 5 types of select menus.
-- **Modals** — pop-up forms holding text inputs, select menus, and file uploads (up to 5 components total).
-- **Action Rows** — multi-row layouts following Discord's component limits.
-- **Slash Commands** — global or per-guild, with sub-commands and typed options (string, integer, user, channel, role, …).
-- **Rich Embeds** — title, description, fields, footer, thumbnail, image, color, timestamp.
-- **Reactions** — add, remove, listen for unicode and custom emojis.
-- **Guild Management** — channels, roles, members, nicknames, voice channels, bans.
-- **Bot Presence** — status (online / idle / DND / invisible), activity text, typing indicator.
-- **Validation & Logging** — every component is validated before POST; HTTP failures are logged at WARNING level, with body dumps so Discord's rejection reason is visible.
+574 Pawn natives and 83 forwards, grouped by domain (full signatures in
+[`discord-connector.inc.in`](discord-connector.inc.in), per-native docs in
+the [wiki](wiki/Home.md), coverage accounting in
+[docs/API-COVERAGE.md](docs/API-COVERAGE.md)):
 
+- **Gateway** — persistent WebSocket, all 21 intents (named `DCC_INTENT_*`
+  constants, default = all), resume with `resume_gateway_url`, heartbeat
+  zombie detection, shard id/count config (one shard per process,
+  `DCC_GetShardInfo`), opt-in zlib-stream transport compression
+  (`discord_gateway_compress 1`, off by default like discord.js), opt-in
+  raw gateway event forward, READY/RESUMED/RATE_LIMITED forwards.
+- **Messages & channels** — full-field send/edit (embeds, Components V2,
+  polls, stickers, allowed mentions, reply references, forum thread
+  name/tags, up to 10 multipart attachments), reactions, pins, crosspost,
+  bulk delete, message search with full filters, channel create/modify with
+  every documented field, permission overwrites, computed permissions
+  (guild + channel level), threads/forum/media, stage instances, typing.
+- **Guilds, members, roles** — guild modify/widget/welcome/onboarding/
+  templates/audit log/integrations/invites (incl. invite target-users),
+  member fetch/list/search/kick/ban/bulk-ban/prune/timeout, role CRUD +
+  positions + member counts, emoji/sticker/soundboard CRUD, auto-moderation
+  rules, scheduled events, presence cache from chunks + presence updates
+  (`DCC_OnGuildMembersChunkEx`, `DCC_GetMemberPresenceStatus/Json`).
+- **Interactions & commands** — slash/user/message commands (builder API and
+  full-JSON natives), buttons (5 styles), 5 select-menu types, modals
+  (text inputs, selects, file upload), autocomplete, deferred/update/modal
+  responses, followups and original-response fetch/edit/delete, 15-minute
+  interaction lifetime, optional auto-defer, resolved data / locale /
+  entitlements / raw `data` JSON getters, command-permission fetch and
+  Bearer-token permission edits, generic `DCC_OnInteractionCreate` forward
+  for every interaction type 2/3/4/5 (fires before the specific forward, so
+  JSON-created commands without a cached callback still reach Pawn).
+- **Application & monetisation** — application fetch/modify (incl. event
+  webhooks), application emoji, identities, role-connections metadata,
+  SKUs, entitlements, subscriptions, gateway REST (`/gateway`,
+  `/gateway/bot`), `application.flags` from READY.
+- **Webhooks, lobby, misc** — webhook CRUD + execute (incl. GitHub/Slack
+  flavours, file upload, forum threads), lobby/activity endpoints
+  (Bearer-token variants where Discord requires OAuth2), CDN URL builders,
+  permission/intent/flag constants and helpers, generic REST escape hatch
+  (`DCC_SendRestRequest`) and JSON helpers.
+- **Bot presence** — status plus full activity: type, state/details, URL,
+  emoji, timestamps, assets, party, secrets, buttons
+  (`DCC_SetBotActivityFull`, `DCC_SetBotPresenceJson`).
+- **Validation & logging** — payloads are validated before POST with a
+  precise log line; non-2xx responses are always logged with Discord's
+  error body.
 ---
 
 ## Installation
@@ -133,28 +193,57 @@ public OnGameModeInit()
 
 ## Configuration
 
-You can configure the bot via `server.cfg` **or** via environment variables. Environment variables take precedence — useful for CI / containerised setups.
+Configure the bot via `server.cfg` **or** environment variables
+(environment takes precedence — useful for CI / containers). Only the token
+is required.
 
 ### `server.cfg`
+
 ```cfg
-discord_bot_token   YOUR_BOT_TOKEN
-discord_bot_intents 131071
+plugins discord-connector
+
+discord_bot_token YOUR_BOT_TOKEN
+
+# Optional:
+# discord_bot_intents 53608447     ; default = all 21 intents (DCC_INTENT_ALL)
+# discord_shard_id 0               ; one shard per server process
+# discord_shard_count 1
+# discord_gateway_compress 1       ; opt-in zlib-stream transport (default off)
+# discord_auto_defer_commands 0    ; script owns the initial response (default on)
+# discord_raw_gateway_events 1     ; DCC_OnRawGatewayEvent for every dispatch (default off)
+# discord_expose_voice_token 1     ; pass voice token to DCC_OnVoiceServerUpdate (default off)
 ```
 
+| `server.cfg` key | Purpose | Default |
+|------------------|---------|---------|
+| `discord_bot_token` | Discord bot token | — (required) |
+| `discord_bot_intents` | Gateway intents bitmask | `53608447` (all 21, incl. privileged) |
+| `discord_shard_id` / `discord_shard_count` | Shard sent in Identify | `0` / `1` |
+| `discord_gateway_compress` | zlib-stream transport compression | off |
+| `discord_auto_defer_commands` | Auto-defer application commands | on |
+| `discord_raw_gateway_events` | Raw dispatch forward | off |
+| `discord_expose_voice_token` | Expose voice token to Pawn | off |
+
 ### Environment variables
-| Variable           | Purpose                                              |
-|--------------------|------------------------------------------------------|
-| `DCC_BOT_TOKEN`    | Discord bot token                                    |
-| `DCC_BOT_INTENTS`  | Gateway intents bitmask (defaults to all = 131071)   |
+
+| Variable | Purpose |
+|----------|---------|
+| `DCC_BOT_TOKEN` | Discord bot token (overrides `discord_bot_token`) |
+| `DCC_BOT_INTENTS` | Gateway intents bitmask (overrides `discord_bot_intents`) |
+
+> The default intents include the three privileged intents
+> (`GUILD_MEMBERS`, `GUILD_PRESENCES`, `MESSAGE_CONTENT`). Enable them in
+> the Developer Portal, or set a narrower mask — otherwise Discord closes
+> the gateway with code 4014.
 
 ### Required permissions
+
 Invite your bot with at least the following scopes / permissions:
 
 - `bot`, `applications.commands`
 - View Channels · Send Messages · Read Message History · Add Reactions
 - Use Application Commands · Create Public/Private Threads (optional)
 - Whatever else your gamemode actually needs (kick, ban, manage roles, …)
-
 ---
 
 ## Quick Start
@@ -331,7 +420,13 @@ DCC_SendChannelEmbedMessage(ch, e);
 
 ## Interaction Handling
 
-Every interactive event lands in a single forward:
+Every interaction first lands in the generic forward
+`DCC_OnInteractionCreate(interaction, user, type, command_name[])` — all
+types 2/3/4/5, before any specific forward (`command_name` carries the
+command name for types 2/4 and the `custom_id` for types 3/5), so commands
+created through the JSON natives without a cached callback are still
+delivered with their interaction id. Component and modal-submit events
+then also land in:
 
 ```pawn
 forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
@@ -464,13 +559,13 @@ DCC_SendInteractionMessage(DCC_Interaction:i, message[]="", bool:ephemeral=false
 DCC_SendInteractionEmbed  (DCC_Interaction:i, DCC_Embed:e, message[]="", bool:ephemeral=false);
 ```
 
-For the full list — channels, users, roles, guilds, embeds, emojis, reactions, slash-command builders — open `pawno/include/discord-connector.inc` after installation, or look at the [API Reference page](wiki/API-Reference.md) on the wiki.
+For the full list (574 natives, 83 forwards) — channels, users, roles, guilds, embeds, emojis, reactions, slash-command builders, and every domain in the feature matrix above — open `pawno/include/discord-connector.inc` after installation, or look at the [API Reference page](wiki/API-Reference.md) and [Extended API page](wiki/Extended-API.md) on the wiki. Coverage accounting per endpoint/event lives in [docs/API-COVERAGE.md](docs/API-COVERAGE.md).
 
 ---
 
 ## Building From Source
 
-The plugin is a 32-bit shared library. The official build path uses CMake + Conan 1.x for dependency resolution (Boost 1.79 header-only, OpenSSL 1.1.1, fmt 7.1.3).
+The plugin is a 32-bit shared library. The official build path uses CMake + Conan 1.x for dependency resolution (Boost 1.79 header-only, OpenSSL, fmt 7.1.3, zlib for gateway transport compression). The verified recipe — including `./setup-build.sh`, which installs deps into a local venv and builds — is in [docs/BUILDING.md](docs/BUILDING.md); the short version:
 
 ### Linux
 

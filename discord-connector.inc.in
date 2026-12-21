@@ -3008,3 +3008,13 @@ native bool:DCC_GetShardInfo(&shard_id, &shard_count);
 // (requested ids Discord did not find). The presence cache
 // above is already filled when this runs.
 forward DCC_OnGuildMembersChunkEx(const guild_id[], chunk_index, chunk_count, const nonce[], member_count, presence_count, not_found_count);
+
+// Fired for EVERY interaction (types 2 command, 3 component,
+// 4 autocomplete, 5 modal submit) before the type-specific
+// forward/callback. command_name holds the command name for
+// types 2/4 and the custom_id for types 3/5. This is how a
+// script receives interactions for commands created through
+// the typed JSON natives, which have no cached callback.
+// The interaction id stays valid for 15 minutes; read the raw
+// payload with DCC_GetInteractionDataJson/CommandJson.
+forward DCC_OnInteractionCreate(DCC_Interaction:interaction, DCC_User:user, type, const command_name[]);
