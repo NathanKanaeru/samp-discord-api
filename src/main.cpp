@@ -748,26 +748,31 @@ PLUGIN_EXPORT int PLUGIN_CALL AmxLoad(AMX *amx)
 	std::lock_guard<std::mutex> lock(g_InitMutex);
 	samplog::Api::Get()->RegisterAmx(amx);
 	pawn_cb::AddAmx(amx);
-	int result = amx_Register(amx, native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, message_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, guild_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, channel_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, member_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, emoji_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, webhook_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, interaction_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, automod_native_list, -1);
-	if (result == AMX_ERR_NONE)
-		result = amx_Register(amx, application_native_list, -1);
-	return result;
+	// Register every list unconditionally: amx_Register reports an
+	// error when a listed native is not used by this script, and
+	// chaining on AMX_ERR_NONE would silently skip all remaining
+	// domain lists (388 natives never registered in live QA).
+	struct NamedList { const char *name; const AMX_NATIVE_INFO *list; };
+	static const NamedList lists[] = {
+		{ "core", native_list },
+		{ "message", message_native_list },
+		{ "guild", guild_native_list },
+		{ "channel", channel_native_list },
+		{ "member", member_native_list },
+		{ "emoji", emoji_native_list },
+		{ "webhook", webhook_native_list },
+		{ "interaction", interaction_native_list },
+		{ "automod", automod_native_list },
+		{ "application", application_native_list },
+	};
+	for (const auto &entry : lists)
+	{
+		int result = amx_Register(amx, entry.list, -1);
+		if (result != AMX_ERR_NONE)
+			logprintf(" >> discord-connector: amx_Register(%s) -> %d",
+				entry.name, result);
+	}
+	return AMX_ERR_NONE;
 }
 
 PLUGIN_EXPORT int PLUGIN_CALL AmxUnload(AMX *amx)
