@@ -21,8 +21,10 @@
 #include "PawnDispatcher.hpp"
 #include "utils.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -1743,6 +1745,1243 @@ AMX_DEFINE_NATIVE_IMPL(DCC_HasMessagePoll, 2)
 		"DCC_HasMessagePoll") ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// Wave C2: full create/edit message, full guild message search and
+// the guild widget PNG fetch. These close the remaining PARSIAL rows
+// for POST/PATCH /channels/{id}/messages, GET
+// /guilds/{id}/messages/search and GET /guilds/{id}/widget.png in
+// docs/API-COVERAGE.md. The search/widget natives live here (not in
+// natives_guild.cpp) because that file was outside this wave's edit
+// scope; the coordinator may move them later -- the Pawn names and
+// signatures are the contract, not the translation unit.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+	constexpr std::size_t kMaxOptionsJson = 256 * 1024;
+	constexpr std::size_t kMaxAttachments = 10;
+	// Send flags: SUPPRESS_EMBEDS, SUPPRESS_NOTIFICATIONS,
+	// IS_VOICE_MESSAGE, IS_COMPONENTS_V2.
+	constexpr std::int64_t kSendFullFlagsMask =
+		(1 << 2) | (1 << 12) | (1 << 13) | (1 << 15);
+
+	bool FailFull(const char *native_name, std::string const &message)
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "{}: {}",
+			native_name, message);
+		return false;
+	}
+
+	// options_json: "" means {} when allow_empty. Unknown keys are
+	// rejected by the callers' whitelists so a typo cannot silently
+	// become a no-op.
+	bool ParseFullOptions(const char *native_name,
+		std::string const &text, bool allow_empty, json &out)
+	{
+		out = json::object();
+		if (text.empty())
+			return allow_empty
+				|| FailFull(native_name, "options_json must not be empty");
+		if (text.size() > kMaxOptionsJson)
+			return FailFull(native_name, "options_json is too large");
+		json parsed = utils::ParseJsonSafe(text);
+		if (parsed.is_discarded() || !parsed.is_object()
+			|| (!allow_empty && parsed.empty()))
+			return FailFull(native_name,
+				"options_json must be a JSON object");
+		out = std::move(parsed);
+		return true;
+	}
+
+	bool CheckOptionKeys(json const &options, const char *native_name,
+		std::vector<const char *> const &allowed)
+	{
+		for (auto it = options.begin(); it != options.end(); ++it)
+		{
+			bool known = false;
+			for (const char *key : allowed)
+				known = known || it.key() == key;
+			if (!known)
+				return FailFull(native_name,
+					"unknown options_json field '" + it.key() + "'");
+		}
+		return true;
+	}
+
+	bool JsonIntInRange(json const &value, std::int64_t min_value,
+		std::int64_t max_value, std::int64_t &out)
+	{
+		if (value.is_number_unsigned())
+		{
+			auto const v = value.get<std::uint64_t>();
+			if (v > static_cast<std::uint64_t>(max_value))
+				return false;
+			out = static_cast<std::int64_t>(v);
+			return out >= min_value;
+		}
+		if (!value.is_number_integer())
+			return false;
+		out = value.get<std::int64_t>();
+		return out >= min_value && out <= max_value;
+	}
+
+	// Array of snowflake strings; a bare snowflake string is also
+	// accepted and normalised to a one-element array (search filters
+	// and sticker/tag lists read naturally either way in Pawn JSON).
+	bool NormaliseSnowflakeList(json &value, std::size_t max_count,
+		const char *native_name, const char *what)
+	{
+		if (value.is_string())
+			value = json::array({value});
+		if (!value.is_array() || value.size() > max_count)
+			return FailFull(native_name, std::string(what)
+				+ " must be a snowflake string or an array of at most "
+				+ std::to_string(max_count) + " snowflake strings");
+		for (auto const &entry : value)
+		{
+			if (!entry.is_string()
+				|| !utils::IsValidSnowflake(entry.get<std::string>()))
+				return FailFull(native_name, std::string(what)
+					+ " entries must be snowflake id strings");
+		}
+		return true;
+	}
+
+	bool ValidateObjectArray(json const &value, std::size_t max_count,
+		const char *native_name, const char *what)
+	{
+		if (!value.is_array() || value.size() > max_count)
+			return FailFull(native_name, std::string(what)
+				+ " must be a JSON array of at most "
+				+ std::to_string(max_count) + " objects");
+		for (auto const &entry : value)
+		{
+			if (!entry.is_object())
+				return FailFull(native_name, std::string(what)
+					+ " entries must be objects");
+		}
+		return true;
+	}
+
+	// One attachment to send. A "keep" entry (edit only) references
+	// an existing attachment by snowflake and uploads nothing; every
+	// other entry uploads file_path as files[n].
+	struct AttachmentSpec
+	{
+		std::string file_path;
+		std::string filename;
+		std::string content_type;
+		std::string keep_id;
+		json metadata = json::object(); // description/title/...
+	};
+
+	bool ValidAttachmentFilename(std::string const &filename)
+	{
+		return !filename.empty() && filename.size() <= 255
+			&& filename.find_first_of("/\\\"") == std::string::npos
+			&& !HasControlChars(filename);
+	}
+
+	std::string BaseNameOf(std::string const &path)
+	{
+		std::size_t const slash = path.find_last_of("/\\");
+		return slash == std::string::npos ? path : path.substr(slash + 1);
+	}
+
+	// Parse the local-only "files" / "attachments" options into
+	// specs. Accepted shapes (documented in message.inc.txt):
+	//   "files": "a.txt,b.png"            (CSV of server paths;
+	//                                      paths cannot contain ',')
+	//   "files": ["a.txt", "b.png"]
+	//   "attachments": [{"file_path": "a.txt",
+	//                    "filename": "report.txt",
+	//                    "description": "alt text",
+	//                    "content_type": "text/plain"}, ...]
+	//   "attachments": [{"description": "..."}, ...]  (metadata
+	//                    only, paired in order with "files")
+	//   "attachments": [{"id": "<existing snowflake>"}, ...]
+	//                    (edit only: keep that attachment)
+	// "attachments": [] on edit removes every attachment; absent
+	// attachments/files leaves them untouched. `present` reports
+	// whether either key was given at all.
+	bool ParseAttachmentSpecs(json const &options, bool allow_keep,
+		const char *native_name, std::vector<AttachmentSpec> &specs,
+		bool &present)
+	{
+		specs.clear();
+		present = (options.count("attachments") > 0)
+			|| (options.count("files") > 0);
+		if (!present)
+			return true;
+
+		std::vector<std::string> file_paths;
+		if ((options.count("files") > 0))
+		{
+			json const &files = options.at("files");
+			if (files.is_string())
+			{
+				std::string const csv = files.get<std::string>();
+				std::size_t start = 0;
+				while (start <= csv.size() && !csv.empty())
+				{
+					std::size_t const comma = csv.find(',', start);
+					std::string entry = csv.substr(start,
+						comma == std::string::npos
+							? std::string::npos : comma - start);
+					std::size_t const first =
+						entry.find_first_not_of(" \t");
+					std::size_t const last =
+						entry.find_last_not_of(" \t");
+					entry = first == std::string::npos
+						? std::string()
+						: entry.substr(first, last - first + 1);
+					if (entry.empty())
+						return FailFull(native_name,
+							"files CSV contains an empty path");
+					file_paths.push_back(entry);
+					if (comma == std::string::npos)
+						break;
+					start = comma + 1;
+				}
+			}
+			else if (files.is_array())
+			{
+				for (auto const &entry : files)
+				{
+					if (!entry.is_string()
+						|| entry.get<std::string>().empty())
+						return FailFull(native_name,
+							"files entries must be non-empty path strings");
+					file_paths.push_back(entry.get<std::string>());
+				}
+			}
+			else
+			{
+				return FailFull(native_name,
+					"files must be a CSV string or an array of paths");
+			}
+		}
+
+		if ((options.count("attachments") > 0))
+		{
+			json const &attachments = options.at("attachments");
+			if (!ValidateObjectArray(attachments, kMaxAttachments,
+					native_name, "attachments"))
+				return false;
+			for (auto const &entry : attachments)
+			{
+				if (!CheckOptionKeys(entry, native_name,
+						{"id", "file_path", "filename", "content_type",
+							"description", "title", "duration_secs",
+							"waveform", "flags"}))
+					return false;
+				AttachmentSpec spec;
+				if ((entry.count("id") > 0))
+				{
+					if (!allow_keep || !entry.at("id").is_string()
+						|| !utils::IsValidSnowflake(
+							entry.at("id").get<std::string>()))
+						return FailFull(native_name,
+							"attachments id must be an existing "
+							"attachment snowflake (edit only); new "
+							"files are identified by file_path/files");
+					spec.keep_id = entry.at("id").get<std::string>();
+				}
+				if ((entry.count("file_path") > 0))
+				{
+					if (!entry.at("file_path").is_string())
+						return FailFull(native_name,
+							"attachments file_path must be a string");
+					spec.file_path =
+						entry.at("file_path").get<std::string>();
+				}
+				if (!spec.keep_id.empty() && !spec.file_path.empty())
+					return FailFull(native_name,
+						"an attachments entry cannot have both id "
+						"(keep) and file_path (upload)");
+				if ((entry.count("filename") > 0))
+				{
+					if (!entry.at("filename").is_string())
+						return FailFull(native_name,
+							"attachments filename must be a string");
+					spec.filename = entry.at("filename").get<std::string>();
+				}
+				if ((entry.count("content_type") > 0))
+				{
+					if (!entry.at("content_type").is_string())
+						return FailFull(native_name,
+							"attachments content_type must be a string");
+					spec.content_type =
+						entry.at("content_type").get<std::string>();
+				}
+				for (const char *key : {"description", "title",
+						"waveform"})
+				{
+					if (!(entry.count(key) > 0))
+						continue;
+					if (!entry.at(key).is_string()
+						|| entry.at(key).get<std::string>().size()
+							> 1024)
+						return FailFull(native_name,
+							std::string("attachments ") + key
+								+ " must be a string of at most 1024 "
+								"characters");
+					spec.metadata[key] = entry.at(key);
+				}
+				if ((entry.count("duration_secs") > 0))
+				{
+					json const &duration = entry.at("duration_secs");
+					if (!duration.is_number()
+						|| duration.get<double>() <= 0.0
+						|| duration.get<double>() > 3600.0)
+						return FailFull(native_name,
+							"attachments duration_secs must be a "
+							"number in (0, 3600]");
+					spec.metadata["duration_secs"] = duration;
+				}
+				if ((entry.count("flags") > 0))
+				{
+					std::int64_t flags = 0;
+					if (!JsonIntInRange(entry.at("flags"), 0,
+							(1 << 30), flags))
+						return FailFull(native_name,
+							"attachments flags must be a "
+							"non-negative integer");
+					spec.metadata["flags"] = flags;
+				}
+				specs.push_back(std::move(spec));
+			}
+		}
+
+		if (!file_paths.empty())
+		{
+			// Pair CSV/array paths with metadata-only entries in
+			// order, or build plain specs when there are none.
+			std::vector<std::size_t> placeholders;
+			for (std::size_t i = 0; i < specs.size(); ++i)
+			{
+				if (specs[i].keep_id.empty()
+					&& specs[i].file_path.empty())
+					placeholders.push_back(i);
+			}
+			if (specs.empty())
+			{
+				for (auto const &path : file_paths)
+				{
+					AttachmentSpec spec;
+					spec.file_path = path;
+					specs.push_back(std::move(spec));
+				}
+			}
+			else if (placeholders.size() == file_paths.size())
+			{
+				for (std::size_t i = 0; i < file_paths.size(); ++i)
+					specs[placeholders[i]].file_path = file_paths[i];
+			}
+			else
+			{
+				return FailFull(native_name,
+					"files and attachments disagree: give file "
+					"paths in only one of them, or one metadata-only "
+					"attachments entry per files path");
+			}
+		}
+
+		if (specs.size() > kMaxAttachments)
+			return FailFull(native_name,
+				"a message can have at most 10 attachments");
+		for (auto &spec : specs)
+		{
+			if (!spec.keep_id.empty())
+				continue;
+			if (spec.file_path.empty()
+				|| spec.file_path.size() > 1024
+				|| HasControlChars(spec.file_path))
+				return FailFull(native_name,
+					"every new attachment needs a valid file_path "
+					"(or a files CSV entry)");
+			if (spec.filename.empty())
+				spec.filename = BaseNameOf(spec.file_path);
+			if (!ValidAttachmentFilename(spec.filename))
+				return FailFull(native_name,
+					"invalid attachment filename '" + spec.filename
+						+ "'");
+			if (spec.content_type.empty())
+				spec.content_type = "application/octet-stream";
+			if (spec.content_type.size() > 128
+				|| spec.content_type.find_first_of("\"\\")
+					!= std::string::npos
+				|| HasControlChars(spec.content_type))
+				return FailFull(native_name,
+					"invalid attachment content_type");
+		}
+		return true;
+	}
+
+	bool SpecsNeedUpload(std::vector<AttachmentSpec> const &specs)
+	{
+		for (auto const &spec : specs)
+		{
+			if (spec.keep_id.empty())
+				return true;
+		}
+		return false;
+	}
+
+	// payload["attachments"] metadata: new files get their files[n]
+	// index as integer id, kept attachments their snowflake.
+	json AttachmentMetadata(std::vector<AttachmentSpec> const &specs)
+	{
+		json out = json::array();
+		int upload_index = 0;
+		for (auto const &spec : specs)
+		{
+			json entry = spec.metadata;
+			if (!spec.keep_id.empty())
+			{
+				entry["id"] = spec.keep_id;
+			}
+			else
+			{
+				entry["id"] = upload_index++;
+				entry["filename"] = spec.filename;
+			}
+			out.push_back(std::move(entry));
+		}
+		return out;
+	}
+
+	// Read every upload synchronously (main thread, bounded by the
+	// 25 MiB multipart cap Http enforces on the assembled body).
+	// False = a file could not be read; the caller reports status 0
+	// through the callback, mirroring DCC_SendMessageWithAttachment.
+	bool ReadAttachmentParts(std::vector<AttachmentSpec> const &specs,
+		const char *native_name, std::vector<Http::MultipartPart> &parts)
+	{
+		parts.clear();
+		std::size_t total = 0;
+		int upload_index = 0;
+		for (auto const &spec : specs)
+		{
+			if (!spec.keep_id.empty())
+				continue;
+			std::string data;
+			if (!ReadUploadFile(spec.file_path, data, native_name))
+				return false;
+			total += data.size();
+			if (total > kMaxUploadSize - 64 * 1024)
+			{
+				Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+					"{}: attachments total over the 25 MiB multipart "
+					"limit", native_name);
+				return false;
+			}
+			Http::MultipartPart part;
+			part.name = "files[" + std::to_string(upload_index++) + "]";
+			part.filename = spec.filename;
+			part.content_type = spec.content_type;
+			part.data = std::move(data);
+			parts.push_back(std::move(part));
+		}
+		return true;
+	}
+
+	// Shared tail for SendMessageFull / EditMessageFull: JSON when
+	// nothing uploads, multipart (payload_json + files[n]) when it
+	// does. Callback prepared before files are read so a read
+	// failure can still answer exactly once with status 0.
+	cell QueueFullMessage(AMX *amx, cell *params, const char *native_name,
+		std::string const &method, std::string const &path, json payload,
+		std::vector<AttachmentSpec> const &specs, bool attachments_present,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		if (attachments_present)
+			payload["attachments"] = AttachmentMetadata(specs);
+
+		if (!SpecsNeedUpload(specs))
+		{
+			return QueueMsgRequest(amx, params, native_name, method,
+				path, DumpJson(payload), "", cb_name, cb_format,
+				param_offset, CacheRefreshHook());
+		}
+
+		MsgRestCallback_t cb;
+		if (!PrepareMsgCallback(amx, cb_name, cb_format, params,
+				param_offset, native_name, CacheRefreshHook(), cb))
+			return 0;
+		std::vector<Http::MultipartPart> parts;
+		if (!ReadAttachmentParts(specs, native_name, parts))
+		{
+			if (cb_name.empty())
+				return 0;
+			return DispatchMsgResult(cb, 0, std::string()) ? 1 : 0;
+		}
+		Network::Get()->Http().RequestMultipart(method, path,
+			DumpJson(payload), std::move(parts),
+			MakeMsgResponseCallback(cb, method, path),
+			Http::RequestOptions());
+		return 1;
+	}
+} // namespace
+
+// native bool:DCC_SendMessageFull(const channel_id[],
+//     const content[], const options_json[] = "",
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /channels/{channel.id}/messages with the full field set:
+// embeds, components, allowed_mentions, message_reference,
+// sticker_ids, flags, tts, nonce, enforce_nonce, thread_name +
+// applied_tags (forum/media post), soundboard_sound_id (+
+// soundboard_source_guild_id), poll, shared_client_theme, and
+// multi-attachment upload via "files" CSV / "attachments" metadata
+// (see ParseAttachmentSpecs). content may also come from
+// options_json when the content argument is "".
+AMX_DEFINE_NATIVE_IMPL(DCC_SendMessageFull, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SendMessageFull", params,
+		"sssss");
+	const char *native_name = "DCC_SendMessageFull";
+	std::string const channel_id = amx_GetCppString(amx, params[1]);
+	std::string content = amx_GetCppString(amx, params[2]);
+	json options;
+	if (!ValidateSnowflake(channel_id, native_name, "channel_id")
+		|| !ParseFullOptions(native_name,
+			amx_GetCppString(amx, params[3]), true, options)
+		|| !CheckOptionKeys(options, native_name,
+			{"content", "embeds", "components", "allowed_mentions",
+				"message_reference", "sticker_ids", "flags", "tts",
+				"nonce", "enforce_nonce", "thread_name",
+				"applied_tags", "soundboard_sound_id",
+				"soundboard_source_guild_id", "poll",
+				"shared_client_theme", "files", "attachments"}))
+		return 0;
+
+	if ((options.count("content") > 0))
+	{
+		if (!options.at("content").is_string()
+			&& !options.at("content").is_null())
+		{
+			FailFull(native_name, "options content must be a string");
+			return 0;
+		}
+		std::string const option_content =
+			options.at("content").is_string()
+				? options.at("content").get<std::string>()
+				: std::string();
+		if (!content.empty() && !option_content.empty()
+			&& content != option_content)
+		{
+			FailFull(native_name,
+				"content given both as argument and in options_json");
+			return 0;
+		}
+		if (content.empty())
+			content = option_content;
+		options.erase("content");
+	}
+	if (!ValidateText(content, kMaxContentCodepoints, true,
+			native_name, "content"))
+		return 0;
+
+	std::vector<AttachmentSpec> specs;
+	bool attachments_present = false;
+	if (!ParseAttachmentSpecs(options, false, native_name, specs,
+			attachments_present))
+		return 0;
+	options.erase("files");
+	options.erase("attachments");
+
+	if ((options.count("embeds") > 0)
+		&& !ValidateObjectArray(options.at("embeds"), 10,
+			native_name, "embeds"))
+		return 0;
+	if ((options.count("components") > 0)
+		&& !ValidateObjectArray(options.at("components"), 40,
+			native_name, "components"))
+		return 0;
+	if ((options.count("allowed_mentions") > 0))
+	{
+		json allowed_mentions;
+		if (!ParseAllowedMentions(DumpJson(options.at("allowed_mentions")),
+				allowed_mentions, native_name))
+			return 0;
+	}
+	if ((options.count("message_reference") > 0))
+	{
+		json const &reference = options.at("message_reference");
+		if (!reference.is_object()
+			|| !CheckOptionKeys(reference, native_name,
+				{"message_id", "channel_id", "guild_id",
+					"fail_if_not_exists", "type"})
+			|| !(reference.count("message_id") > 0)
+			|| !reference.at("message_id").is_string()
+			|| !utils::IsValidSnowflake(
+				reference.at("message_id").get<std::string>()))
+		{
+			FailFull(native_name,
+				"message_reference needs a message_id snowflake");
+			return 0;
+		}
+		for (const char *key : {"channel_id", "guild_id"})
+		{
+			if ((reference.count(key) > 0)
+				&& (!reference.at(key).is_string()
+					|| !utils::IsValidSnowflake(
+						reference.at(key).get<std::string>())))
+			{
+				FailFull(native_name, std::string("message_reference ")
+					+ key + " must be a snowflake string");
+				return 0;
+			}
+		}
+		if ((reference.count("fail_if_not_exists") > 0)
+			&& !reference.at("fail_if_not_exists").is_boolean())
+		{
+			FailFull(native_name,
+				"message_reference fail_if_not_exists must be a bool");
+			return 0;
+		}
+		if ((reference.count("type") > 0))
+		{
+			std::int64_t type = 0;
+			if (!JsonIntInRange(reference.at("type"), 0, 1, type))
+			{
+				FailFull(native_name,
+					"message_reference type must be 0 (default) or "
+					"1 (forward)");
+				return 0;
+			}
+		}
+	}
+	if ((options.count("sticker_ids") > 0)
+		&& !NormaliseSnowflakeList(options["sticker_ids"], 3,
+			native_name, "sticker_ids"))
+		return 0;
+	std::int64_t flags = 0;
+	if ((options.count("flags") > 0)
+		&& (!JsonIntInRange(options.at("flags"), 0,
+				kSendFullFlagsMask, flags)
+			|| (flags & ~kSendFullFlagsMask) != 0))
+	{
+		FailFull(native_name,
+			"flags may only contain SUPPRESS_EMBEDS (4), "
+			"SUPPRESS_NOTIFICATIONS (4096), IS_VOICE_MESSAGE (8192) "
+			"and IS_COMPONENTS_V2 (32768)");
+		return 0;
+	}
+	if ((options.count("tts") > 0) && !options.at("tts").is_boolean())
+	{
+		FailFull(native_name, "tts must be a bool");
+		return 0;
+	}
+	if ((options.count("nonce") > 0))
+	{
+		json const &nonce = options.at("nonce");
+		bool const ok = (nonce.is_string()
+				&& !nonce.get<std::string>().empty()
+				&& nonce.get<std::string>().size() <= 25
+				&& !HasControlChars(nonce.get<std::string>()))
+			|| nonce.is_number_integer()
+			|| nonce.is_number_unsigned();
+		if (!ok)
+		{
+			FailFull(native_name,
+				"nonce must be a string of at most 25 characters or "
+				"an integer");
+			return 0;
+		}
+	}
+	if ((options.count("enforce_nonce") > 0))
+	{
+		if (!options.at("enforce_nonce").is_boolean())
+		{
+			FailFull(native_name, "enforce_nonce must be a bool");
+			return 0;
+		}
+		if (options.at("enforce_nonce").get<bool>()
+			&& !(options.count("nonce") > 0))
+		{
+			FailFull(native_name, "enforce_nonce needs a nonce");
+			return 0;
+		}
+	}
+	if ((options.count("thread_name") > 0)
+		&& !ValidateText(options.at("thread_name").is_string()
+				? options.at("thread_name").get<std::string>()
+				: std::string(),
+			100, false, native_name, "thread_name"))
+		return 0;
+	if ((options.count("applied_tags") > 0))
+	{
+		if (!(options.count("thread_name") > 0))
+		{
+			FailFull(native_name,
+				"applied_tags needs thread_name (forum/media post)");
+			return 0;
+		}
+		if (!NormaliseSnowflakeList(options["applied_tags"], 5,
+				native_name, "applied_tags"))
+			return 0;
+	}
+	for (const char *key : {"soundboard_sound_id",
+			"soundboard_source_guild_id"})
+	{
+		if ((options.count(key) > 0)
+			&& (!options.at(key).is_string()
+				|| !utils::IsValidSnowflake(
+					options.at(key).get<std::string>())))
+		{
+			FailFull(native_name,
+				std::string(key) + " must be a snowflake string");
+			return 0;
+		}
+	}
+	if ((options.count("soundboard_source_guild_id") > 0)
+		&& !(options.count("soundboard_sound_id") > 0))
+	{
+		FailFull(native_name,
+			"soundboard_source_guild_id needs soundboard_sound_id");
+		return 0;
+	}
+	if ((options.count("poll") > 0)
+		&& !options.at("poll").is_object())
+	{
+		FailFull(native_name, "poll must be an object");
+		return 0;
+	}
+	if ((options.count("shared_client_theme") > 0)
+		&& !options.at("shared_client_theme").is_object())
+	{
+		FailFull(native_name, "shared_client_theme must be an object");
+		return 0;
+	}
+	if ((flags & (1 << 13)) != 0)
+	{
+		bool voice_ready = false;
+		for (auto const &spec : specs)
+		{
+			voice_ready = voice_ready
+				|| ((spec.metadata.count("duration_secs") > 0)
+					&& (spec.metadata.count("waveform") > 0));
+		}
+		if (!voice_ready)
+		{
+			FailFull(native_name,
+				"IS_VOICE_MESSAGE needs one attachment with "
+				"duration_secs and waveform metadata");
+			return 0;
+		}
+	}
+
+	bool const has_body = !content.empty()
+		|| ((options.count("embeds") > 0)
+			&& !options.at("embeds").empty())
+		|| ((options.count("components") > 0)
+			&& !options.at("components").empty())
+		|| ((options.count("sticker_ids") > 0)
+			&& !options.at("sticker_ids").empty())
+		|| (options.count("poll") > 0)
+		|| (options.count("message_reference") > 0)
+		|| (options.count("soundboard_sound_id") > 0)
+		|| !specs.empty();
+	if (!has_body)
+	{
+		FailFull(native_name,
+			"message needs content, embeds, components, "
+			"sticker_ids, a poll, a message_reference, a "
+			"soundboard sound or an attachment");
+		return 0;
+	}
+
+	json payload = options;
+	if (!content.empty())
+		payload["content"] = content;
+	return QueueFullMessage(amx, params, native_name, "POST",
+		"/channels/" + channel_id + "/messages", std::move(payload),
+		specs, attachments_present,
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]), 6);
+}
+
+// native bool:DCC_EditMessageFull(const channel_id[],
+//     const message_id[], const options_json[],
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{channel.id}/messages/{message.id} with content
+// (string, or null to clear), embeds, components,
+// allowed_mentions, flags (SUPPRESS_EMBEDS only, per Discord) and
+// attachment replacement: "attachments" absent keeps the current
+// set, [] removes all, entries with an existing id keep that
+// attachment, entries with file_path (or a "files" CSV) upload new
+// ones -- mixed keep+upload goes multipart in one PATCH.
+AMX_DEFINE_NATIVE_IMPL(DCC_EditMessageFull, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_EditMessageFull", params,
+		"sssss");
+	const char *native_name = "DCC_EditMessageFull";
+	std::string const channel_id = amx_GetCppString(amx, params[1]);
+	std::string const message_id = amx_GetCppString(amx, params[2]);
+	json options;
+	if (!ValidateSnowflake(channel_id, native_name, "channel_id")
+		|| !ValidateSnowflake(message_id, native_name, "message_id")
+		|| !ParseFullOptions(native_name,
+			amx_GetCppString(amx, params[3]), false, options)
+		|| !CheckOptionKeys(options, native_name,
+			{"content", "embeds", "components", "allowed_mentions",
+				"flags", "files", "attachments"}))
+		return 0;
+
+	if ((options.count("content") > 0)
+		&& !options.at("content").is_null()
+		&& (!options.at("content").is_string()
+			|| !ValidateText(
+				options.at("content").get<std::string>(),
+				kMaxContentCodepoints, true, native_name, "content")))
+		return 0;
+	if ((options.count("embeds") > 0)
+		&& !options.at("embeds").is_null()
+		&& !ValidateObjectArray(options.at("embeds"), 10,
+			native_name, "embeds"))
+		return 0;
+	if ((options.count("components") > 0)
+		&& !options.at("components").is_null()
+		&& !ValidateObjectArray(options.at("components"), 40,
+			native_name, "components"))
+		return 0;
+	if ((options.count("allowed_mentions") > 0))
+	{
+		json allowed_mentions;
+		if (!ParseAllowedMentions(DumpJson(options.at("allowed_mentions")),
+				allowed_mentions, native_name))
+			return 0;
+	}
+	if ((options.count("flags") > 0))
+	{
+		std::int64_t flags = 0;
+		if (!JsonIntInRange(options.at("flags"), 0, kEditFlagsMask,
+				flags)
+			|| (flags & ~kEditFlagsMask) != 0)
+		{
+			FailFull(native_name,
+				"edit flags may only contain SUPPRESS_EMBEDS (4) "
+				"or 0");
+			return 0;
+		}
+	}
+
+	std::vector<AttachmentSpec> specs;
+	bool attachments_present = false;
+	if (!ParseAttachmentSpecs(options, true, native_name, specs,
+			attachments_present))
+		return 0;
+	options.erase("files");
+	options.erase("attachments");
+	if (options.empty() && !attachments_present)
+	{
+		FailFull(native_name, "nothing to edit");
+		return 0;
+	}
+
+	return QueueFullMessage(amx, params, native_name, "PATCH",
+		MessagePath(channel_id, message_id), options, specs,
+		attachments_present, amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]), 6);
+}
+
+namespace
+{
+	// String-list search filter: a bare string or an array of
+	// strings, each entry checked by `valid`. Appends one repeated
+	// query parameter per entry (Discord's array form).
+	bool AppendStringListQuery(json const &options, const char *key,
+		std::size_t max_count, std::size_t max_length,
+		std::vector<std::string> const &allowed,
+		bool allow_negation, const char *native_name,
+		std::string &query, bool &any_filter)
+	{
+		if (!(options.count(key) > 0))
+			return true;
+		json value = options.at(key);
+		if (value.is_string())
+			value = json::array({value});
+		if (!value.is_array() || value.empty()
+			|| value.size() > max_count)
+			return FailFull(native_name, std::string(key)
+				+ " must be a string or an array of at most "
+				+ std::to_string(max_count) + " strings");
+		for (auto const &entry : value)
+		{
+			if (!entry.is_string())
+				return FailFull(native_name,
+					std::string(key) + " entries must be strings");
+			std::string const text = entry.get<std::string>();
+			if (text.empty() || text.size() > max_length
+				|| HasControlChars(text))
+				return FailFull(native_name, std::string(key)
+					+ " entries must be 1-"
+					+ std::to_string(max_length)
+					+ " characters without control characters");
+			if (!allowed.empty())
+			{
+				std::string const bare =
+					allow_negation && text.front() == '-'
+						? text.substr(1) : text;
+				if (std::find(allowed.begin(), allowed.end(), bare)
+					== allowed.end())
+					return FailFull(native_name, std::string(key)
+						+ " entry '" + text + "' is not supported");
+			}
+			query += query.empty() ? "?" : "&";
+			query += key;
+			query += "=";
+			query += utils::UrlEncodeQueryValue(text);
+			any_filter = true;
+		}
+		return true;
+	}
+
+	bool AppendSnowflakeListQuery(json &options, const char *key,
+		const char *native_name, std::string &query, bool &any_filter)
+	{
+		if (!(options.count(key) > 0))
+			return true;
+		if (!NormaliseSnowflakeList(options[key], 100, native_name,
+				key)
+			|| options.at(key).empty())
+		{
+			if ((options.count(key) > 0) && options.at(key).is_array()
+				&& options.at(key).empty())
+				FailFull(native_name,
+					std::string(key) + " must not be empty");
+			return false;
+		}
+		for (auto const &entry : options.at(key))
+		{
+			query += query.empty() ? "?" : "&";
+			query += key;
+			query += "=";
+			query += entry.get<std::string>();
+			any_filter = true;
+		}
+		return true;
+	}
+} // namespace
+
+// native bool:DCC_SearchGuildMessagesEx(const guild_id[],
+//     const options_json[], const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/messages/search with the full filter set.
+// options_json keys (all optional, at least one filter required):
+// content, author_id, channel_id, mentions (snowflake or array,
+// max 100 each), mention_everyone, has (link/embed/file/image/
+// video/sound/sticker/poll/snapshot, '-' negates), embed_type
+// (image/video/gif/sound/article), link_hostname, embed_provider,
+// attachment_filename, attachment_extension (string or array),
+// author_type (user/bot/webhook, '-' negates), pinned,
+// include_nsfw, min_id, max_id, sort_by (timestamp/relevance),
+// sort_order (asc/desc), offset (0-9975), limit (1-25), slop
+// (0-100). This is the full-filter sibling of the subset
+// DCC_SearchGuildMessages in natives_guild.cpp; both names stay.
+AMX_DEFINE_NATIVE_IMPL(DCC_SearchGuildMessagesEx, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SearchGuildMessagesEx", params,
+		"ssss");
+	const char *native_name = "DCC_SearchGuildMessagesEx";
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	json options;
+	if (!ValidateSnowflake(guild_id, native_name, "guild_id")
+		|| !ParseFullOptions(native_name,
+			amx_GetCppString(amx, params[2]), false, options)
+		|| !CheckOptionKeys(options, native_name,
+			{"content", "author_id", "channel_id", "mentions",
+				"mention_everyone", "has", "embed_type",
+				"link_hostname", "embed_provider",
+				"attachment_filename", "attachment_extension",
+				"author_type", "pinned", "include_nsfw", "min_id",
+				"max_id", "sort_by", "sort_order", "offset", "limit",
+				"slop"}))
+		return 0;
+
+	std::string query;
+	bool any_filter = false;
+	auto add_param = [&](const char *key, std::string const &value) {
+		query += query.empty() ? "?" : "&";
+		query += key;
+		query += "=";
+		query += utils::UrlEncodeQueryValue(value);
+	};
+
+	if ((options.count("content") > 0))
+	{
+		if (!options.at("content").is_string()
+			|| !ValidateText(
+				options.at("content").get<std::string>(), 1024,
+				false, native_name, "content"))
+			return 0;
+		add_param("content", options.at("content").get<std::string>());
+		any_filter = true;
+	}
+	if (!AppendSnowflakeListQuery(options, "author_id", native_name,
+			query, any_filter)
+		|| !AppendSnowflakeListQuery(options, "channel_id",
+			native_name, query, any_filter)
+		|| !AppendSnowflakeListQuery(options, "mentions", native_name,
+			query, any_filter))
+		return 0;
+	for (const char *key : {"mention_everyone", "pinned",
+			"include_nsfw"})
+	{
+		if (!(options.count(key) > 0))
+			continue;
+		if (!options.at(key).is_boolean())
+		{
+			FailFull(native_name,
+				std::string(key) + " must be a bool");
+			return 0;
+		}
+		add_param(key, options.at(key).get<bool>() ? "true" : "false");
+		if (std::string(key) != "include_nsfw")
+			any_filter = true;
+	}
+	if (!AppendStringListQuery(options, "has", 20, 32,
+			{"link", "embed", "file", "image", "video", "sound",
+				"sticker", "poll", "snapshot"},
+			true, native_name, query, any_filter)
+		|| !AppendStringListQuery(options, "embed_type", 20, 32,
+			{"image", "video", "gif", "sound", "article"}, true,
+			native_name, query, any_filter)
+		|| !AppendStringListQuery(options, "author_type", 20, 32,
+			{"user", "bot", "webhook"}, true, native_name, query,
+			any_filter)
+		|| !AppendStringListQuery(options, "link_hostname", 100, 255,
+			{}, false, native_name, query, any_filter)
+		|| !AppendStringListQuery(options, "embed_provider", 100, 256,
+			{}, false, native_name, query, any_filter)
+		|| !AppendStringListQuery(options, "attachment_filename", 100,
+			1024, {}, false, native_name, query, any_filter)
+		|| !AppendStringListQuery(options, "attachment_extension",
+			100, 32, {}, false, native_name, query, any_filter))
+		return 0;
+	for (const char *key : {"min_id", "max_id"})
+	{
+		if (!(options.count(key) > 0))
+			continue;
+		if (!options.at(key).is_string()
+			|| !utils::IsValidSnowflake(
+				options.at(key).get<std::string>()))
+		{
+			FailFull(native_name,
+				std::string(key) + " must be a snowflake string");
+			return 0;
+		}
+		add_param(key, options.at(key).get<std::string>());
+		any_filter = true;
+	}
+	if ((options.count("sort_by") > 0))
+	{
+		std::string const sort_by = options.at("sort_by").is_string()
+			? options.at("sort_by").get<std::string>() : std::string();
+		if (sort_by != "timestamp" && sort_by != "relevance")
+		{
+			FailFull(native_name,
+				"sort_by must be \"timestamp\" or \"relevance\"");
+			return 0;
+		}
+		add_param("sort_by", sort_by);
+	}
+	if ((options.count("sort_order") > 0))
+	{
+		std::string const sort_order =
+			options.at("sort_order").is_string()
+				? options.at("sort_order").get<std::string>()
+				: std::string();
+		if (sort_order != "asc" && sort_order != "desc")
+		{
+			FailFull(native_name,
+				"sort_order must be \"asc\" or \"desc\"");
+			return 0;
+		}
+		add_param("sort_order", sort_order);
+	}
+	std::int64_t limit = 25;
+	std::int64_t offset = 0;
+	std::int64_t slop = -1;
+	if (((options.count("limit") > 0)
+			&& !JsonIntInRange(options.at("limit"), 1, 25, limit))
+		|| ((options.count("offset") > 0)
+			&& !JsonIntInRange(options.at("offset"), 0, 9975, offset))
+		|| ((options.count("slop") > 0)
+			&& !JsonIntInRange(options.at("slop"), 0, 100, slop)))
+	{
+		FailFull(native_name,
+			"limit must be 1-25, offset 0-9975, slop 0-100");
+		return 0;
+	}
+	if (!any_filter)
+	{
+		FailFull(native_name,
+			"give at least one search filter (content, author_id, "
+			"channel_id, mentions, has, ...)");
+		return 0;
+	}
+	add_param("limit", std::to_string(limit));
+	if (offset != 0)
+		add_param("offset", std::to_string(offset));
+	if (slop != -1)
+		add_param("slop", std::to_string(slop));
+
+	return QueueMsgRequest(amx, params, native_name, "GET",
+		"/guilds/" + guild_id + "/messages/search" + query, "", "",
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]), 5);
+}
+
+// native bool:DCC_FetchGuildWidgetPng(const guild_id[],
+//     const style[], const file_path[], const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/widget.png (style "", shield, banner1-4),
+// saved as binary to file_path on the server disk. The Http body
+// is binary-safe end to end (Beast dynamic_body ->
+// buffers_to_string into std::string, 8 MiB parser cap); this
+// native deliberately bypasses MakeMsgResponseCallback, which
+// truncates bodies at the first NUL for Pawn strings. The file is
+// written on the main thread (temp file + rename in the same
+// directory) before the callback runs. Callback body on success
+// is {"file_path":"...","bytes":N}; on a Discord error it is the
+// raw error JSON; status 0 means the PNG was not written (network
+// failure, non-PNG body, or local write error).
+AMX_DEFINE_NATIVE_IMPL(DCC_FetchGuildWidgetPng, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_FetchGuildWidgetPng", params,
+		"sssss");
+	const char *native_name = "DCC_FetchGuildWidgetPng";
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	std::string const style = amx_GetCppString(amx, params[2]);
+	std::string const file_path = amx_GetCppString(amx, params[3]);
+	std::string const cb_name = amx_GetCppString(amx, params[4]);
+	std::string const cb_format = amx_GetCppString(amx, params[5]);
+	if (!ValidateSnowflake(guild_id, native_name, "guild_id"))
+		return 0;
+	if (!style.empty() && style != "shield" && style != "banner1"
+		&& style != "banner2" && style != "banner3"
+		&& style != "banner4")
+	{
+		FailFull(native_name,
+			"style must be \"\", shield, banner1, banner2, banner3 "
+			"or banner4");
+		return 0;
+	}
+	if (file_path.empty() || file_path.size() > 1024
+		|| HasControlChars(file_path))
+	{
+		FailFull(native_name, "invalid file_path");
+		return 0;
+	}
+
+	MsgRestCallback_t cb;
+	if (!PrepareMsgCallback(amx, cb_name, cb_format, params, 6,
+			native_name, nullptr, cb))
+		return 0;
+
+	std::string path = "/guilds/" + guild_id + "/widget.png";
+	if (!style.empty())
+		path += "?style=" + style;
+	Network::Get()->Http().Request("GET", path, "",
+		[cb, file_path, path](Http::Response response) {
+			unsigned int status = response.status;
+			std::string body = std::move(response.body);
+			bool const queued = PawnDispatcher::Get()->Dispatch(
+				[cb, file_path, path, status,
+					body = std::move(body)]() mutable {
+					// Main thread: write the PNG here, never on
+					// the HTTP thread, then answer exactly once.
+					static const char kPngMagic[] = {
+						'\x89', 'P', 'N', 'G', '\r', '\n', '\x1a',
+						'\n'};
+					if (status / 100 == 2
+						&& (body.size() < sizeof(kPngMagic)
+							|| body.compare(0, sizeof(kPngMagic),
+								   kPngMagic, sizeof(kPngMagic))
+								!= 0))
+					{
+						Logger::Get()->Log(samplog_LogLevel::ERROR,
+							"DCC_FetchGuildWidgetPng: {} returned "
+							"status {} with a non-PNG body ({} bytes); "
+							"nothing written",
+							path, status, body.size());
+						status = 0;
+						body = "{\"message\":\"response was not a "
+							"PNG\"}";
+					}
+					if (status / 100 == 2)
+					{
+						std::string const temp_path =
+							file_path + ".tmp";
+						bool written = false;
+						{
+							std::ofstream out(temp_path,
+								std::ios::binary | std::ios::trunc);
+							if (out)
+							{
+								out.write(body.data(),
+									static_cast<std::streamsize>(
+										body.size()));
+								out.close();
+								written = static_cast<bool>(out);
+							}
+						}
+						if (written
+							&& std::rename(temp_path.c_str(),
+								   file_path.c_str())
+								!= 0)
+							written = false;
+						if (!written)
+						{
+							std::remove(temp_path.c_str());
+							Logger::Get()->Log(
+								samplog_LogLevel::ERROR,
+								"DCC_FetchGuildWidgetPng: cannot "
+								"write '{}'",
+								file_path);
+							status = 0;
+							body = "{\"message\":\"cannot write "
+								"file_path\"}";
+						}
+						else
+						{
+							json const summary = {
+								{"file_path", file_path},
+								{"bytes",
+									static_cast<std::uint64_t>(
+										body.size())},
+							};
+							body = DumpJson(summary);
+						}
+					}
+					else
+					{
+						// Error body is JSON text; keep the Pawn
+						// string NUL-safe like every other body.
+						std::size_t const nul = body.find('\0');
+						if (nul != std::string::npos)
+							body.resize(nul);
+						if (status != 0)
+							Logger::Get()->Log(
+								samplog_LogLevel::ERROR,
+								"DCC_FetchGuildWidgetPng: {} failed: "
+								"status {}",
+								path, status);
+					}
+					DeliverMsgCallback(cb, status, std::move(body));
+				});
+			if (!queued)
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"DCC_FetchGuildWidgetPng: dispatcher queue "
+					"full/stopped, result dropped");
+		},
+		Http::RequestOptions());
+	return 1;
+}
+
 // Null-terminated table for the coordinator to merge into main.cpp's
 // native_list (see natives_message.hpp).
 const AMX_NATIVE_INFO message_native_list[] =
@@ -1775,5 +3014,9 @@ const AMX_NATIVE_INFO message_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_GetMessageAttachmentCount)
 	AMX_DEFINE_NATIVE(DCC_GetMessageEmbedCount)
 	AMX_DEFINE_NATIVE(DCC_HasMessagePoll)
+	AMX_DEFINE_NATIVE(DCC_SendMessageFull)
+	AMX_DEFINE_NATIVE(DCC_EditMessageFull)
+	AMX_DEFINE_NATIVE(DCC_SearchGuildMessagesEx)
+	AMX_DEFINE_NATIVE(DCC_FetchGuildWidgetPng)
 	{nullptr, nullptr}
 };

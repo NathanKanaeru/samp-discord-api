@@ -109,6 +109,53 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetCachedInviteCount);
 	AMX_DECLARE_NATIVE(DCC_GetCachedInviteGuild);
 	AMX_DECLARE_NATIVE(DCC_GetCachedInviteChannel);
+
+	// Wave C4: remaining cached guild fields + features string
+	AMX_DECLARE_NATIVE(DCC_GetGuildSplash);
+	AMX_DECLARE_NATIVE(DCC_GetGuildDiscoverySplash);
+	AMX_DECLARE_NATIVE(DCC_GetGuildPreferredLocale);
+	AMX_DECLARE_NATIVE(DCC_GetGuildRulesChannelId);
+	AMX_DECLARE_NATIVE(DCC_GetGuildPublicUpdatesChannelId);
+	AMX_DECLARE_NATIVE(DCC_GetGuildAfkChannelId);
+	AMX_DECLARE_NATIVE(DCC_GetGuildWidgetChannelId);
+	AMX_DECLARE_NATIVE(DCC_GetGuildNsfwLevel);
+	AMX_DECLARE_NATIVE(DCC_GetGuildExplicitContentFilter);
+	AMX_DECLARE_NATIVE(DCC_GetGuildDefaultMessageNotifications);
+	AMX_DECLARE_NATIVE(DCC_GetGuildAfkTimeout);
+	AMX_DECLARE_NATIVE(DCC_GetGuildSystemChannelFlags);
+	AMX_DECLARE_NATIVE(DCC_GetGuildApproximateMemberCount);
+	AMX_DECLARE_NATIVE(DCC_GetGuildApproximatePresenceCount);
+	AMX_DECLARE_NATIVE(DCC_IsGuildWidgetEnabled);
+	AMX_DECLARE_NATIVE(DCC_IsGuildPremiumProgressBarEnabled);
+	AMX_DECLARE_NATIVE(DCC_GetGuildFeatures);
+	AMX_DECLARE_NATIVE(DCC_HasGuildFeature);
+
+	// Wave C4: CDN URL builders (synchronous, no request sent).
+	// format "" = auto (a_ hash -> gif, else png), else
+	// png/jpg/webp/gif; size 0 = none, else power of two 16..4096.
+	AMX_DECLARE_NATIVE(DCC_GetGuildIconCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetGuildSplashCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetGuildDiscoverySplashCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetGuildBannerCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedGuildIconUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedGuildSplashUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedGuildDiscoverySplashUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedGuildBannerUrl);
+	AMX_DECLARE_NATIVE(DCC_GetEmojiCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetStickerCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetApplicationIconCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetApplicationCoverCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetTeamIconCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetAttachmentCdnUrl);
+
+	// Wave C4: voice cache getters (filled by the voice dispatch
+	// handlers in Guild.cpp; the voice token is never cached).
+	AMX_DECLARE_NATIVE(DCC_GetCachedVoiceServerEndpoint);
+	AMX_DECLARE_NATIVE(DCC_GetCachedVoiceChannelStatus);
+	AMX_DECLARE_NATIVE(DCC_GetCachedVoiceChannelStartTime);
+	AMX_DECLARE_NATIVE(DCC_GetCachedVoiceChannelId);
+	AMX_DECLARE_NATIVE(DCC_GetCachedVoiceStateFlags);
+	AMX_DECLARE_NATIVE(DCC_GetCachedVoiceRequestToSpeak);
 }
 
 // NULL-terminated registration list for the natives above.

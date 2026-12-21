@@ -2196,6 +2196,501 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetStageInstancePrivacyLevel, 2)
 		(*channel)->GetStagePrivacyLevel());
 }
 
+// ---------------------------------------------------------------------------
+// Wave C2: full create guild channel, full PATCH channel (incl.
+// rtc_region / video_quality_mode / permission_overwrites array)
+// and computed channel permissions. Closes the PARSIAL/BELUM rows
+// for POST /guilds/{id}/channels, PATCH /channels/{id} and GET
+// /channels/{id}/permissions/{member,role}/{id}.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+	constexpr std::size_t kMaxChannelOptionsJson = 256 * 1024;
+
+	bool FailChannelEx(const char *native_name,
+		std::string const &message)
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR, "{}: {}",
+			native_name, message);
+		return false;
+	}
+
+	bool ParseChannelOptions(const char *native_name,
+		std::string const &text, json &out)
+	{
+		out = json::object();
+		if (text.empty() || text.size() > kMaxChannelOptionsJson)
+			return FailChannelEx(native_name,
+				"options_json must be a non-empty JSON object");
+		json parsed = utils::ParseJsonSafe(text);
+		if (parsed.is_discarded() || !parsed.is_object()
+			|| parsed.empty())
+			return FailChannelEx(native_name,
+				"options_json must be a non-empty JSON object");
+		out = std::move(parsed);
+		return true;
+	}
+
+	bool CheckChannelOptionKeys(json const &options,
+		const char *native_name,
+		std::vector<const char *> const &allowed)
+	{
+		for (auto it = options.begin(); it != options.end(); ++it)
+		{
+			bool known = false;
+			for (const char *key : allowed)
+				known = known || it.key() == key;
+			if (!known)
+				return FailChannelEx(native_name,
+					"unknown options_json field '" + it.key() + "'");
+		}
+		return true;
+	}
+
+	bool ChannelJsonInt(json const &value, long long min_value,
+		long long max_value)
+	{
+		if (value.is_number_unsigned())
+			return value.get<std::uint64_t>()
+				<= static_cast<std::uint64_t>(max_value);
+		return value.is_number_integer()
+			&& value.get<long long>() >= min_value
+			&& value.get<long long>() <= max_value;
+	}
+
+	// Validate one options field when present. Kinds: "string"
+	// (1..max_len), "nullable_string" (null or 0..max_len),
+	// "snowflake", "nullable_snowflake", "bool", "int" (range).
+	bool CheckChannelField(json const &options, const char *key,
+		const char *kind, long long min_value, long long max_value,
+		const char *native_name)
+	{
+		if (!(options.count(key) > 0))
+			return true;
+		json const &value = options.at(key);
+		std::string const kind_str = kind;
+		bool ok = false;
+		if (kind_str == "string")
+			ok = value.is_string()
+				&& value.get<std::string>().size()
+					>= static_cast<std::size_t>(min_value)
+				&& value.get<std::string>().size()
+					<= static_cast<std::size_t>(max_value)
+				&& !HasControlChars(value.get<std::string>());
+		else if (kind_str == "nullable_string")
+			ok = value.is_null()
+				|| (value.is_string()
+					&& value.get<std::string>().size()
+						<= static_cast<std::size_t>(max_value));
+		else if (kind_str == "snowflake")
+			ok = value.is_string()
+				&& utils::IsValidSnowflake(value.get<std::string>());
+		else if (kind_str == "nullable_snowflake")
+			ok = value.is_null()
+				|| (value.is_string()
+					&& utils::IsValidSnowflake(
+						value.get<std::string>()));
+		else if (kind_str == "bool")
+			ok = value.is_boolean();
+		else if (kind_str == "int")
+			ok = ChannelJsonInt(value, min_value, max_value);
+		else if (kind_str == "nullable_int")
+			ok = value.is_null()
+				|| ChannelJsonInt(value, min_value, max_value);
+		if (!ok)
+			return FailChannelEx(native_name,
+				std::string("options_json field '") + key
+					+ "' has an invalid value");
+		return true;
+	}
+
+	bool CheckIntOneOf(json const &options, const char *key,
+		std::vector<long long> const &allowed, bool nullable,
+		const char *native_name)
+	{
+		if (!(options.count(key) > 0))
+			return true;
+		json const &value = options.at(key);
+		if (nullable && value.is_null())
+			return true;
+		if (value.is_number_integer()
+			|| value.is_number_unsigned())
+		{
+			long long const v = value.is_number_unsigned()
+				? static_cast<long long>(value.get<std::uint64_t>())
+				: value.get<long long>();
+			for (long long const candidate : allowed)
+			{
+				if (v == candidate)
+					return true;
+			}
+		}
+		return FailChannelEx(native_name,
+			std::string("options_json field '") + key
+				+ "' has an unsupported value");
+	}
+
+	// permission_overwrites: [{id, type 0|1, allow, deny}] with
+	// allow/deny as decimal bitfield strings. Null clears (PATCH).
+	bool CheckPermissionOverwrites(json const &options,
+		const char *native_name)
+	{
+		if (!(options.count("permission_overwrites") > 0))
+			return true;
+		json const &overwrites = options.at("permission_overwrites");
+		if (overwrites.is_null())
+			return true;
+		if (!overwrites.is_array() || overwrites.size() > 500)
+			return FailChannelEx(native_name,
+				"permission_overwrites must be an array of at most "
+				"500 overwrite objects (or null)");
+		for (auto const &entry : overwrites)
+		{
+			if (!entry.is_object()
+				|| !CheckChannelOptionKeys(entry, native_name,
+					{"id", "type", "allow", "deny"})
+				|| !(entry.count("id") > 0) || !(entry.count("type") > 0))
+				return FailChannelEx(native_name,
+					"permission_overwrites entries need id and type");
+			if (!CheckChannelField(entry, "id", "snowflake", 0, 0,
+					native_name)
+				|| !CheckIntOneOf(entry, "type", {0, 1}, false,
+					native_name))
+				return false;
+			for (const char *key : {"allow", "deny"})
+			{
+				if (!(entry.count(key) > 0))
+					continue;
+				std::string value = entry.at(key).is_string()
+					? entry.at(key).get<std::string>()
+					: std::string("?");
+				if (!ValidPermissionString(value, native_name, key))
+					return false;
+			}
+		}
+		return true;
+	}
+
+	// available_tags: [{name, moderated?, emoji_id?, emoji_name?}]
+	bool CheckAvailableTags(json const &options,
+		const char *native_name)
+	{
+		if (!(options.count("available_tags") > 0))
+			return true;
+		json const &tags = options.at("available_tags");
+		if (!tags.is_array() || tags.size() > 20)
+			return FailChannelEx(native_name,
+				"available_tags must be an array of at most 20 tag "
+				"objects");
+		for (auto const &entry : tags)
+		{
+			if (!entry.is_object()
+				|| !CheckChannelOptionKeys(entry, native_name,
+					{"name", "moderated", "emoji_id", "emoji_name"})
+				|| !(entry.count("name") > 0))
+				return FailChannelEx(native_name,
+					"available_tags entries need a name");
+			if (!CheckChannelField(entry, "name", "string", 1, 20,
+					native_name)
+				|| !CheckChannelField(entry, "moderated", "bool", 0,
+					0, native_name)
+				|| !CheckChannelField(entry, "emoji_id",
+					"nullable_snowflake", 0, 0, native_name)
+				|| !CheckChannelField(entry, "emoji_name",
+					"nullable_string", 0, 32, native_name))
+				return false;
+			bool const has_id = (entry.count("emoji_id") > 0)
+				&& !entry.at("emoji_id").is_null();
+			bool const has_name = (entry.count("emoji_name") > 0)
+				&& !entry.at("emoji_name").is_null();
+			if (has_id && has_name)
+				return FailChannelEx(native_name,
+					"available_tags emoji_id and emoji_name are "
+					"mutually exclusive");
+		}
+		return true;
+	}
+
+	// default_reaction_emoji: null, or {emoji_id, emoji_name} with
+	// exactly one of the two set.
+	bool CheckDefaultReactionEmoji(json const &options,
+		const char *native_name)
+	{
+		if (!(options.count("default_reaction_emoji") > 0))
+			return true;
+		json const &emoji = options.at("default_reaction_emoji");
+		if (emoji.is_null())
+			return true;
+		if (!emoji.is_object()
+			|| !CheckChannelOptionKeys(emoji, native_name,
+				{"emoji_id", "emoji_name"})
+			|| !CheckChannelField(emoji, "emoji_id",
+				"nullable_snowflake", 0, 0, native_name)
+			|| !CheckChannelField(emoji, "emoji_name",
+				"nullable_string", 0, 32, native_name))
+			return FailChannelEx(native_name,
+				"default_reaction_emoji must be null or "
+				"{emoji_id, emoji_name}");
+		bool const has_id = (emoji.count("emoji_id") > 0)
+			&& !emoji.at("emoji_id").is_null();
+		bool const has_name = (emoji.count("emoji_name") > 0)
+			&& !emoji.at("emoji_name").is_null();
+		if (has_id == has_name)
+			return FailChannelEx(native_name,
+				"default_reaction_emoji needs exactly one of "
+				"emoji_id / emoji_name");
+		return true;
+	}
+
+	// Fields shared by create and PATCH; `create` requires name and
+	// restricts type to creatable guild channel types, PATCH allows
+	// the thread fields and type conversion (0 <-> 5).
+	bool ValidateChannelOptions(json const &options, bool create,
+		const char *native_name)
+	{
+		std::vector<const char *> allowed = {
+			"name", "type", "topic", "bitrate", "user_limit",
+			"rate_limit_per_user", "position", "permission_overwrites",
+			"parent_id", "nsfw", "rtc_region", "video_quality_mode",
+			"default_auto_archive_duration", "default_reaction_emoji",
+			"available_tags", "default_sort_order",
+			"default_forum_layout", "default_thread_rate_limit_per_user",
+			"default_tag_setting", "flags"};
+		if (!create)
+		{
+			allowed.insert(allowed.end(),
+				{"archived", "locked", "invitable",
+					"auto_archive_duration", "applied_tags"});
+		}
+		if (!CheckChannelOptionKeys(options, native_name, allowed))
+			return false;
+		if (create && !(options.count("name") > 0))
+			return FailChannelEx(native_name,
+				"options_json needs a name");
+		if (!CheckChannelField(options, "name", "string", 1, 100,
+				native_name)
+			|| !CheckChannelField(options, "topic",
+				"nullable_string", 0, 4096, native_name)
+			|| !CheckChannelField(options, "bitrate", "nullable_int",
+				8000, 384000, native_name)
+			|| !CheckChannelField(options, "user_limit",
+				"nullable_int", 0, 10000, native_name)
+			|| !CheckChannelField(options, "rate_limit_per_user",
+				"int", 0, 21600, native_name)
+			|| !CheckChannelField(options, "position", "int", 0,
+				10000, native_name)
+			|| !CheckChannelField(options, "parent_id",
+				"nullable_snowflake", 0, 0, native_name)
+			|| !CheckChannelField(options, "nsfw", "bool", 0, 0,
+				native_name)
+			|| !CheckChannelField(options, "flags", "int", 0,
+				(1 << 30), native_name)
+			|| !CheckChannelField(options,
+				"default_thread_rate_limit_per_user", "int", 0, 21600,
+				native_name)
+			|| !CheckChannelField(options, "rtc_region",
+				"nullable_string", 0, 64, native_name))
+			return false;
+		if ((options.count("rtc_region") > 0)
+			&& options.at("rtc_region").is_string())
+		{
+			std::string const region =
+				options.at("rtc_region").get<std::string>();
+			bool ok = !region.empty();
+			for (char const c : region)
+			{
+				ok = ok && ((c >= 'a' && c <= 'z')
+					|| (c >= '0' && c <= '9') || c == '-');
+			}
+			if (!ok)
+				return FailChannelEx(native_name,
+					"rtc_region must be a voice region id like "
+					"\"us-east\" or null for automatic");
+		}
+		if (create)
+		{
+			if (!CheckIntOneOf(options, "type",
+					{0, 2, 4, 5, 13, 14, 15, 16}, false, native_name))
+				return false;
+		}
+		else if (!CheckIntOneOf(options, "type", {0, 5}, false,
+				native_name))
+		{
+			return false;
+		}
+		if (!CheckIntOneOf(options, "video_quality_mode", {1, 2},
+				true, native_name)
+			|| !CheckIntOneOf(options,
+				"default_auto_archive_duration",
+				{60, 1440, 4320, 10080}, true, native_name)
+			|| !CheckIntOneOf(options, "default_sort_order", {0, 1},
+				true, native_name)
+			|| !CheckIntOneOf(options, "default_forum_layout",
+				{0, 1, 2}, false, native_name)
+			|| !CheckIntOneOf(options, "default_tag_setting", {0, 1},
+				false, native_name)
+			|| !CheckPermissionOverwrites(options, native_name)
+			|| !CheckAvailableTags(options, native_name)
+			|| !CheckDefaultReactionEmoji(options, native_name))
+			return false;
+		if (!create)
+		{
+			if (!CheckChannelField(options, "archived", "bool", 0, 0,
+					native_name)
+				|| !CheckChannelField(options, "locked", "bool", 0,
+					0, native_name)
+				|| !CheckChannelField(options, "invitable", "bool",
+					0, 0, native_name)
+				|| !CheckIntOneOf(options, "auto_archive_duration",
+					{60, 1440, 4320, 10080}, false, native_name))
+				return false;
+			if ((options.count("applied_tags") > 0))
+			{
+				json const &tags = options.at("applied_tags");
+				if (!tags.is_array() || tags.size() > 5)
+					return FailChannelEx(native_name,
+						"applied_tags must be an array of at most "
+						"5 tag snowflakes");
+				for (auto const &tag : tags)
+				{
+					if (!tag.is_string()
+						|| !utils::IsValidSnowflake(
+							tag.get<std::string>()))
+						return FailChannelEx(native_name,
+							"applied_tags entries must be "
+							"snowflake strings");
+				}
+			}
+		}
+		return true;
+	}
+} // namespace
+
+// native bool:DCC_CreateGuildChannelEx(const guild_id[],
+//     const options_json[], const audit_reason[] = "",
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /guilds/{guild.id}/channels with every create field (name
+// required; type/topic/bitrate/user_limit/rate_limit_per_user/
+// position/permission_overwrites/parent_id/nsfw/rtc_region/
+// video_quality_mode/default_auto_archive_duration/
+// default_reaction_emoji/available_tags/default_sort_order/
+// default_forum_layout/default_thread_rate_limit_per_user/
+// default_tag_setting/flags). The created channel is cached
+// before the callback (DCC_GetCreatedChannel() inside it). The
+// legacy DCC_CreateGuildChannel (name+type) is unchanged.
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateGuildChannelEx, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_CreateGuildChannelEx", params,
+		"sssss");
+	std::string const guild_id = StrParam(amx, params, 1);
+	json options;
+	if (!ValidSnowflake(guild_id, "DCC_CreateGuildChannelEx",
+			"guild_id")
+		|| !ParseChannelOptions("DCC_CreateGuildChannelEx",
+			StrParam(amx, params, 2), options)
+		|| !ValidateChannelOptions(options, true,
+			"DCC_CreateGuildChannelEx"))
+		return 0;
+	RequestSpec spec;
+	spec.method = "POST";
+	spec.path = fmt::format("/guilds/{:s}/channels", guild_id);
+	spec.body = DumpBody(options, "DCC_CreateGuildChannelEx");
+	if (spec.body.empty())
+		return 0;
+	spec.audit_reason = StrParam(amx, params, 3);
+	spec.mode = CacheMode::ChannelObject;
+	return SendChannelRest(amx, params, 4, "DCC_CreateGuildChannelEx",
+		std::move(spec));
+}
+
+// native bool:DCC_ModifyChannelEx(const channel_id[],
+//     const options_json[], const audit_reason[] = "",
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{channel.id} by snowflake with every modify
+// field, including rtc_region (null = automatic),
+// video_quality_mode (1 AUTO / 2 FULL) and the
+// permission_overwrites array (null clears) in the same PATCH,
+// plus the thread fields (archived/locked/invitable/
+// auto_archive_duration/applied_tags) and forum defaults. Absent
+// fields are unchanged; explicit null clears nullable fields
+// (topic/parent_id/rtc_region/...). The updated channel is cached
+// before the callback. DCC_ModifyChannel/-Thread/-ForumChannel
+// keep their signatures.
+AMX_DEFINE_NATIVE_IMPL(DCC_ModifyChannelEx, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_ModifyChannelEx", params,
+		"sssss");
+	std::string const channel_id = StrParam(amx, params, 1);
+	json options;
+	if (!ValidSnowflake(channel_id, "DCC_ModifyChannelEx",
+			"channel_id")
+		|| !ParseChannelOptions("DCC_ModifyChannelEx",
+			StrParam(amx, params, 2), options)
+		|| !ValidateChannelOptions(options, false,
+			"DCC_ModifyChannelEx"))
+		return 0;
+	RequestSpec spec;
+	spec.method = "PATCH";
+	spec.path = fmt::format("/channels/{:s}", channel_id);
+	spec.body = DumpBody(options, "DCC_ModifyChannelEx");
+	if (spec.body.empty())
+		return 0;
+	spec.audit_reason = StrParam(amx, params, 3);
+	spec.mode = CacheMode::ChannelObject;
+	return SendChannelRest(amx, params, 4, "DCC_ModifyChannelEx",
+		std::move(spec));
+}
+
+// native bool:DCC_FetchChannelMemberPermissions(
+//     const channel_id[], const user_id[],
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{channel.id}/permissions/member/{user.id} --
+// computed permissions of a member in this channel (overwrites
+// applied). Body is Discord's JSON (permissions bitfield string).
+AMX_DEFINE_NATIVE_IMPL(DCC_FetchChannelMemberPermissions, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_FetchChannelMemberPermissions",
+		params, "ssss");
+	std::string const channel_id = StrParam(amx, params, 1);
+	std::string const user_id = StrParam(amx, params, 2);
+	if (!ValidSnowflake(channel_id,
+			"DCC_FetchChannelMemberPermissions", "channel_id")
+		|| !ValidSnowflake(user_id,
+			"DCC_FetchChannelMemberPermissions", "user_id"))
+		return 0;
+	RequestSpec spec;
+	spec.method = "GET";
+	spec.path = fmt::format("/channels/{:s}/permissions/member/{:s}",
+		channel_id, user_id);
+	return SendChannelRest(amx, params, 3,
+		"DCC_FetchChannelMemberPermissions", std::move(spec));
+}
+
+// native bool:DCC_FetchChannelRolePermissions(
+//     const channel_id[], const role_id[],
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{channel.id}/permissions/role/{role.id} --
+// computed permissions of a role in this channel.
+AMX_DEFINE_NATIVE_IMPL(DCC_FetchChannelRolePermissions, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_FetchChannelRolePermissions",
+		params, "ssss");
+	std::string const channel_id = StrParam(amx, params, 1);
+	std::string const role_id = StrParam(amx, params, 2);
+	if (!ValidSnowflake(channel_id, "DCC_FetchChannelRolePermissions",
+			"channel_id")
+		|| !ValidSnowflake(role_id, "DCC_FetchChannelRolePermissions",
+			"role_id"))
+		return 0;
+	RequestSpec spec;
+	spec.method = "GET";
+	spec.path = fmt::format("/channels/{:s}/permissions/role/{:s}",
+		channel_id, role_id);
+	return SendChannelRest(amx, params, 3,
+		"DCC_FetchChannelRolePermissions", std::move(spec));
+}
+
 // Null-terminated for amx_Register(amx, channel_native_list, -1);
 // the integrator registers this next to native_list in main.cpp.
 const AMX_NATIVE_INFO channel_native_list[] =
@@ -2243,5 +2738,9 @@ const AMX_NATIVE_INFO channel_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_GetChannelParentId)
 	AMX_DEFINE_NATIVE(DCC_GetStageInstanceTopic)
 	AMX_DEFINE_NATIVE(DCC_GetStageInstancePrivacyLevel)
+	AMX_DEFINE_NATIVE(DCC_CreateGuildChannelEx)
+	AMX_DEFINE_NATIVE(DCC_ModifyChannelEx)
+	AMX_DEFINE_NATIVE(DCC_FetchChannelMemberPermissions)
+	AMX_DEFINE_NATIVE(DCC_FetchChannelRolePermissions)
 	{ NULL, NULL }
 };

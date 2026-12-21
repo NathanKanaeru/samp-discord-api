@@ -18,8 +18,11 @@
 // CREATE_EVENTS / MANAGE_EVENTS.
 //
 // Lobby natives marked [Bearer] in the include need a user OAuth2
-// token (sdk.social_layer) and will answer 401 with a bot token;
-// this example only calls the Bot-token lobby endpoints.
+// token (sdk.social_layer): the plain forms answer 401 with a bot
+// token, the *Ex forms take the user's access token (wave C3).
+// This example only calls the Bot-token lobby endpoints; the Ex
+// forms are shown commented out with a placeholder token -- load
+// real user tokens from private storage, never hard-code them.
 
 #include <a_samp>
 #include <discord-connector>
@@ -91,6 +94,63 @@ public OnGameModeInit()
 		"[{\"id\":\"" EXAMPLE_USER_ID "\",\"flags\":1,"
 		"\"additional_name\":\"CJ\"}]",
 		3600, "OnLobbyCreated");
+
+	// [Bearer] lobby endpoints via the *Ex natives (wave C3).
+	// bearer_token is the USER's OAuth2 access token with the
+	// sdk.social_layer scope, obtained by your own OAuth2 flow;
+	// the plugin never logs it. Uncomment with a real token:
+	// DCC_CreateOrJoinLobbyEx("race-room-secret", user_token,
+	//     "{\"mode\":\"race\"}", "", -1, "OnRestDone", "s",
+	//     "create or join lobby");
+	// DCC_SendLobbyMessageEx(lobby_id, "ready!", user_token,
+	//     "", -1, "OnRestDone", "s", "lobby message");
+	// DCC_FetchLobbyMessagesEx(lobby_id, user_token, 50,
+	//     "OnRestDone", "s", "lobby messages");
+	// DCC_LinkLobbyChannelEx(lobby_id, user_token,
+	//     EXAMPLE_CHANNEL_ID, "OnRestDone", "s", "link channel");
+	// DCC_CreateLobbyInviteEx(lobby_id, user_token, "",
+	//     "OnRestDone", "s", "lobby invite");
+	// DCC_LeaveLobbyEx(lobby_id, user_token, "OnRestDone", "s",
+	//     "leave lobby");
+
+	// ---- application domain (wave C3) ----
+	// Gateway REST + the OAuth2 view of the current application.
+	DCC_FetchGateway("OnRestDone", "s", "gateway");
+	DCC_FetchGatewayBot("OnRestDone", "s", "gateway bot");
+	DCC_FetchOAuth2CurrentApplication("OnApplicationFetched");
+	// Role-connections metadata schema (linked roles): fetch,
+	// then replace it. Records: type/key/name/description.
+	DCC_FetchApplicationRoleConnectionMetadata("",
+		"OnRestDone", "s", "role metadata");
+	// DCC_UpdateApplicationRoleConnectionMetadata(
+	//     "[{\"type\":7,\"key\":\"verified\",\"name\":"
+	//     "\"Verified\",\"description\":\"Account verified\"}]",
+	//     "", "OnRestDone", "s", "role metadata set");
+	// Event webhooks: the URL must answer Discord's PING with
+	// 204 before enabling.
+	// DCC_ModifyCurrentApplicationEventWebhooks(
+	//     "https://example.com/discord/events",
+	//     DCC_EVENT_WEBHOOKS_ENABLED,
+	//     "APPLICATION_AUTHORIZED,ENTITLEMENT_CREATE",
+	//     "OnRestDone", "s", "event webhooks");
+	// Application identities: the target user must have granted
+	// application_identities.write. provider_issued_user_id is
+	// the player's id in YOUR system.
+	DCC_FetchUserApplicationIdentities(EXAMPLE_USER_ID, "",
+		"OnRestDone", "s", "user identities");
+	// DCC_UpdateApplicationIdentityProfile(EXAMPLE_USER_ID,
+	//     "player-42", "CJ",
+	//     "{\"primary\":{\"rank_name\":\"Silver\","
+	//     "\"total_wins\":120}}", "", "OnRestDone", "s",
+	//     "identity profile");
+	// DCC_FetchApplicationIdentityProfile(EXAMPLE_USER_ID,
+	//     "player-42", "", "OnRestDone", "s", "identity profile");
+	// DCC_FetchApplicationIdentitiesByExternalId("NONE",
+	//     "player-42", "", "", "OnRestDone", "s",
+	//     "identities by external id");
+	// DCC_DeleteApplicationIdentity(EXAMPLE_USER_ID, "NONE",
+	//     "player-42", "", "", "OnRestDone", "s",
+	//     "delete identity");
 	return 1;
 }
 

@@ -374,7 +374,9 @@ namespace
 		std::string method, std::string path, std::string log_path,
 		std::string body, std::string audit_reason, bool skip_auth,
 		std::string const &cb_name, std::string const &cb_format,
-		cell param_offset)
+		cell param_offset,
+		std::vector<std::pair<std::string, std::string>> headers =
+			std::vector<std::pair<std::string, std::string>>())
 	{
 		WhRestCallback_t cb;
 		if (!PrepareWhCallback(amx, cb_name, cb_format, params,
@@ -384,6 +386,7 @@ namespace
 		Http::RequestOptions options;
 		options.audit_reason = std::move(audit_reason);
 		options.skip_auth = skip_auth;
+		options.headers = std::move(headers);
 		Network::Get()->Http().Request(method, path, body,
 			MakeWhResponseCallback(cb, method, std::move(log_path)),
 			std::move(options));
@@ -1441,22 +1444,49 @@ AMX_DEFINE_NATIVE_IMPL(DCC_ExecuteWebhookWithFile, 19)
 
 namespace
 {
+	// GitHub event name for the X-GitHub-Event header ("push",
+	// "pull_request", ...). Discord's supported set is documented
+	// on the webhook resource; the shape is validated here and
+	// Discord judges unknown names.
+	bool ValidateGitHubEventName(std::string const &event_name,
+		const char *native_name)
+	{
+		bool ok = !event_name.empty() && event_name.size() <= 64;
+		for (char const c : event_name)
+		{
+			ok = ok && ((c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9') || c == '_');
+		}
+		if (!ok)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: invalid event_name '{}' (expected a GitHub "
+				"event name like \"push\" or \"pull_request\")",
+				native_name, utils::TruncateForLog(event_name, 64));
+		}
+		return ok;
+	}
+
 	// Slack-/GitHub-compatible execute: the body is the foreign
 	// payload verbatim (must be a JSON object); Discord maps it
 	// to a message. wait/thread_id are query parameters.
+	// event_name non-empty (GitHub Ex only) is sent as the
+	// X-GitHub-Event header Discord expects on GitHub deliveries.
 	cell ExecuteCompatWebhook(AMX *amx, cell *params,
 		const char *native_name, const char *suffix,
-		const char *log_path)
+		const char *log_path, std::string const &webhook_id,
+		std::string const &token, std::string const &body,
+		std::string const &event_name, bool wait,
+		std::string const &thread_id, std::string const &cb_name,
+		std::string const &cb_format, cell param_offset)
 	{
-		std::string const webhook_id = amx_GetCppString(amx, params[1]);
-		std::string const token = amx_GetCppString(amx, params[2]);
-		std::string const body = amx_GetCppString(amx, params[3]);
-		bool const wait = params[4] != 0;
-		std::string const thread_id = amx_GetCppString(amx, params[5]);
 		if (!ValidateSnowflake(webhook_id, native_name, "webhook_id")
 			|| !ValidateWebhookToken(token, native_name)
 			|| !ValidateOptionalSnowflake(thread_id, native_name,
 				"thread_id"))
+			return 0;
+		if (!event_name.empty()
+			&& !ValidateGitHubEventName(event_name, native_name))
 			return 0;
 		if (body.empty() || body.size() > 512 * 1024)
 		{
@@ -1472,12 +1502,14 @@ namespace
 				"{}: body_json must be a JSON object", native_name);
 			return 0;
 		}
+		std::vector<std::pair<std::string, std::string>> headers;
+		if (!event_name.empty())
+			headers.emplace_back("X-GitHub-Event", event_name);
 		return QueueWhRequest(amx, params, native_name, "POST",
 			ExecutePath(webhook_id, token, wait, thread_id, false,
 				suffix),
-			log_path, DumpJson(parsed), "", true,
-			amx_GetCppString(amx, params[6]),
-			amx_GetCppString(amx, params[7]), 8);
+			log_path, DumpJson(parsed), "", true, cb_name, cb_format,
+			param_offset, std::move(headers));
 	}
 } // namespace
 
@@ -1492,7 +1524,13 @@ AMX_DEFINE_NATIVE_IMPL(DCC_ExecuteSlackWebhook, 7)
 	ScopedDebugInfo dbg_info(amx, "DCC_ExecuteSlackWebhook", params,
 		"s**dsss");
 	return ExecuteCompatWebhook(amx, params, "DCC_ExecuteSlackWebhook",
-		"/slack", "/webhooks/{id}/{token}/slack");
+		"/slack", "/webhooks/{id}/{token}/slack",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]), std::string(),
+		params[4] != 0, amx_GetCppString(amx, params[5]),
+		amx_GetCppString(amx, params[6]),
+		amx_GetCppString(amx, params[7]), 8);
 }
 
 // native bool:DCC_ExecuteGitHubWebhook(const webhook_id[],
@@ -1500,17 +1538,47 @@ AMX_DEFINE_NATIVE_IMPL(DCC_ExecuteSlackWebhook, 7)
 //     const thread_id[] = "", const callback[] = "",
 //     const format[] = "", {Float, _}:...);
 // POST /webhooks/{webhook.id}/{webhook.token}/github with a
-// GitHub webhook event payload. Note: Discord expects the
-// X-GitHub-Event header on real GitHub deliveries; this native
-// sends only the JSON body, so event types that need the header
-// may be rejected/ignored by Discord.
+// GitHub webhook event payload. Note: this native sends no
+// X-GitHub-Event header, so event types that need it may be
+// rejected/ignored by Discord; prefer
+// DCC_ExecuteGitHubWebhookEx with the event name.
 AMX_DEFINE_NATIVE_IMPL(DCC_ExecuteGitHubWebhook, 7)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_ExecuteGitHubWebhook", params,
 		"s**dsss");
 	return ExecuteCompatWebhook(amx, params,
 		"DCC_ExecuteGitHubWebhook", "/github",
-		"/webhooks/{id}/{token}/github");
+		"/webhooks/{id}/{token}/github",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]), std::string(),
+		params[4] != 0, amx_GetCppString(amx, params[5]),
+		amx_GetCppString(amx, params[6]),
+		amx_GetCppString(amx, params[7]), 8);
+}
+
+// native bool:DCC_ExecuteGitHubWebhookEx(const webhook_id[],
+//     const token[], const body_json[], const event_name[],
+//     bool:wait = false, const thread_id[] = "",
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// Same GitHub-compatible execute, with event_name sent as the
+// X-GitHub-Event header exactly like a real GitHub delivery
+// ("push", "pull_request", "issues", "release", ...; Discord
+// documents the supported set).
+AMX_DEFINE_NATIVE_IMPL(DCC_ExecuteGitHubWebhookEx, 8)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_ExecuteGitHubWebhookEx",
+		params, "s**sdsss");
+	return ExecuteCompatWebhook(amx, params,
+		"DCC_ExecuteGitHubWebhookEx", "/github",
+		"/webhooks/{id}/{token}/github",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]), params[5] != 0,
+		amx_GetCppString(amx, params[6]),
+		amx_GetCppString(amx, params[7]),
+		amx_GetCppString(amx, params[8]), 9);
 }
 
 // ---------------------------------------------------------------------------
@@ -1938,6 +2006,7 @@ const AMX_NATIVE_INFO webhook_native_list[] = {
 	AMX_DEFINE_NATIVE(DCC_ExecuteWebhookWithFile)
 	AMX_DEFINE_NATIVE(DCC_ExecuteSlackWebhook)
 	AMX_DEFINE_NATIVE(DCC_ExecuteGitHubWebhook)
+	AMX_DEFINE_NATIVE(DCC_ExecuteGitHubWebhookEx)
 	AMX_DEFINE_NATIVE(DCC_GetWebhookMessage)
 	AMX_DEFINE_NATIVE(DCC_EditWebhookMessage)
 	AMX_DEFINE_NATIVE(DCC_DeleteWebhookMessage)

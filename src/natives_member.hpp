@@ -111,6 +111,32 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_PermissionHasAny);
 	AMX_DECLARE_NATIVE(DCC_PermissionsToString);
 	AMX_DECLARE_NATIVE(DCC_PermissionsFromString);
+
+	// --- wave C4: member/user cache fields + CDN URL builders -------
+	AMX_DECLARE_NATIVE(DCC_GetUserBannerColor);
+	AMX_DECLARE_NATIVE(DCC_GetGuildMemberAvatar);
+	AMX_DECLARE_NATIVE(DCC_GetGuildMemberBanner);
+	AMX_DECLARE_NATIVE(DCC_GetGuildMemberFlags);
+	AMX_DECLARE_NATIVE(DCC_GetGuildMemberJoinedAt);
+	AMX_DECLARE_NATIVE(DCC_GetGuildMemberPremiumSince);
+	AMX_DECLARE_NATIVE(DCC_GetGuildMemberCommunicationDisabledUntil);
+	AMX_DECLARE_NATIVE(DCC_IsGuildMemberMuted);
+	AMX_DECLARE_NATIVE(DCC_IsGuildMemberDeafened);
+	AMX_DECLARE_NATIVE(DCC_IsGuildMemberPending);
+	// CDN builders: format "" = auto (a_ hash -> gif, else png),
+	// else png/jpg/webp/gif; size 0 = none, else a power of two
+	// between 16 and 4096. Synchronous, no request sent.
+	AMX_DECLARE_NATIVE(DCC_GetUserAvatarCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetUserBannerCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetDefaultAvatarCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetMemberAvatarCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetMemberBannerCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetRoleIconCdnUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedUserAvatarUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedUserBannerUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedMemberAvatarUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedMemberBannerUrl);
+	AMX_DECLARE_NATIVE(DCC_GetCachedRoleIconUrl);
 }
 
 // NULL-terminated registration table for the natives above, in the

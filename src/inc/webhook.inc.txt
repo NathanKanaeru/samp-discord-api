@@ -102,10 +102,18 @@ native bool:DCC_ExecuteWebhookWithFile(const webhook_id[], const token[], const 
 // JSON payload ({"text":"...","attachments":[...]} etc.).
 native bool:DCC_ExecuteSlackWebhook(const webhook_id[], const token[], const body_json[], bool:wait = false, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
 // POST /webhooks/{id}/{token}/github with a GitHub webhook event
-// JSON payload. Note: real GitHub deliveries also carry an
-// X-GitHub-Event header, which this native does not send; event
-// types that need it may be rejected/ignored by Discord.
+// JSON payload. Note: this native sends no X-GitHub-Event
+// header, so event types that need it may be rejected/ignored
+// by Discord; prefer DCC_ExecuteGitHubWebhookEx.
 native bool:DCC_ExecuteGitHubWebhook(const webhook_id[], const token[], const body_json[], bool:wait = false, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Same GitHub-compatible execute, with event_name sent as the
+// X-GitHub-Event header exactly like a real GitHub delivery.
+// Discord's supported events include commit_comment, create,
+// delete, fork, issue_comment, issues, member, public,
+// pull_request, pull_request_review,
+// pull_request_review_comment, push, release, watch, check_run,
+// check_suite, discussion and discussion_comment.
+native bool:DCC_ExecuteGitHubWebhookEx(const webhook_id[], const token[], const body_json[], const event_name[], bool:wait = false, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
 
 // ---- webhook messages (token auth) ----
 // GET /webhooks/{id}/{token}/messages/{message_id}; only messages

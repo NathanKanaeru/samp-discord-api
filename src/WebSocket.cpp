@@ -2,6 +2,7 @@
 #include "Logger.hpp"
 #include "sdk.hpp"
 #include "utils.hpp"
+#include "SampConfigReader.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -86,6 +87,48 @@ bool ParseGatewayUrl(std::string const &url, std::string &host,
 	port = parsed_port;
 	path = parsed_path;
 	return true;
+}
+
+// Strict non-negative integer config value (digits only, no
+// sign/space/junk). False leaves dest untouched.
+bool ParseConfigNonNegativeInt(std::string const &value, int &dest)
+{
+	std::string v;
+	for (std::size_t i = 0; i < value.size(); ++i)
+	{
+		char const c = value[i];
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+			continue;
+		v.push_back(c);
+	}
+	if (v.empty() || v.size() > 9
+		|| v.find_first_not_of("0123456789") != std::string::npos)
+		return false;
+	try
+	{
+		dest = std::stoi(v);
+	}
+	catch (...)
+	{
+		return false;
+	}
+	return true;
+}
+
+// Same truthy spellings as main.cpp's ParseConfigBool.
+bool ParseConfigBoolValue(std::string const &value)
+{
+	std::string v;
+	for (std::size_t i = 0; i < value.size(); ++i)
+	{
+		char c = value[i];
+		if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+			continue;
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c - 'A' + 'a');
+		v.push_back(c);
+	}
+	return v == "1" || v == "true" || v == "yes" || v == "on";
 }
 
 } // anonymous namespace
@@ -175,6 +218,70 @@ void WebSocket::Initialize(std::string token, std::string gateway_url, int inten
 	_gatewayUrl = gateway_url;
 	_apiToken = token;
 	_intents = intents;
+
+	// Sharding (server.cfg): discord_shard_id /
+	// discord_shard_count. One process = one shard; run one
+	// server process per shard id, all with the same count.
+	// Invalid combinations fall back to unsharded [0, 1] with
+	// an error log instead of identifying with a shard Discord
+	// would close on (4010) -- but that fallback can duplicate
+	// shard 0 across processes, so fix the config.
+	{
+		std::string shard_id_str;
+		std::string shard_count_str;
+		bool const have_id = SampConfigReader::Get()->GetVar(
+			"discord_shard_id", shard_id_str);
+		bool const have_count = SampConfigReader::Get()->GetVar(
+			"discord_shard_count", shard_count_str);
+		if (have_id || have_count)
+		{
+			int shard_id = 0;
+			int shard_count = 1;
+			bool const ok = (!have_id
+					|| ParseConfigNonNegativeInt(shard_id_str, shard_id))
+				&& (!have_count
+					|| ParseConfigNonNegativeInt(shard_count_str,
+						shard_count))
+				&& shard_count >= 1 && shard_count <= 10000
+				&& shard_id < shard_count;
+			if (ok)
+			{
+				_shardId = shard_id;
+				_shardCount = shard_count;
+				Logger::Get()->Log(samplog_LogLevel::INFO,
+					"gateway shard [{}, {}] (one shard per "
+					"process)", _shardId, _shardCount);
+			}
+			else
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"invalid discord_shard_id/discord_shard_count "
+					"('{}'/'{}'): need 0 <= id < count, count "
+					"1..10000; identifying unsharded [0, 1] "
+					"instead", shard_id_str, shard_count_str);
+			}
+		}
+	}
+
+	// zlib-stream transport compression is NOT implemented:
+	// this build links no zlib (boost:zlib=False) and a
+	// hand-rolled shared-context inflater that is wrong would
+	// corrupt every dispatch after the first, which is worse
+	// than no compression. The identify therefore always
+	// sends "compress": false; warn loudly if the operator
+	// asked for it so the setting is not silently ignored.
+	{
+		std::string compress_str;
+		if (SampConfigReader::Get()->GetVar(
+				"discord_gateway_compress", compress_str)
+			&& ParseConfigBoolValue(compress_str))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"discord_gateway_compress is set but zlib-stream "
+				"compression is not implemented in this build; "
+				"connecting uncompressed");
+		}
+	}
 
 	// Queued behind any RegisterEvent posts made before Initialize(), so
 	// handlers are in place before the first payload can arrive.
@@ -1391,24 +1498,25 @@ void WebSocket::Identify()
 		{ "op", 2 },
 		{ "d",{
 			{ "token", _apiToken },
+			// Always false: zlib-stream is not implemented
+			// (see Initialize); never claim a compression
+			// the read path cannot decode.
 			{ "compress", false },
 			{ "intents", _intents },
 			{ "large_threshold", LARGE_THRESHOLD_NUMBER },
-			// Explicit single shard. This plugin has always run
-			// one connection; [0, 1] is what Discord assumes for
-			// an unsharded bot and is accepted for every bot
-			// below the 2500-guild sharding threshold. A bot at
-			// or above that threshold already cannot identify
-			// unsharded (close 4011), so this cannot regress it;
-			// real multi-shard support remains out of scope.
-			{ "shard", json::array({ 0, 1 }) },
+			// Shard from discord_shard_id/discord_shard_count,
+			// default [0, 1] (unsharded, what Discord assumes
+			// below the 2500-guild threshold). One process
+			// serves one shard; a sharded bot runs one server
+			// process per shard id with the same count.
+			{ "shard", json::array({ _shardId, _shardCount }) },
 			{ "presence", presence },
+			// Modern property names (the $-prefixed forms are
+			// the legacy user-client spelling).
 			{ "properties",{
-				{ "$os", os_name },
-				{ "$browser", "samp-discord-api" },
-				{ "$device", "samp-discord-api" },
-				{ "$referrer", "" },
-				{ "$referring_domain", "" }
+				{ "os", os_name },
+				{ "browser", "samp-discord-api" },
+				{ "device", "samp-discord-api" }
 			} }
 		} }
 	};
@@ -1488,20 +1596,78 @@ void WebSocket::EmitRawGatewayEvent(std::string const &event_name,
 
 void WebSocket::RequestGuildMembers(std::string guild_id)
 {
+	// Internal full-member sync (GuildManager): everyone, no
+	// presences, no nonce. Same wire shape as before.
+	RequestGuildMembersEx(guild_id, "", 0, false, "",
+		std::vector<std::string>());
+}
+
+bool WebSocket::RequestGuildMembersEx(std::string guild_id,
+	std::string query, int limit, bool presences,
+	std::string nonce, std::vector<std::string> user_ids)
+{
+	if (!utils::IsValidSnowflake(guild_id))
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"RequestGuildMembers: invalid guild_id '{}'; not sent",
+			guild_id);
+		return false;
+	}
+	if (limit < 0)
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"RequestGuildMembers: limit must be >= 0 (0 = all "
+			"matching), got {}; not sent", limit);
+		return false;
+	}
+	if (nonce.size() > 32)
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"RequestGuildMembers: nonce is {} bytes (Discord "
+			"max 32); not sent", nonce.size());
+		return false;
+	}
+	if (user_ids.size() > 100)
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"RequestGuildMembers: at most 100 user_ids per "
+			"request, got {}; not sent", user_ids.size());
+		return false;
+	}
+	for (std::size_t i = 0; i < user_ids.size(); ++i)
+	{
+		if (!utils::IsValidSnowflake(user_ids[i]))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"RequestGuildMembers: invalid user_id '{}'; "
+				"not sent", user_ids[i]);
+			return false;
+		}
+	}
+
+	json d = {
+		{ "guild_id", guild_id },
+		{ "presences", presences },
+	};
+	if (!user_ids.empty())
+	{
+		// Specific members: query/limit do not apply and are
+		// omitted, per the opcode's field rules.
+		d["user_ids"] = user_ids;
+	}
+	else
+	{
+		d["query"] = query;
+		d["limit"] = limit;
+	}
+	if (!nonce.empty())
+		d["nonce"] = nonce;
+
 	json payload = {
 		{ "op", 8 },
-		{ "d",{
-			{ "guild_id", guild_id },
-			{ "query", "" },
-			{ "limit", 0 }
-		} }
+		{ "d", d }
 	};
-
-	std::string data = payload.dump();
-	asio::post(_strand, [this, data = std::move(data)]() mutable
-	{
-		EnqueueWrite(WriteKind::Normal, std::move(data));
-	});
+	return QueueNormalPayload("RequestGuildMembers (op 8)", payload);
 }
 
 bool WebSocket::QueueNormalPayload(const char *what, json const &payload)
@@ -1639,27 +1805,47 @@ bool WebSocket::RequestChannelInfo(std::string guild_id,
 void WebSocket::UpdateStatus(std::string const &status,
 	std::string const &activity_name)
 {
-	json payload = {
-		{ "op", 3 },
-		{ "d", {
-			{ "since", nullptr },
-			{ "activities", json::array() },
-			{ "status", status },
-			{ "afk", false },
-		} }
-	};
-
+	// Name-only convenience form (type 0 playing); the full
+	// activity shape goes through UpdatePresence.
+	json activities = json::array();
 	if (!activity_name.empty())
 	{
-		payload.at("d").at("activities") = json::array({
+		activities = json::array({
 			{
 				{ "name", activity_name },
 				{ "type", 0 }
 			}
 		});
 	}
+	UpdatePresence(status, activities);
+}
 
-	std::string data = payload.dump();
+void WebSocket::UpdatePresence(std::string const &status,
+	json const &activities)
+{
+	json payload = {
+		{ "op", 3 },
+		{ "d", {
+			{ "since", nullptr },
+			{ "activities", activities.is_array()
+				? activities : json::array() },
+			{ "status", status },
+			{ "afk", false },
+		} }
+	};
+
+	std::string data;
+	try
+	{
+		data = payload.dump();
+	}
+	catch (json::exception const &e)
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"UpdatePresence: cannot serialize presence: {}",
+			e.what());
+		return;
+	}
 	asio::post(_strand, [this, data = std::move(data)]() mutable
 	{
 		// Remember it even while disconnected; ReplayPresence() sends it

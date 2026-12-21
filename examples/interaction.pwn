@@ -11,13 +11,17 @@
 // The natives return false immediately on invalid arguments; once
 // they return true the callback fires exactly once.
 //
-// Interaction natives must be called synchronously inside the
-// forward that delivered the interaction (command callback,
-// DCC_OnInteraction, DCC_OnAutocomplete): the pawn interaction id
-// is deleted when that forward returns. Application commands are
-// auto-deferred before their callback, so they answer through
-// DCC_EditOriginalInteractionResponse / followups, not an initial
-// response.
+// The pawn interaction id stays valid for 15 minutes after the
+// forward that delivered it (command callback, DCC_OnInteraction,
+// DCC_OnAutocomplete), so followups also work from timers and
+// REST callbacks -- pass the id through the callback format.
+// Application commands are auto-deferred before their callback
+// by default, so they answer through
+// DCC_EditOriginalInteractionResponse / followups. With
+// server.cfg "discord_auto_defer_commands 0" (or
+// DCC_SetAutoDeferCommands(false)) the callback instead owns the
+// initial response and must send it within 3 seconds, e.g. an
+// ephemeral DCC_CreateInteractionResponse type 4.
 
 #include <a_samp>
 #include <discord-connector>
@@ -146,6 +150,15 @@ public DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
 public OnCityCommand(DCC_Interaction:interaction, DCC_User:user)
 {
 	#pragma unused user
+	// Locale + resolved data ride along with the interaction.
+	new locale[16], guild_locale[16];
+	if (DCC_GetInteractionLocale(interaction, locale, guild_locale))
+		printf("interaction locale %s (guild %s)",
+			locale, guild_locale);
+	// e.g. a user option's resolved object:
+	// new resolved[1024];
+	// DCC_GetInteractionResolved(interaction, "user",
+	//     "123456789012345678", resolved, sizeof resolved);
 	new text[512], separator[128], gallery[1024], container[2048];
 	DCC_BuildTextDisplayComponent("## Cities\nPick one below.",
 		text, sizeof text);
@@ -170,12 +183,12 @@ public OnCityCommand(DCC_Interaction:interaction, DCC_User:user)
 		"OnRestDone", "s", "edit original (V2)");
 
 	// Ephemeral followup; wait=true returns the message object
-	// (with its id) so it can be edited/deleted later -- but the
-	// followup natives also need this interaction id, so chain
-	// them from here, not from the REST callback.
+	// (with its id) so it can be edited/deleted later. The
+	// interaction id is passed to the REST callback, which can
+	// keep using it (15-minute lifetime).
 	DCC_CreateInteractionFollowup(interaction,
 		"{\"content\":\"Only you can see this.\",\"flags\":64}",
-		true, "OnFollowupCreated");
+		true, "OnFollowupCreated", "d", _:interaction);
 	DCC_GetOriginalInteractionResponse(interaction,
 		"OnRestDone", "s", "get original");
 	// DCC_DeleteOriginalInteractionResponse(interaction,
@@ -200,14 +213,61 @@ public OnCommandsFetched(status, const body[], const scope[])
 	return 1;
 }
 
-forward OnFollowupCreated(status, const body[]);
-public OnFollowupCreated(status, const body[])
+forward OnFollowupCreated(status, const body[], interaction);
+public OnFollowupCreated(status, const body[], interaction)
 {
 	// With wait=true the body is the created followup message;
-	// parse its "id" with DCC_Json* if you need to edit it later
-	// (while an interaction id for it is still in scope).
+	// parse its "id" with DCC_Json* to edit/delete it later.
+	// The interaction id is still valid here (15 minutes), so a
+	// second followup can be queued from this REST callback.
 	printf("followup: status %d, %d bytes of JSON",
 		status, strlen(body));
+	if (status >= 200 && status < 300)
+	{
+		DCC_CreateInteractionFollowup(DCC_Interaction:interaction,
+			"{\"content\":\"Sent from the REST callback.\"}",
+			false, "OnRestDone", "s", "followup from callback");
+	}
+	return 1;
+}
+
+// Gateway lifecycle + members chunk + presence (wave C1).
+public DCC_OnReady(const session_id[], const resume_gateway_url[],
+	const application_id[])
+{
+	#pragma unused session_id, resume_gateway_url
+	printf("ready: application %s", application_id);
+	// Full activity with status in one update; timestamps are
+	// unix seconds (0 = unset).
+	DCC_SetBotActivityEx(DCC_ACTIVITY_WATCHING, "Los Santos",
+		"the city", "", "", "", 0, 0, _:ONLINE);
+	// Ask for members matching a query, correlated by nonce;
+	// answers land in DCC_OnGuildMembersChunk.
+	DCC_RequestGuildMembers(EXAMPLE_GUILD_ID, "a", 10, false,
+		"example-nonce");
+	return 1;
+}
+
+public DCC_OnResumed()
+{
+	print("gateway session resumed");
+	return 1;
+}
+
+public DCC_OnRateLimited(opcode, Float:retry_after,
+	const guild_id[])
+{
+	printf("gateway opcode %d rate limited, retry after %.2fs "
+		"(guild %s)", opcode, retry_after, guild_id);
+	return 1;
+}
+
+public DCC_OnGuildMembersChunk(const guild_id[], chunk_index,
+	chunk_count, const nonce[], member_count)
+{
+	printf("members chunk %d/%d for guild %s (nonce %s): %d",
+		chunk_index + 1, chunk_count, guild_id, nonce,
+		member_count);
 	return 1;
 }
 

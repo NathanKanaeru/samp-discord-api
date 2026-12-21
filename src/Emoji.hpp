@@ -46,6 +46,17 @@ public:
 	{
 		return _guild_id;
 	}
+	// Owning application for application emoji cached from the
+	// /applications/{id}/emojis natives ("" otherwise). A cached
+	// emoji is guild-owned xor application-owned.
+	inline Snowflake_t const& GetApplicationId() const
+	{
+		return _application_id;
+	}
+	inline void SetApplicationId(Snowflake_t const & application_id)
+	{
+		_application_id = application_id;
+	}
 	inline bool IsAnimated() const
 	{
 		return _animated;
@@ -75,6 +86,7 @@ private:
 	Snowflake_t _id;
 	std::string _name;
 	Snowflake_t _guild_id;
+	Snowflake_t _application_id;
 	bool _animated = false;
 	bool _available = true;
 	bool _managed = false;
@@ -127,9 +139,12 @@ struct CachedSoundboardSound
 // empty snowflake and the same custom emoji is created per
 // reaction, so snowflake -> id is not a function for them.
 //
-// DCC_DeleteEmoji refuses guild-cached emoji (the gateway owns
-// that cache; entries disappear on GUILD_EMOJIS_UPDATE /
-// GUILD_DELETE / a successful DCC_DeleteGuildEmoji). That also
+// DCC_DeleteEmoji refuses guild-cached and application-cached
+// emoji (the gateway / REST cache owns those entries; guild
+// entries disappear on GUILD_EMOJIS_UPDATE / GUILD_DELETE / a
+// successful DCC_DeleteGuildEmoji, application entries on a
+// successful DCC_DeleteApplicationEmoji or a list replace).
+// That also
 // makes passing a cached emoji to DCC_CreateReaction safe: the
 // reaction native's consume-and-delete step becomes a no-op for
 // it instead of evicting the cache entry.
@@ -151,6 +166,12 @@ private:
 	// guild snowflake -> emoji snowflake -> pawn id (in m_Emojis)
 	std::map<Snowflake_t, std::map<Snowflake_t, EmojiId_t>>
 		m_GuildEmojis;
+	// application snowflake -> emoji snowflake -> pawn id.
+	// Application emoji have no gateway events; this cache is
+	// filled only by the typed REST natives in natives_emoji.cpp
+	// (list/get/create/modify refresh, delete evicts).
+	std::map<Snowflake_t, std::map<Snowflake_t, EmojiId_t>>
+		m_ApplicationEmojis;
 	// guild snowflake -> sticker snowflake -> sticker
 	std::map<Snowflake_t, std::map<Snowflake_t, CachedSticker>>
 		m_GuildStickers;
@@ -170,6 +191,8 @@ private:
 	// Erase a guild emoji from m_Emojis + the guild index.
 	// Internal: bypasses the DeleteEmoji guild-cache guard.
 	void EraseGuildEmoji(Snowflake_t const & guild_id,
+		Snowflake_t const & emoji_id);
+	void EraseApplicationEmoji(Snowflake_t const & application_id,
 		Snowflake_t const & emoji_id);
 
 public:
@@ -211,6 +234,25 @@ public:
 	EmojiId_t CachedGuildEmojiAt(Snowflake_t const & guild_id,
 		std::size_t offset) const;
 	EmojiId_t FindGuildEmoji(Snowflake_t const & guild_id,
+		Snowflake_t const & emoji_id) const;
+
+	// ---- application emoji cache (main thread only) ----
+	// Same shape as the guild cache above, keyed by application
+	// snowflake. Replace* is the list endpoint, Upsert* the
+	// get/create/modify object, Remove* a successful delete.
+	void ReplaceApplicationEmojis(
+		Snowflake_t const & application_id, json const & emojis);
+	EmojiId_t UpsertApplicationEmoji(
+		Snowflake_t const & application_id, json const & emoji);
+	void RemoveApplicationEmoji(
+		Snowflake_t const & application_id,
+		Snowflake_t const & emoji_id);
+	std::size_t CachedApplicationEmojiCount(
+		Snowflake_t const & application_id) const;
+	EmojiId_t CachedApplicationEmojiAt(
+		Snowflake_t const & application_id, std::size_t offset) const;
+	EmojiId_t FindApplicationEmoji(
+		Snowflake_t const & application_id,
 		Snowflake_t const & emoji_id) const;
 
 	// ---- sticker cache (main thread only) ----

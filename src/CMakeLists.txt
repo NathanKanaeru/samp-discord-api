@@ -84,6 +84,8 @@ sampcmake_add_samp_plugin(discord-connector
 	natives_interaction.hpp
 	natives_automod.cpp
 	natives_automod.hpp
+	natives_application.cpp
+	natives_application.hpp
 	sdk.hpp
 	types.hpp
 	utils.hpp

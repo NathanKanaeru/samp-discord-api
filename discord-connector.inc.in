@@ -2356,3 +2356,546 @@ forward DCC_OnEntitlementDelete(const entitlement_id[], const sku_id[], const ap
 forward DCC_OnSubscriptionCreate(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
 forward DCC_OnSubscriptionUpdate(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
 forward DCC_OnSubscriptionDelete(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
+
+// ===== wave C delta: src/inc/application.inc.txt =====
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_LESS_THAN_OR_EQUAL    (1)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_GREATER_THAN_OR_EQUAL (2)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_EQUAL                 (3)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_NOT_EQUAL             (4)
+#define DCC_ROLE_CONNECTION_METADATA_DATETIME_LESS_THAN_OR_EQUAL   (5)
+#define DCC_ROLE_CONNECTION_METADATA_DATETIME_GREATER_THAN_OR_EQUAL (6)
+#define DCC_ROLE_CONNECTION_METADATA_BOOLEAN_EQUAL                 (7)
+#define DCC_ROLE_CONNECTION_METADATA_BOOLEAN_NOT_EQUAL             (8)
+#define DCC_EVENT_WEBHOOKS_DISABLED           (1)
+#define DCC_EVENT_WEBHOOKS_ENABLED            (2)
+#define DCC_EVENT_WEBHOOKS_DISABLED_BY_DISCORD (3)
+// ---- application identities ----
+// Resolve an external account to Discord identities: GET
+// /applications/{id}/application-identities/{provider_type}/
+// {provider_issued_user_id}. provider_type is a Discord string
+// enum ("NONE" for profile-only identities, otherwise the
+// external provider); provider_id disambiguates when the same
+// provider/type pair exists under several provider ids. Body
+// is a wrapped list ({"identities":[{user_id, provider_type,
+// provider_id?, provider_issued_user_id}]}, no profile data;
+// empty when nothing matches.
+native bool:DCC_FetchApplicationIdentitiesByExternalId(const provider_type[], const provider_issued_user_id[], const provider_id[] = "", const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET the profile stored on the user's matching identity; body
+// is {username, metadata, data} (see the update native for the
+// data shape).
+native bool:DCC_FetchApplicationIdentityProfile(const user_id[], const provider_issued_user_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH the profile. username "" = unchanged, "-" clears (max
+// 1024 chars). data_json is the profile data object and
+// REPLACES the stored data wholesale -- always send the
+// complete set; "null" clears it, "" leaves it untouched.
+// Shape: {"primary":{"season":"Season 3","rank_name":"Silver",
+// "playtime_hours":69.41,"total_wins":120,...},
+// "dynamic":[{"type":1,"name":"guild_tag","value":"ABC"},
+// {"type":2,"name":"level","value":42},
+// {"type":3,"name":"banner","value":{"url":"https://..."}}]}
+// (dynamic type 1 string, 2 number, 3 media; max 30 dynamic
+// fields; serialized data max 10 KB). The first successful
+// write answers 201 and creates a profile-only identity
+// (provider type NONE); later writes answer 204. If the user
+// already has an identity, provider_issued_user_id must match
+// one of theirs.
+native bool:DCC_UpdateApplicationIdentityProfile(const user_id[], const provider_issued_user_id[], const username[] = "", const data_json[] = "", const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET all of the user's identities for this application (same
+// wrapped list shape as the by-external-id native). Use it to
+// discover the exact external id values before a delete.
+native bool:DCC_FetchUserApplicationIdentities(const user_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST .../delete: delete one identity and its profile data
+// (204). Discord blocks deleting the user's last
+// account-linking identity; profile-only NONE identities can
+// be deleted.
+native bool:DCC_DeleteApplicationIdentity(const user_id[], const provider_type[], const provider_issued_user_id[], const provider_id[] = "", const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// ---- role-connections metadata (linked roles schema) ----
+// GET the schema; body is a JSON array of at most 5 records
+// {type, key, name, description, name_localizations?,
+// description_localizations?}.
+native bool:DCC_FetchApplicationRoleConnectionMetadata(const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT the schema; metadata_json is a JSON array of at most 5
+// records and REPLACES the whole schema ("[]" clears it).
+// Record: {"type":7,"key":"verified","name":"Verified",
+// "description":"Whether the account is verified"} -- type is
+// a DCC_ROLE_CONNECTION_METADATA_* value, key is 1-50 chars of
+// [a-z0-9_], name 1-100 chars, description 1-200 chars,
+// localizations are optional locale -> string objects. Body is
+// the updated array. Registering the schema is only half of
+// linked roles: users still authorize via
+// role_connections_verification_url + the role_connections.write
+// scope, and their metadata values are written with their own
+// OAuth2 token (not a bot-token endpoint).
+native bool:DCC_UpdateApplicationRoleConnectionMetadata(const metadata_json[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// ---- current application ----
+// GET /oauth2/applications/@me with the bot token; body is the
+// application object (OAuth2-flavoured view). For the full
+// editable object use DCC_FetchCurrentApplication.
+native bool:DCC_FetchOAuth2CurrentApplication(const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /applications/@me, event-webhooks fields only (the
+// other fields stay on DCC_ModifyCurrentApplication).
+// event_webhooks_url must be https:// ("-" clears);
+// event_webhooks_status is -1 (unchanged),
+// DCC_EVENT_WEBHOOKS_DISABLED or DCC_EVENT_WEBHOOKS_ENABLED;
+// event_webhooks_types is a comma-separated list of webhook
+// event type names ("APPLICATION_AUTHORIZED,
+// APPLICATION_DEAUTHORIZED,ENTITLEMENT_CREATE", "-" clears).
+// Discord PINGs a newly set URL and expects a 204 reply within
+// 3 seconds, so the endpoint must be live before enabling.
+// Body is the updated application object.
+native bool:DCC_ModifyCurrentApplicationEventWebhooks(const event_webhooks_url[] = "", event_webhooks_status = -1, const event_webhooks_types[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// ---- gateway REST ----
+// GET /gateway (public, no Authorization header sent). Body:
+// {"url":"wss://gateway.discord.gg"}.
+native bool:DCC_FetchGateway(const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /gateway/bot (bot token). Body: {"url":...,"shards":N,
+// "session_start_limit":{"total":...,"remaining":...,
+// "reset_after":...,"max_concurrency":...}}. Informational:
+// the plugin keeps its single gateway connection and does not
+// shard; remaining/reset_after tell you how close the bot is
+// to its daily Identify limit.
+native bool:DCC_FetchGatewayBot(const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ===== wave C delta: src/inc/automod.inc.txt =====
+// [Bearer] Same, authorized with the user's OAuth2 access
+// token (sdk.social_layer) instead of the bot token.
+native bool:DCC_CreateOrJoinLobbyEx(const secret[], const bearer_token[], const lobby_metadata_json[] = "", const member_metadata_json[] = "", idle_timeout_seconds = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_LinkLobbyChannelEx(const lobby_id[], const bearer_token[], const channel_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_LeaveLobbyEx(const lobby_id[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] user_id "" (@me, the token's user) is the
+// documented form.
+native bool:DCC_CreateLobbyInviteEx(const lobby_id[], const bearer_token[], const user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchLobbyMessagesEx(const lobby_id[], const bearer_token[], limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_SendLobbyMessageEx(const lobby_id[], const content[], const bearer_token[], const metadata_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ===== wave C delta: src/inc/channel.inc.txt =====
+#define DCC_VIDEO_QUALITY_AUTO (1)
+#define DCC_VIDEO_QUALITY_FULL (2)
+#define DCC_FORUM_TAG_MATCH_SOME (0)
+#define DCC_FORUM_TAG_MATCH_ALL  (1)
+// POST /guilds/{guild.id}/channels with every create field.
+// options_json: name (required, 1-100), type (0 text, 2 voice,
+// 4 category, 5 announcement, 13 stage, 14 directory, 15 forum,
+// 16 media), topic (null or max 4096), bitrate (8000-384000),
+// user_limit (0-10000; 99 voice / 10000 stage), rate_limit_per_user
+// (0-21600), position, permission_overwrites (array of
+// {id, type 0=role/1=member, allow, deny} with allow/deny as
+// decimal bitfield strings, max 500), parent_id (snowflake or
+// null), nsfw, rtc_region (voice region id like "us-east", or null
+// for automatic), video_quality_mode (DCC_VIDEO_QUALITY_* or null),
+// default_auto_archive_duration (60/1440/4320/10080 or null),
+// default_reaction_emoji ({emoji_id, emoji_name}, exactly one set,
+// or null), available_tags (array of {name, moderated?,
+// emoji_id?, emoji_name?}, max 20), default_sort_order
+// (DCC_FORUM_SORT_* or null), default_forum_layout
+// (DCC_FORUM_LAYOUT_*), default_thread_rate_limit_per_user
+// (0-21600), default_tag_setting (DCC_FORUM_TAG_*), flags.
+// Unknown keys are rejected. The created channel is cached before
+// the callback (DCC_GetCreatedChannel() inside it).
+// DCC_CreateGuildChannel (name+type) is unchanged.
+native bool:DCC_CreateGuildChannelEx(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{channel.id} by snowflake (uncached channels
+// work) with every modify field in one request, including
+// rtc_region (null = automatic), video_quality_mode and the
+// permission_overwrites array (null clears all overwrites; needs
+// MANAGE_ROLES), plus type conversion (0 <-> 5), the thread fields
+// archived/locked/invitable/auto_archive_duration/applied_tags
+// (array of tag snowflakes, max 5) and all forum defaults above.
+// Absent fields are unchanged; explicit null clears nullable
+// fields (topic, parent_id, rtc_region, bitrate, user_limit,
+// video_quality_mode, default_auto_archive_duration,
+// default_sort_order, default_reaction_emoji,
+// permission_overwrites). Updated channel is cached before the
+// callback. DCC_ModifyChannel/-Thread/-ForumChannel are unchanged.
+native bool:DCC_ModifyChannelEx(const channel_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{channel.id}/permissions/member/{user.id} and
+// .../role/{role.id}: computed permissions in this channel with
+// overwrites applied. Body is Discord's JSON (permissions
+// bitfield as a decimal string -- read it with DCC_JsonGetString).
+native bool:DCC_FetchChannelMemberPermissions(const channel_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchChannelRolePermissions(const channel_id[], const role_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ===== wave C delta: src/inc/emoji.inc.txt =====
+// ---- application emoji (wave C3) ----
+// Emoji owned by the application itself, usable in every guild
+// the app is in and in DMs. application_id "" means this bot's
+// application (known after READY; before that the callback
+// fires once with status 0). Successful replies refresh the
+// application emoji cache before the callback, like guild
+// emoji; there are no gateway events for application emoji, so
+// the cache only moves through these natives.
+// GET all application emoji; body is a JSON array of emoji
+// objects. The cache is replaced from it.
+native bool:DCC_FetchApplicationEmojis(const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a new application emoji. Same image rules as guild emoji
+// (name 2-32 chars; exactly one of image_file / image_data_uri;
+// PNG/JPEG/GIF/WebP, max 256 KiB), but no roles restriction.
+// Body is the created emoji object.
+native bool:DCC_CreateApplicationEmoji(const application_id[], const name[], const image_file[] = "", const image_data_uri[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one application emoji; body is the emoji object.
+native bool:DCC_FetchApplicationEmoji(const application_id[], const emoji_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH an application emoji; name is the only editable field.
+native bool:DCC_ModifyApplicationEmoji(const application_id[], const emoji_id[], const name[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE an application emoji (204, empty body). The cached
+// copy is evicted on success.
+native bool:DCC_DeleteApplicationEmoji(const application_id[], const emoji_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// application_id "" reads this bot's application (0 when the
+// id is not known yet / nothing cached).
+native bool:DCC_GetCachedApplicationEmojiCount(const application_id[], &count);
+
+// ===== wave C delta: src/inc/guild.inc.txt =====
+#define DCC_MESSAGE_FLAG_CROSSPOSTED                      (1 << 0)
+#define DCC_MESSAGE_FLAG_IS_CROSSPOST                     (1 << 1)
+#define DCC_MESSAGE_FLAG_SOURCE_MESSAGE_DELETED           (1 << 3)
+#define DCC_MESSAGE_FLAG_URGENT                           (1 << 4)
+#define DCC_MESSAGE_FLAG_HAS_THREAD                       (1 << 5)
+#define DCC_MESSAGE_FLAG_LOADING                          (1 << 7)
+#define DCC_MESSAGE_FLAG_FAILED_TO_MENTION_SOME_ROLES_IN_THREAD (1 << 8)
+#define DCC_MESSAGE_FLAG_HAS_SNAPSHOT                     (1 << 14)
+#define DCC_APPLICATION_FLAG_AUTO_MODERATION_RULE_CREATE_BADGE (1 << 6)
+#define DCC_APPLICATION_FLAG_GATEWAY_PRESENCE                  (1 << 12)
+#define DCC_APPLICATION_FLAG_GATEWAY_PRESENCE_LIMITED          (1 << 13)
+#define DCC_APPLICATION_FLAG_GATEWAY_GUILD_MEMBERS             (1 << 14)
+#define DCC_APPLICATION_FLAG_GATEWAY_GUILD_MEMBERS_LIMITED     (1 << 15)
+#define DCC_APPLICATION_FLAG_VERIFICATION_PENDING_GUILD_LIMIT  (1 << 16)
+#define DCC_APPLICATION_FLAG_EMBEDDED                          (1 << 17)
+#define DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT           (1 << 18)
+#define DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT_LIMITED   (1 << 19)
+#define DCC_APPLICATION_FLAG_APPLICATION_COMMAND_BADGE         (1 << 23)
+#define DCC_CHANNEL_FLAG_CHANNEL_OBFUSCATED      (1 << 17)
+#define DCC_CHANNEL_FLAG_IS_SPOILER_CHANNEL      (1 << 21)
+#define DCC_GUILD_FEATURE_ANIMATED_BANNER            "ANIMATED_BANNER"
+#define DCC_GUILD_FEATURE_ANIMATED_ICON              "ANIMATED_ICON"
+#define DCC_GUILD_FEATURE_APPLICATION_COMMAND_PERMISSIONS_V2 "APPLICATION_COMMAND_PERMISSIONS_V2"
+#define DCC_GUILD_FEATURE_AUTO_MODERATION            "AUTO_MODERATION"
+#define DCC_GUILD_FEATURE_BANNER                     "BANNER"
+#define DCC_GUILD_FEATURE_COMMUNITY                  "COMMUNITY"
+#define DCC_GUILD_FEATURE_CREATOR_MONETIZABLE_PROVISIONAL "CREATOR_MONETIZABLE_PROVISIONAL"
+#define DCC_GUILD_FEATURE_CREATOR_STORE_PAGE         "CREATOR_STORE_PAGE"
+#define DCC_GUILD_FEATURE_DEVELOPER_SUPPORT_SERVER   "DEVELOPER_SUPPORT_SERVER"
+#define DCC_GUILD_FEATURE_DISCOVERABLE               "DISCOVERABLE"
+#define DCC_GUILD_FEATURE_ENHANCED_ROLE_COLORS       "ENHANCED_ROLE_COLORS"
+#define DCC_GUILD_FEATURE_FEATURABLE                 "FEATURABLE"
+#define DCC_GUILD_FEATURE_GUILD_TAGS                 "GUILD_TAGS"
+#define DCC_GUILD_FEATURE_GUESTS_ENABLED             "GUESTS_ENABLED"
+#define DCC_GUILD_FEATURE_INVITES_DISABLED           "INVITES_DISABLED"
+#define DCC_GUILD_FEATURE_INVITE_SPLASH              "INVITE_SPLASH"
+#define DCC_GUILD_FEATURE_MEMBER_VERIFICATION_GATE_ENABLED "MEMBER_VERIFICATION_GATE_ENABLED"
+#define DCC_GUILD_FEATURE_MORE_SOUNDBOARD            "MORE_SOUNDBOARD"
+#define DCC_GUILD_FEATURE_MORE_STICKERS              "MORE_STICKERS"
+#define DCC_GUILD_FEATURE_NEWS                       "NEWS"
+#define DCC_GUILD_FEATURE_PARTNERED                  "PARTNERED"
+#define DCC_GUILD_FEATURE_PREVIEW_ENABLED            "PREVIEW_ENABLED"
+#define DCC_GUILD_FEATURE_PRUNE_REQUIRES_ADMIN       "PRUNE_REQUIRES_ADMIN"
+#define DCC_GUILD_FEATURE_RAID_ALERTS_DISABLED       "RAID_ALERTS_DISABLED"
+#define DCC_GUILD_FEATURE_ROLE_ICONS                 "ROLE_ICONS"
+#define DCC_GUILD_FEATURE_ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE"
+#define DCC_GUILD_FEATURE_ROLE_SUBSCRIPTIONS_ENABLED "ROLE_SUBSCRIPTIONS_ENABLED"
+#define DCC_GUILD_FEATURE_SOUNDBOARD                 "SOUNDBOARD"
+#define DCC_GUILD_FEATURE_TICKETED_EVENTS_ENABLED    "TICKETED_EVENTS_ENABLED"
+#define DCC_GUILD_FEATURE_VANITY_URL                 "VANITY_URL"
+#define DCC_GUILD_FEATURE_VERIFIED                   "VERIFIED"
+#define DCC_GUILD_FEATURE_VIP_REGIONS                "VIP_REGIONS"
+#define DCC_GUILD_FEATURE_WELCOME_SCREEN_ENABLED     "WELCOME_SCREEN_ENABLED"
+#define DCC_GUILD_FEATURE_COMMERCE                   "COMMERCE"
+#define DCC_GUILD_FEATURE_MONETIZATION_ENABLED       "MONETIZATION_ENABLED"
+#define DCC_GUILD_FEATURE_PRIVATE_THREADS            "PRIVATE_THREADS"
+#define DCC_VOICE_STATE_MUTE        (1 << 0)
+#define DCC_VOICE_STATE_DEAF        (1 << 1)
+#define DCC_VOICE_STATE_SELF_MUTE   (1 << 2)
+#define DCC_VOICE_STATE_SELF_DEAF   (1 << 3)
+#define DCC_VOICE_STATE_SELF_STREAM (1 << 4)
+#define DCC_VOICE_STATE_SELF_VIDEO  (1 << 5)
+#define DCC_VOICE_STATE_SUPPRESS    (1 << 6)
+// Remaining cached guild fields (empty/-1 = absent in the last
+// guild payload; channel ids are snowflake strings, "" = none).
+native bool:DCC_GetGuildSplash(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildDiscoverySplash(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildPreferredLocale(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildRulesChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildPublicUpdatesChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildAfkChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildWidgetChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildNsfwLevel(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildExplicitContentFilter(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildDefaultMessageNotifications(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildAfkTimeout(DCC_Guild:guild, &timeout_seconds);
+native bool:DCC_GetGuildSystemChannelFlags(DCC_Guild:guild, &flags);
+native bool:DCC_GetGuildApproximateMemberCount(DCC_Guild:guild, &count);
+native bool:DCC_GetGuildApproximatePresenceCount(DCC_Guild:guild, &count);
+native bool:DCC_IsGuildWidgetEnabled(DCC_Guild:guild, &bool:enabled);
+native bool:DCC_IsGuildPremiumProgressBarEnabled(DCC_Guild:guild, &bool:enabled);
+// All feature strings comma-joined ("" = none known).
+native bool:DCC_GetGuildFeatures(DCC_Guild:guild, dest[], max_size = sizeof dest);
+// feature is a DCC_GUILD_FEATURE_* string constant.
+native bool:DCC_HasGuildFeature(DCC_Guild:guild, const feature[]);
+// --- CDN URL builders (synchronous, no request is sent) --------------------
+// format "" = auto (a hash starting with "a_" is animated and
+// yields .gif, anything else .png); explicit formats: "png",
+// "jpg", "webp", "gif". Animated webp gets ?animated=true. size 0
+// = no ?size= parameter, otherwise a power of two 16..4096.
+// dest must fit the whole URL or the native returns false.
+native bool:DCC_GetGuildIconCdnUrl(const guild_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildSplashCdnUrl(const guild_id[], const splash_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildDiscoverySplashCdnUrl(const guild_id[], const discovery_splash_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildBannerCdnUrl(const guild_id[], const banner_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Cached-guild variants (false = guild has no such asset).
+native bool:DCC_GetCachedGuildIconUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedGuildSplashUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedGuildDiscoverySplashUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedGuildBannerUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Custom emoji (animated = the emoji's animated flag).
+native bool:DCC_GetEmojiCdnUrl(const emoji_id[], bool:animated = false, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Sticker by DCC_STICKER_FORMAT_* (emoji fragment): PNG/APNG ->
+// .png, LOTTIE -> .json (size must be 0), GIF -> media proxy .gif.
+native bool:DCC_GetStickerCdnUrl(const sticker_id[], format_type = 1, size = 0, dest[], max_size = sizeof dest);
+// Application icon / rich-presence cover image, team icon.
+native bool:DCC_GetApplicationIconCdnUrl(const application_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetApplicationCoverCdnUrl(const application_id[], const cover_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetTeamIconCdnUrl(const team_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Attachment URL. Signed since Dec 2023: with ex/is/hm all "" the
+// path builds but Discord answers 404; pass the ex/is/hm values
+// copied from a url/proxy_url Discord gave you to reconstruct a
+// working signed URL (a signature cannot be minted locally).
+native bool:DCC_GetAttachmentCdnUrl(const channel_id[], const attachment_id[], const filename[], const ex[] = "", const is[] = "", const hm[] = "", dest[], max_size = sizeof dest);
+// --- voice cache getters -----------------------------------------------------
+// Filled by the voice dispatch forwards below (and VOICE_STATE_
+// UPDATE / GUILD_CREATE voice_states). False = nothing cached for
+// that id since connect; dest "" with true = cached and cleared
+// (endpoint gone, status cleared, user left voice). The voice
+// token is never cached.
+native bool:DCC_GetCachedVoiceServerEndpoint(const guild_id[], dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedVoiceChannelStatus(const channel_id[], dest[], max_size = sizeof dest);
+// Text form as Discord sent it (unix seconds or ISO8601).
+native bool:DCC_GetCachedVoiceChannelStartTime(const channel_id[], dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedVoiceChannelId(const guild_id[], const user_id[], dest[DCC_ID_SIZE], max_size = sizeof dest);
+// flags is a DCC_VOICE_STATE_* bitfield.
+native bool:DCC_GetCachedVoiceStateFlags(const guild_id[], const user_id[], &flags);
+// Stage request-to-speak ISO8601 timestamp, "" = none.
+native bool:DCC_GetCachedVoiceRequestToSpeak(const guild_id[], const user_id[], dest[], max_size = sizeof dest);
+// Voice dispatch (signalling only: with DCC_UpdateVoiceState op 4
+// this is the whole voice surface; there is no voice gateway/UDP/
+// Opus transport, so these alone cannot play or receive audio).
+// endpoint is "" when Discord sends null. token is "" unless the
+// operator opted in with server.cfg "discord_expose_voice_token 1"
+// (for an external voice process); it is never cached or logged.
+forward DCC_OnVoiceServerUpdate(const guild_id[], const endpoint[], const token[]);
+// Emoji reaction / soundboard sound in a voice channel the bot is
+// connected to. emoji_id "" = unicode emoji (emoji_name is the
+// character) or none; animation_type/animation_id -1 and
+// sound_volume -1.0 when absent; sound_id "" when not soundboard.
+forward DCC_OnVoiceChannelEffectSend(const guild_id[], const channel_id[], const user_id[], const emoji_id[], const emoji_name[], bool:emoji_animated, animation_type, animation_id, const sound_id[], Float:sound_volume);
+// status "" = cleared.
+forward DCC_OnVoiceChannelStatusUpdate(const guild_id[], const channel_id[], const status[]);
+// voice_start_time as text (unix seconds or ISO8601, as sent);
+// "" = voice session ended.
+forward DCC_OnVoiceChannelStartTimeUpdate(const guild_id[], const channel_id[], const voice_start_time[]);
+
+// ===== wave C delta: src/inc/interaction.inc.txt =====
+// Invoking user's selected language (e.g. "id", "en-US") and the
+// guild's preferred locale ("" in DMs). True when the interaction
+// id is valid; either string may be "" if Discord sent none.
+native bool:DCC_GetInteractionLocale(DCC_Interaction:interaction, locale[], guild_locale[], locale_size = sizeof locale, guild_locale_size = sizeof guild_locale);
+// One object from the interaction's resolved data as JSON text
+// (read it with DCC_Json*). kind is "user", "member", "role",
+// "channel", "message" or "attachment"; id is the snowflake the
+// option referenced. Resolved members are partial (no "user"
+// field; pair with kind "user" on the same id). False when the
+// kind/id is absent or dest is too small (never truncated).
+native bool:DCC_GetInteractionResolved(DCC_Interaction:interaction, const kind[], const id[], dest[], max_size = sizeof dest);
+// Entitlements array as JSON text ("[]" when none).
+native bool:DCC_GetInteractionEntitlements(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// authorizing_integration_owners as JSON text: object mapping
+// integration type ("0" guild install, "1" user install) to the
+// owning guild/user snowflake ("{}" when absent).
+native bool:DCC_GetInteractionAuthorizingOwners(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// ---- auto-defer toggle ----
+// Runtime override of server.cfg discord_auto_defer_commands;
+// returns the previous setting. With auto-defer off the command
+// callback must send the initial response within 3 seconds.
+native bool:DCC_SetAutoDeferCommands(bool:enabled);
+native bool:DCC_GetAutoDeferCommands();
+// ---- gateway: request guild members (opcode 8) ----
+// With user_ids_csv non-empty (comma-separated snowflakes, max
+// 100) exactly those members are requested and query/limit are
+// ignored; otherwise query ("" = everyone) + limit (0 = all
+// matching) select members. presences=true includes presence
+// objects in the answer (needs the GUILD_PRESENCES intent).
+// nonce (max 32 bytes) is echoed in DCC_OnGuildMembersChunk so
+// answers can be correlated. False on invalid arguments; true
+// only means queued -- a request while the gateway is not Ready
+// is dropped (logged), not replayed. Discord rate-limits this
+// opcode hard; throttling surfaces as DCC_OnRateLimited (8).
+native bool:DCC_RequestGuildMembers(const guild_id[], const query[] = "", limit = 0, bool:presences = false, const nonce[] = "", const user_ids_csv[] = "");
+#define DCC_ACTIVITY_PLAYING (0)
+#define DCC_ACTIVITY_STREAMING (1)
+#define DCC_ACTIVITY_LISTENING (2)
+#define DCC_ACTIVITY_WATCHING (3)
+#define DCC_ACTIVITY_CUSTOM (4)
+#define DCC_ACTIVITY_COMPETING (5)
+// Full bot activity. Streaming (1) takes an http(s) url; custom
+// (4) shows state as the status text (name may be ""); empty
+// name+state clears the activity. start_ts/end_ts are unix
+// seconds (0 = unset; e.g. an elapsed/remaining timer).
+// status is a DCC_BotPresenceStatus value or -1 to keep the
+// current status; activity+status change in one update. False
+// on invalid input (type outside 0..5, missing name/state, url
+// on a non-streaming type, bad emoji_id, end before start,
+// overlong fields); the previous presence is kept. Stored and
+// replayed after READY/RESUMED like DCC_SetBotActivity.
+native bool:DCC_SetBotActivityEx(type, const name[], const state[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, status = -1);
+// Gateway session established (fresh identify; also after a
+// non-resumable reconnect). application_id is "" only if Discord
+// omitted it. Fires once per READY dispatch, after the internal
+// cache handlers have been queued.
+forward DCC_OnReady(const session_id[], const resume_gateway_url[], const application_id[]);
+// Gateway session resumed after a reconnect; no state was lost.
+forward DCC_OnResumed();
+// Discord throttled one of our gateway send opcodes (e.g. 8 =
+// Request Guild Members, 3 = presence, 4 = voice state). Wait
+// retry_after seconds before sending that opcode again.
+// guild_id is set only for opcode 8, "" otherwise.
+forward DCC_OnRateLimited(opcode, Float:retry_after, const guild_id[]);
+// One chunk of a guild-members answer (opcode 8, including the
+// plugin's internal full sync, whose nonce is ""). member_count
+// members were in this chunk and are in the member cache;
+// chunk_index is 0-based, the answer is complete when
+// chunk_index + 1 == chunk_count.
+forward DCC_OnGuildMembersChunk(const guild_id[], chunk_index, chunk_count, const nonce[], member_count);
+
+// ===== wave C delta: src/inc/member.inc.txt =====
+#define DCC_PREMIUM_NONE          0
+#define DCC_PREMIUM_NITRO_CLASSIC 1
+#define DCC_PREMIUM_NITRO         2
+#define DCC_PREMIUM_NITRO_BASIC   3
+//  member/user cache fields (wave C4)
+// banner_color is "#rrggbb", "" = none.
+native bool:DCC_GetUserBannerColor(DCC_User:user, dest[], max_size = sizeof dest);
+// Per-guild member fields; "" = absent/null in the last member
+// payload. Timestamps are ISO8601 strings.
+native bool:DCC_GetGuildMemberAvatar(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest); // avatar hash
+native bool:DCC_GetGuildMemberBanner(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest); // banner hash
+native bool:DCC_GetGuildMemberFlags(DCC_Guild:guild, DCC_User:user, &flags_low, &flags_high); // DCC_MEMBER_FLAG_*
+native bool:DCC_GetGuildMemberJoinedAt(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildMemberPremiumSince(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildMemberCommunicationDisabledUntil(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_IsGuildMemberMuted(DCC_Guild:guild, DCC_User:user, &bool:muted);
+native bool:DCC_IsGuildMemberDeafened(DCC_Guild:guild, DCC_User:user, &bool:deafened);
+native bool:DCC_IsGuildMemberPending(DCC_Guild:guild, DCC_User:user, &bool:pending);
+//  CDN URL builders (synchronous, no request is sent)
+// format "" = auto (a hash starting with "a_" is animated and
+// yields .gif, anything else .png); explicit formats: "png",
+// "jpg", "webp", "gif". Animated webp gets ?animated=true. size 0
+// = no ?size= parameter, otherwise a power of two 16..4096.
+// dest must fit the whole URL or the native returns false.
+// Empty avatar_hash yields the default avatar URL (format/size
+// then do not apply); discriminator "" or "0" = migrated account.
+native bool:DCC_GetUserAvatarCdnUrl(const user_id[], const avatar_hash[] = "", const discriminator[] = "", const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetUserBannerCdnUrl(const user_id[], const banner_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetDefaultAvatarCdnUrl(const user_id[], const discriminator[] = "", dest[], max_size = sizeof dest);
+native bool:DCC_GetMemberAvatarCdnUrl(const guild_id[], const user_id[], const avatar_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetMemberBannerCdnUrl(const guild_id[], const user_id[], const banner_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetRoleIconCdnUrl(const role_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Cached variants. User/member avatar fall back to the default
+// avatar (member: per-guild -> user -> default); banner/role icon
+// return false when the asset does not exist.
+native bool:DCC_GetCachedUserAvatarUrl(DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedUserBannerUrl(DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedMemberAvatarUrl(DCC_Guild:guild, DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedMemberBannerUrl(DCC_Guild:guild, DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedRoleIconUrl(DCC_Role:role, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+
+// ===== wave C delta: src/inc/message.inc.txt =====
+#define DCC_MESSAGE_FLAG_IS_VOICE_MESSAGE (8192)
+// ---- wave C2: full send/edit, search, widget PNG ------------------
+// POST a message with the full create field set. options_json keys
+// (unknown keys are rejected): content (only when the content
+// argument is ""), embeds (array, max 10), components (array, max
+// 40), allowed_mentions (object, same shape as DCC_SendMessageEx),
+// message_reference ({message_id, channel_id?, guild_id?,
+// fail_if_not_exists?, type? 0=default/1=forward}), sticker_ids
+// (snowflake or array, max 3), flags (DCC_MESSAGE_FLAG_* send
+// mask), tts, nonce (string max 25 or integer), enforce_nonce
+// (needs nonce), thread_name (1-100, forum/media post title) +
+// applied_tags (snowflake or array, max 5, needs thread_name),
+// soundboard_sound_id + soundboard_source_guild_id (snowflakes;
+// passed through to Discord -- the proven playback path stays
+// DCC_SendSoundboardSound), poll (object), shared_client_theme
+// (object), and attachments:
+//   "files": "scriptfiles/a.txt,scriptfiles/b.png"  (CSV of
+//       server paths; paths cannot contain ',')
+//   "files": ["scriptfiles/a.txt", "scriptfiles/b.png"]
+//   "attachments": [{"file_path":"scriptfiles/a.txt",
+//       "filename":"report.txt", "description":"alt text",
+//       "content_type":"text/plain", "title":"...",
+//       "duration_secs":1.5, "waveform":"...", "flags":0}, ...]
+//   "attachments": [{"description":"alt text"}, ...] paired in
+//       order with a "files" list (metadata only).
+// Max 10 attachments; uploads go multipart as payload_json +
+// files[n] with attachment metadata (id = n, filename,
+// description/title/...). Total upload is capped at 25 MiB; a
+// file that cannot be read answers the callback with status 0
+// (native returns true), or returns false with no callback.
+// At least one of content/embeds/components/sticker_ids/poll/
+// message_reference/soundboard_sound_id/attachments is required.
+native bool:DCC_SendMessageFull(const channel_id[], const content[], const options_json[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH a message with components and attachment replacement.
+// options_json keys: content (string, or null to clear), embeds
+// (array max 10 or null), components (array max 40 or null; "[]"
+// removes all), allowed_mentions, flags (0 or
+// DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS only), files / attachments as
+// in DCC_SendMessageFull, plus keep entries
+// {"id":"<existing attachment snowflake>"} in attachments.
+// Attachments absent = keep current set; "attachments":[] removes
+// all; keep+upload mixed goes multipart in the same PATCH.
+native bool:DCC_EditMessageFull(const channel_id[], const message_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/messages/search, full filter set (the
+// subset DCC_SearchGuildMessages in the guild fragment stays).
+// options_json keys, at least one filter required: content,
+// author_id / channel_id / mentions (snowflake or array, max 100
+// each), mention_everyone, has (link/embed/file/image/video/
+// sound/sticker/poll/snapshot, '-' negates), embed_type
+// (image/video/gif/sound/article), link_hostname, embed_provider,
+// attachment_filename, attachment_extension (string or array),
+// author_type (user/bot/webhook, '-' negates), pinned,
+// include_nsfw, min_id, max_id, sort_by (timestamp/relevance),
+// sort_order (asc/desc), offset (0-9975), limit (1-25), slop
+// (0-100). Body is Discord's search JSON
+// ({total_results, messages:[[...]], analytics_id, ...}); a 202
+// with retry_after means the index is not ready -- retry later.
+native bool:DCC_SearchGuildMessagesEx(const guild_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/widget.png saved as binary to file_path
+// (style "", shield, banner1-banner4). The file is written on the
+// main thread (temp file + rename) before the callback; success
+// body is {"file_path":"...","bytes":N}, a Discord error body is
+// the raw error JSON, status 0 = nothing written (network
+// failure, non-PNG response, or local write error).
+native bool:DCC_FetchGuildWidgetPng(const guild_id[], const style[], const file_path[], const callback[] = "", const format[] = "", {Float, _}:...);
+// ---- wave C2 forwards: delete / reactions, always -----------------
+// DCC_OnMessageDeleteEx and DCC_OnMessageReactionEx fire for EVERY
+// MESSAGE_DELETE / MESSAGE_REACTION_* dispatch, cached or not:
+// snowflake strings are always passed ("" for absent ids, e.g.
+// user_id on REMOVE_ALL/REMOVE_EMOJI, guild_id in DMs), pawn ids
+// are DCC_INVALID_* for uncached objects, and emoji_id is "" for
+// unicode emoji (emoji_name then carries the character).
+// DOUBLE-FIRE WARNING: when the message (and, for ADD/REMOVE, the
+// user) IS cached, the legacy DCC_OnMessageDelete /
+// DCC_OnMessageReaction forward fires FIRST and the Ex forward
+// fires right after it for the same event. Handle one or the
+// other for a given action, not both, or it runs twice. The
+// cached message is evicted only after both delete forwards, so
+// getters work inside either. reaction_kind is Discord's reaction
+// type field (DCC_REACTION_TYPE_NORMAL / _BURST), burst mirrors
+// the payload burst flag; both are 0/false on REMOVE_ALL/EMOJI.
+forward DCC_OnMessageDeleteEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+forward DCC_OnMessageReactionEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type, const message_id[], const channel_id[], const guild_id[], const user_id[], const emoji_id[], const emoji_name[], bool:burst, reaction_kind);
+
+// ===== wave C delta: src/inc/webhook.inc.txt =====
+// Same GitHub-compatible execute, with event_name sent as the
+// X-GitHub-Event header exactly like a real GitHub delivery.
+// Discord's supported events include commit_comment, create,
+// delete, fork, issue_comment, issues, member, public,
+// pull_request, pull_request_review,
+// pull_request_review_comment, push, release, watch, check_run,
+// check_suite, discussion and discussion_comment.
+native bool:DCC_ExecuteGitHubWebhookEx(const webhook_id[], const token[], const body_json[], const event_name[], bool:wait = false, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);

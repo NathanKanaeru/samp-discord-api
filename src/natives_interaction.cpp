@@ -621,8 +621,8 @@ namespace
 		if (!interaction || !interaction->IsValid())
 		{
 			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
-				"{}: invalid interaction id '{}' (interactions are "
-				"only valid inside the forward that delivered them)",
+				"{}: invalid interaction id '{}' (unknown, evicted, "
+				"or older than the 15-minute token lifetime)",
 				native_name, interaction_id);
 		}
 		return interaction;
@@ -657,8 +657,10 @@ namespace
 		{
 			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
 				"{}: interaction already has an initial response "
-				"(application commands are auto-deferred; use "
-				"DCC_EditOriginalInteractionResponse or a followup)",
+				"(application commands are auto-deferred unless "
+				"discord_auto_defer_commands/DCC_SetAutoDeferCommands "
+				"disables it; use DCC_EditOriginalInteractionResponse "
+				"or a followup)",
 				native_name);
 			return 0;
 		}
@@ -1090,8 +1092,9 @@ AMX_DEFINE_NATIVE_IMPL(DCC_BulkEditGuildCommandPermissions, 4)
 
 // ---------------------------------------------------------------------------
 // Interaction response / original response / followup. All take
-// the pawn DCC_Interaction id and must be called synchronously
-// inside the forward that delivered it (see header). data_json is
+// the pawn DCC_Interaction id, which stays valid for 15 minutes
+// after the delivering forward (see header), so these also work
+// from timers and REST callbacks. data_json is
 // a Discord interaction-callback-data / message object
 // (content, embeds, components, flags, allowed_mentions,
 // attachments, ...); components may include Components V2 trees
@@ -1109,7 +1112,10 @@ AMX_DEFINE_NATIVE_IMPL(DCC_BulkEditGuildCommandPermissions, 4)
 // with_response the body carries the created resource; otherwise
 // Discord answers 204 with an empty body. Refused locally when an
 // initial response is already queued (application commands are
-// auto-deferred with type 5 before their callback runs).
+// auto-deferred with type 5 before their callback unless
+// auto-defer is disabled, in which case this native -- e.g. an
+// ephemeral type 4 -- is the script's initial response and is
+// due within Discord's 3-second window).
 AMX_DEFINE_NATIVE_IMPL(DCC_CreateInteractionResponse, 6)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateInteractionResponse",
@@ -1142,7 +1148,9 @@ AMX_DEFINE_NATIVE_IMPL(DCC_CreateInteractionResponse, 6)
 //     const callback[] = "", const format[] = "", {Float, _}:...);
 // Callback type 5: "bot is thinking..." placeholder, completed
 // later with DCC_EditOriginalInteractionResponse. For component /
-// modal interactions; application commands are already deferred.
+// modal interactions, and for application commands when
+// auto-defer is disabled (ephemeral=true then gives an ephemeral
+// placeholder, which the automatic defer cannot).
 AMX_DEFINE_NATIVE_IMPL(DCC_DeferInteractionResponse, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_DeferInteractionResponse",
@@ -1555,6 +1563,258 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionFocusedOption, 6)
 	return 0;
 }
 
+// native bool:DCC_GetInteractionLocale(DCC_Interaction:interaction,
+//     locale[], guild_locale[], locale_size = sizeof locale,
+//     guild_locale_size = sizeof guild_locale);
+// The invoking user's selected language ("locale", e.g. "id",
+// "en-US") and the guild's preferred locale ("guild_locale",
+// empty in DMs). True when the interaction id is valid; either
+// string may be empty when Discord did not send it.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionLocale, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionLocale", params,
+		"drrdd");
+	CommandInteraction_t const &interaction = FindInteractionOrLog(
+		params[1], "DCC_GetInteractionLocale");
+	if (!interaction || !interaction->IsValid())
+		return 0;
+	json const &data = interaction->GetInteractionData();
+	std::string locale;
+	std::string guild_locale;
+	utils::TryGetJsonString(data, "locale", locale);
+	utils::TryGetJsonString(data, "guild_locale", guild_locale);
+	if (amx_SetCppString(amx, params[2], locale,
+			ClampDestSize(params[4])) != AMX_ERR_NONE
+		|| amx_SetCppString(amx, params[3], guild_locale,
+			ClampDestSize(params[5])) != AMX_ERR_NONE)
+		return 0;
+	return 1;
+}
+
+// native bool:DCC_GetInteractionResolved(DCC_Interaction:interaction,
+//     const kind[], const id[], dest[], max_size = sizeof dest);
+// One object from the interaction's resolved data
+// (data.resolved) as JSON text. kind is "user", "member",
+// "role", "channel", "message" or "attachment"; id is the
+// snowflake the option/component referenced. Resolved members
+// are partial (no "user" field; pair with kind "user" on the
+// same id). False when the kind/id is not in the resolved data
+// or dest is too small (nothing is truncated silently).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionResolved, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionResolved",
+		params, "dssrd");
+	CommandInteraction_t const &interaction = FindInteractionOrLog(
+		params[1], "DCC_GetInteractionResolved");
+	if (!interaction || !interaction->IsValid())
+		return 0;
+	std::string const kind = amx_GetCppString(amx, params[2]);
+	std::string const id = amx_GetCppString(amx, params[3]);
+	const char *map_key = nullptr;
+	if (kind == "user")
+		map_key = "users";
+	else if (kind == "member")
+		map_key = "members";
+	else if (kind == "role")
+		map_key = "roles";
+	else if (kind == "channel")
+		map_key = "channels";
+	else if (kind == "message")
+		map_key = "messages";
+	else if (kind == "attachment")
+		map_key = "attachments";
+	if (map_key == nullptr || !utils::IsValidSnowflake(id))
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"DCC_GetInteractionResolved: kind must be user/member/"
+			"role/channel/message/attachment and id a snowflake, "
+			"got kind '{}' id '{}'", kind, id);
+		return 0;
+	}
+	json data_obj;
+	json resolved;
+	json map;
+	if (!utils::TryGetJsonObject(interaction->GetInteractionData(),
+			"data", data_obj)
+		|| !utils::TryGetJsonObject(data_obj, "resolved", resolved)
+		|| !utils::TryGetJsonObject(resolved, map_key, map))
+		return 0;
+	json const *entry = utils::FindJsonValue(map, id.c_str());
+	if (entry == nullptr || !entry->is_object())
+		return 0;
+	return WriteComponentJson(amx, params[4], params[5], *entry,
+		"DCC_GetInteractionResolved");
+}
+
+// native bool:DCC_GetInteractionEntitlements(
+//     DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// The interaction's entitlements array as JSON text ("[]" when
+// Discord sent none). Read fields with the DCC_Json* helpers.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionEntitlements, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionEntitlements",
+		params, "drd");
+	CommandInteraction_t const &interaction = FindInteractionOrLog(
+		params[1], "DCC_GetInteractionEntitlements");
+	if (!interaction || !interaction->IsValid())
+		return 0;
+	json entitlements = json::array();
+	utils::TryGetJsonArray(interaction->GetInteractionData(),
+		"entitlements", entitlements);
+	return WriteComponentJson(amx, params[2], params[3],
+		entitlements, "DCC_GetInteractionEntitlements");
+}
+
+// native bool:DCC_GetInteractionAuthorizingOwners(
+//     DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// authorizing_integration_owners as JSON text: an object mapping
+// integration type ("0" guild install, "1" user install) to the
+// owning guild/user snowflake ("{}" when absent).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionAuthorizingOwners, 3)
+{
+	ScopedDebugInfo dbg_info(amx,
+		"DCC_GetInteractionAuthorizingOwners", params, "drd");
+	CommandInteraction_t const &interaction = FindInteractionOrLog(
+		params[1], "DCC_GetInteractionAuthorizingOwners");
+	if (!interaction || !interaction->IsValid())
+		return 0;
+	json owners = json::object();
+	utils::TryGetJsonObject(interaction->GetInteractionData(),
+		"authorizing_integration_owners", owners);
+	return WriteComponentJson(amx, params[2], params[3], owners,
+		"DCC_GetInteractionAuthorizingOwners");
+}
+
+// ---------------------------------------------------------------------------
+// Gateway / presence / auto-defer natives (wave C1). No REST
+// callback: the return value reports local validation/queueing
+// only; answers arrive as gateway dispatches/forwards.
+// ---------------------------------------------------------------------------
+
+// native bool:DCC_SetAutoDeferCommands(bool:enabled);
+// Runtime override of server.cfg discord_auto_defer_commands.
+// Returns the previous setting. With auto-defer off, an
+// application-command callback must send the initial response
+// itself (DCC_CreateInteractionResponse /
+// DCC_DeferInteractionResponse(ephemeral) /
+// DCC_SendInteractionMessage / modal) within Discord's
+// 3-second window, or Discord shows "The application did not
+// respond". Takes effect for the next command interaction;
+// interactions already delivered keep their state.
+AMX_DEFINE_NATIVE_IMPL(DCC_SetAutoDeferCommands, 1)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SetAutoDeferCommands",
+		params, "b");
+	bool const previous = CommandInteractionManager::Get()
+		->IsAutoDeferCommands();
+	CommandInteractionManager::Get()
+		->SetAutoDeferCommands(params[1] != 0);
+	return previous ? 1 : 0;
+}
+
+// native bool:DCC_GetAutoDeferCommands();
+AMX_DEFINE_NATIVE_IMPL(DCC_GetAutoDeferCommands, 0)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetAutoDeferCommands", params);
+	return CommandInteractionManager::Get()->IsAutoDeferCommands()
+		? 1 : 0;
+}
+
+// native bool:DCC_RequestGuildMembers(const guild_id[],
+//     const query[] = "", limit = 0, bool:presences = false,
+//     const nonce[] = "", const user_ids_csv[] = "");
+// Gateway opcode 8. With user_ids_csv non-empty (comma-separated
+// snowflakes, at most 100) exactly those members are requested
+// and query/limit are ignored; otherwise query ("" = everyone)
+// + limit (0 = all matching) select members. presences includes
+// presence objects in the answer (GUILD_PRESENCES intent).
+// nonce (max 32 bytes) is echoed in DCC_OnGuildMembersChunk.
+// Answers arrive as one or more DCC_OnGuildMembersChunk
+// forwards (and fill the member cache); a throttled request
+// surfaces as DCC_OnRateLimited with opcode 8. Returns false on
+// invalid arguments; true only means queued -- a request made
+// while the gateway is not Ready is dropped (logged), it is
+// not replayed after reconnect.
+AMX_DEFINE_NATIVE_IMPL(DCC_RequestGuildMembers, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_RequestGuildMembers",
+		params, "ssdbss");
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	std::string const query = amx_GetCppString(amx, params[2]);
+	cell const limit = params[3];
+	bool const presences = params[4] != 0;
+	std::string const nonce = amx_GetCppString(amx, params[5]);
+	std::string const user_ids_csv = amx_GetCppString(amx, params[6]);
+
+	std::vector<std::string> user_ids;
+	if (!user_ids_csv.empty())
+	{
+		std::size_t begin = 0;
+		while (begin <= user_ids_csv.size())
+		{
+			std::size_t const comma = user_ids_csv.find(',', begin);
+			std::string const part = user_ids_csv.substr(begin,
+				comma == std::string::npos
+					? std::string::npos : comma - begin);
+			// Trim spaces around each id; an empty entry
+			// (leading/trailing/double comma) is an error,
+			// not silently skipped.
+			std::size_t const first = part.find_first_not_of(" \t");
+			std::size_t const last = part.find_last_not_of(" \t");
+			if (first == std::string::npos)
+			{
+				Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+					"DCC_RequestGuildMembers: empty entry in "
+					"user_ids_csv");
+				return 0;
+			}
+			user_ids.push_back(
+				part.substr(first, last - first + 1));
+			if (comma == std::string::npos)
+				break;
+			begin = comma + 1;
+		}
+	}
+
+	return Network::Get()->WebSocket().RequestGuildMembersEx(
+		guild_id, query, static_cast<int>(limit), presences, nonce,
+		user_ids) ? 1 : 0;
+}
+
+// native bool:DCC_SetBotActivityEx(type, const name[],
+//     const state[] = "", const url[] = "",
+//     const emoji_name[] = "", const emoji_id[] = "",
+//     start_ts = 0, end_ts = 0, status = -1);
+// Gateway opcode 3 with a full activity. type: 0 playing,
+// 1 streaming (url required by Discord, http(s) only),
+// 2 listening, 3 watching, 4 custom (state is the text; name
+// may be ""), 5 competing. Empty name+state clears the
+// activity. start_ts/end_ts are unix seconds (0 = unset),
+// sent as Discord's millisecond timestamps. status is a
+// DCC_BotPresenceStatus value, or -1 to keep the current
+// status; activity and status change in one presence update.
+// False on invalid input (nothing sent, previous presence
+// kept). Like DCC_SetBotActivity, the presence is stored and
+// replayed after READY/RESUMED.
+AMX_DEFINE_NATIVE_IMPL(DCC_SetBotActivityEx, 9)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SetBotActivityEx", params,
+		"dsssssddd");
+	ThisBot::Activity activity;
+	activity.type = static_cast<ThisBot::ActivityType>(params[1]);
+	activity.name = amx_GetCppString(amx, params[2]);
+	activity.state = amx_GetCppString(amx, params[3]);
+	activity.url = amx_GetCppString(amx, params[4]);
+	activity.emoji_name = amx_GetCppString(amx, params[5]);
+	activity.emoji_id = amx_GetCppString(amx, params[6]);
+	activity.start_ts = params[7];
+	activity.end_ts = params[8];
+	ThisBot::PresenceStatus const status = params[9] < 0
+		? ThisBot::PresenceStatus::INVALID
+		: static_cast<ThisBot::PresenceStatus>(params[9]);
+	return ThisBot::Get()->SetActivityEx(activity, status) ? 1 : 0;
+}
+
 // ---------------------------------------------------------------------------
 // Components V2 JSON builders. Each writes one component object as
 // JSON text into dest and returns false on invalid input or a too
@@ -1746,6 +2006,14 @@ const AMX_NATIVE_INFO interaction_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_GetInteractionType)
 	AMX_DEFINE_NATIVE(DCC_GetInteractionId)
 	AMX_DEFINE_NATIVE(DCC_GetInteractionFocusedOption)
+	AMX_DEFINE_NATIVE(DCC_GetInteractionLocale)
+	AMX_DEFINE_NATIVE(DCC_GetInteractionResolved)
+	AMX_DEFINE_NATIVE(DCC_GetInteractionEntitlements)
+	AMX_DEFINE_NATIVE(DCC_GetInteractionAuthorizingOwners)
+	AMX_DEFINE_NATIVE(DCC_SetAutoDeferCommands)
+	AMX_DEFINE_NATIVE(DCC_GetAutoDeferCommands)
+	AMX_DEFINE_NATIVE(DCC_RequestGuildMembers)
+	AMX_DEFINE_NATIVE(DCC_SetBotActivityEx)
 	AMX_DEFINE_NATIVE(DCC_BuildTextDisplayComponent)
 	AMX_DEFINE_NATIVE(DCC_BuildSeparatorComponent)
 	AMX_DEFINE_NATIVE(DCC_BuildThumbnailComponent)

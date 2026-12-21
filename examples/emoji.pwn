@@ -93,6 +93,37 @@ public OnGameModeInit()
 	DCC_SendSoundboardSound(EXAMPLE_VOICE_CHANNEL_ID,
 		EXAMPLE_SOUND_ID, "", "OnRestDone", "s", "send sound");
 	DCC_RequestChannelInfo(EXAMPLE_GUILD_ID);
+
+	// Application emoji (wave C3): "" = this bot's application.
+	// The cache is replaced from the list reply, so the
+	// DCC_GetCachedApplicationEmoji* getters work inside the
+	// callback. Create/modify/delete mirror the guild forms
+	// (no roles argument).
+	DCC_FetchApplicationEmojis("", "OnApplicationEmojisFetched");
+	// DCC_CreateApplicationEmoji("", "wave",
+	//     "scriptfiles/wave.png", "", "example gamemode",
+	//     "OnEmojiCreated");
+	// DCC_ModifyApplicationEmoji("", EXAMPLE_EMOJI_ID, "wave2",
+	//     "", "OnRestDone", "s", "modify application emoji");
+	// DCC_DeleteApplicationEmoji("", EXAMPLE_EMOJI_ID, "",
+	//     "OnRestDone", "s", "delete application emoji");
+	return 1;
+}
+
+forward OnApplicationEmojisFetched(status, const body[]);
+public OnApplicationEmojisFetched(status, const body[])
+{
+	new count;
+	DCC_GetCachedApplicationEmojiCount("", count);
+	printf("[emoji] application emoji status=%d cached=%d",
+		status, count);
+	if (count > 0)
+	{
+		new DCC_Emoji:emoji = DCC_GetCachedApplicationEmoji("", 0);
+		new name[64];
+		DCC_GetEmojiName(emoji, name);
+		printf("[emoji] first application emoji: %s", name);
+	}
 	return 1;
 }
 

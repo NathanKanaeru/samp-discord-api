@@ -125,6 +125,95 @@ enum DCC_GuildPremiumTier
 #define DCC_AUDIT_VOICE_CHANNEL_STATUS_UPDATE             140
 #define DCC_AUDIT_VOICE_CHANNEL_START_TIME_UPDATE         141
 
+// Message flags (the "flags" field of a message object, e.g. from
+// DCC_FetchMessage bodies). Only the bits not already defined by
+// the message / interaction fragments are defined here:
+// SUPPRESS_EMBEDS (1<<2), SUPPRESS_NOTIFICATIONS (1<<12),
+// IS_VOICE_MESSAGE (1<<13) and IS_COMPONENTS_V2 (1<<15) live in
+// the message fragment, EPHEMERAL (1<<6) in the interaction one.
+#define DCC_MESSAGE_FLAG_CROSSPOSTED                      (1 << 0)
+#define DCC_MESSAGE_FLAG_IS_CROSSPOST                     (1 << 1)
+#define DCC_MESSAGE_FLAG_SOURCE_MESSAGE_DELETED           (1 << 3)
+#define DCC_MESSAGE_FLAG_URGENT                           (1 << 4)
+#define DCC_MESSAGE_FLAG_HAS_THREAD                       (1 << 5)
+#define DCC_MESSAGE_FLAG_LOADING                          (1 << 7)
+#define DCC_MESSAGE_FLAG_FAILED_TO_MENTION_SOME_ROLES_IN_THREAD (1 << 8)
+#define DCC_MESSAGE_FLAG_HAS_SNAPSHOT                     (1 << 14)
+
+// Application flags (the "flags" / "flags_new" field of an
+// application object; only the three *_LIMITED intent flags are
+// writable through DCC_ModifyCurrentApplication).
+#define DCC_APPLICATION_FLAG_AUTO_MODERATION_RULE_CREATE_BADGE (1 << 6)
+#define DCC_APPLICATION_FLAG_GATEWAY_PRESENCE                  (1 << 12)
+#define DCC_APPLICATION_FLAG_GATEWAY_PRESENCE_LIMITED          (1 << 13)
+#define DCC_APPLICATION_FLAG_GATEWAY_GUILD_MEMBERS             (1 << 14)
+#define DCC_APPLICATION_FLAG_GATEWAY_GUILD_MEMBERS_LIMITED     (1 << 15)
+#define DCC_APPLICATION_FLAG_VERIFICATION_PENDING_GUILD_LIMIT  (1 << 16)
+#define DCC_APPLICATION_FLAG_EMBEDDED                          (1 << 17)
+#define DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT           (1 << 18)
+#define DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT_LIMITED   (1 << 19)
+#define DCC_APPLICATION_FLAG_APPLICATION_COMMAND_BADGE         (1 << 23)
+
+// Channel flags not yet in the channel fragment (PINNED,
+// REQUIRE_TAG and HIDE_MEDIA_DOWNLOAD_OPTIONS are defined there).
+#if !defined DCC_CHANNEL_FLAG_CHANNEL_OBFUSCATED
+#define DCC_CHANNEL_FLAG_CHANNEL_OBFUSCATED      (1 << 17)
+#endif
+#if !defined DCC_CHANNEL_FLAG_IS_SPOILER_CHANNEL
+#define DCC_CHANNEL_FLAG_IS_SPOILER_CHANNEL      (1 << 21)
+#endif
+
+// Guild feature strings (DCC_HasGuildFeature / DCC_GetGuildFeature
+// / DCC_GetGuildFeatures). Discord adds features over time; an
+// unknown string in the cache is normal and still readable.
+#define DCC_GUILD_FEATURE_ANIMATED_BANNER            "ANIMATED_BANNER"
+#define DCC_GUILD_FEATURE_ANIMATED_ICON              "ANIMATED_ICON"
+#define DCC_GUILD_FEATURE_APPLICATION_COMMAND_PERMISSIONS_V2 "APPLICATION_COMMAND_PERMISSIONS_V2"
+#define DCC_GUILD_FEATURE_AUTO_MODERATION            "AUTO_MODERATION"
+#define DCC_GUILD_FEATURE_BANNER                     "BANNER"
+#define DCC_GUILD_FEATURE_COMMUNITY                  "COMMUNITY"
+#define DCC_GUILD_FEATURE_CREATOR_MONETIZABLE_PROVISIONAL "CREATOR_MONETIZABLE_PROVISIONAL"
+#define DCC_GUILD_FEATURE_CREATOR_STORE_PAGE         "CREATOR_STORE_PAGE"
+#define DCC_GUILD_FEATURE_DEVELOPER_SUPPORT_SERVER   "DEVELOPER_SUPPORT_SERVER"
+#define DCC_GUILD_FEATURE_DISCOVERABLE               "DISCOVERABLE"
+#define DCC_GUILD_FEATURE_ENHANCED_ROLE_COLORS       "ENHANCED_ROLE_COLORS"
+#define DCC_GUILD_FEATURE_FEATURABLE                 "FEATURABLE"
+#define DCC_GUILD_FEATURE_GUILD_TAGS                 "GUILD_TAGS"
+#define DCC_GUILD_FEATURE_GUESTS_ENABLED             "GUESTS_ENABLED"
+#define DCC_GUILD_FEATURE_INVITES_DISABLED           "INVITES_DISABLED"
+#define DCC_GUILD_FEATURE_INVITE_SPLASH              "INVITE_SPLASH"
+#define DCC_GUILD_FEATURE_MEMBER_VERIFICATION_GATE_ENABLED "MEMBER_VERIFICATION_GATE_ENABLED"
+#define DCC_GUILD_FEATURE_MORE_SOUNDBOARD            "MORE_SOUNDBOARD"
+#define DCC_GUILD_FEATURE_MORE_STICKERS              "MORE_STICKERS"
+#define DCC_GUILD_FEATURE_NEWS                       "NEWS"
+#define DCC_GUILD_FEATURE_PARTNERED                  "PARTNERED"
+#define DCC_GUILD_FEATURE_PREVIEW_ENABLED            "PREVIEW_ENABLED"
+#define DCC_GUILD_FEATURE_PRUNE_REQUIRES_ADMIN       "PRUNE_REQUIRES_ADMIN"
+#define DCC_GUILD_FEATURE_RAID_ALERTS_DISABLED       "RAID_ALERTS_DISABLED"
+#define DCC_GUILD_FEATURE_ROLE_ICONS                 "ROLE_ICONS"
+#define DCC_GUILD_FEATURE_ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE"
+#define DCC_GUILD_FEATURE_ROLE_SUBSCRIPTIONS_ENABLED "ROLE_SUBSCRIPTIONS_ENABLED"
+#define DCC_GUILD_FEATURE_SOUNDBOARD                 "SOUNDBOARD"
+#define DCC_GUILD_FEATURE_TICKETED_EVENTS_ENABLED    "TICKETED_EVENTS_ENABLED"
+#define DCC_GUILD_FEATURE_VANITY_URL                 "VANITY_URL"
+#define DCC_GUILD_FEATURE_VERIFIED                   "VERIFIED"
+#define DCC_GUILD_FEATURE_VIP_REGIONS                "VIP_REGIONS"
+#define DCC_GUILD_FEATURE_WELCOME_SCREEN_ENABLED     "WELCOME_SCREEN_ENABLED"
+// Legacy feature strings Discord no longer grants but old guilds
+// may still report.
+#define DCC_GUILD_FEATURE_COMMERCE                   "COMMERCE"
+#define DCC_GUILD_FEATURE_MONETIZATION_ENABLED       "MONETIZATION_ENABLED"
+#define DCC_GUILD_FEATURE_PRIVATE_THREADS            "PRIVATE_THREADS"
+
+// Voice state flags (DCC_GetCachedVoiceStateFlags).
+#define DCC_VOICE_STATE_MUTE        (1 << 0)
+#define DCC_VOICE_STATE_DEAF        (1 << 1)
+#define DCC_VOICE_STATE_SELF_MUTE   (1 << 2)
+#define DCC_VOICE_STATE_SELF_DEAF   (1 << 3)
+#define DCC_VOICE_STATE_SELF_STREAM (1 << 4)
+#define DCC_VOICE_STATE_SELF_VIDEO  (1 << 5)
+#define DCC_VOICE_STATE_SUPPRESS    (1 << 6)
+
 // --- guild core -------------------------------------------------------------
 // POST /guilds (deprecated; bots normally cannot create guilds).
 // options_json: icon, verification_level, default_message_notifications,
@@ -273,6 +362,75 @@ native bool:DCC_GetCachedInviteCount(&count);
 native bool:DCC_GetCachedInviteGuild(const code[], dest[], max_size = sizeof dest);
 native bool:DCC_GetCachedInviteChannel(const code[], dest[], max_size = sizeof dest);
 
+// Remaining cached guild fields (empty/-1 = absent in the last
+// guild payload; channel ids are snowflake strings, "" = none).
+native bool:DCC_GetGuildSplash(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildDiscoverySplash(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildPreferredLocale(DCC_Guild:guild, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildRulesChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildPublicUpdatesChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildAfkChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildWidgetChannelId(DCC_Guild:guild, dest[DCC_ID_SIZE], max_size = sizeof dest);
+native bool:DCC_GetGuildNsfwLevel(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildExplicitContentFilter(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildDefaultMessageNotifications(DCC_Guild:guild, &level);
+native bool:DCC_GetGuildAfkTimeout(DCC_Guild:guild, &timeout_seconds);
+native bool:DCC_GetGuildSystemChannelFlags(DCC_Guild:guild, &flags);
+native bool:DCC_GetGuildApproximateMemberCount(DCC_Guild:guild, &count);
+native bool:DCC_GetGuildApproximatePresenceCount(DCC_Guild:guild, &count);
+native bool:DCC_IsGuildWidgetEnabled(DCC_Guild:guild, &bool:enabled);
+native bool:DCC_IsGuildPremiumProgressBarEnabled(DCC_Guild:guild, &bool:enabled);
+// All feature strings comma-joined ("" = none known).
+native bool:DCC_GetGuildFeatures(DCC_Guild:guild, dest[], max_size = sizeof dest);
+// feature is a DCC_GUILD_FEATURE_* string constant.
+native bool:DCC_HasGuildFeature(DCC_Guild:guild, const feature[]);
+
+// --- CDN URL builders (synchronous, no request is sent) --------------------
+// format "" = auto (a hash starting with "a_" is animated and
+// yields .gif, anything else .png); explicit formats: "png",
+// "jpg", "webp", "gif". Animated webp gets ?animated=true. size 0
+// = no ?size= parameter, otherwise a power of two 16..4096.
+// dest must fit the whole URL or the native returns false.
+native bool:DCC_GetGuildIconCdnUrl(const guild_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildSplashCdnUrl(const guild_id[], const splash_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildDiscoverySplashCdnUrl(const guild_id[], const discovery_splash_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildBannerCdnUrl(const guild_id[], const banner_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Cached-guild variants (false = guild has no such asset).
+native bool:DCC_GetCachedGuildIconUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedGuildSplashUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedGuildDiscoverySplashUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedGuildBannerUrl(DCC_Guild:guild, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Custom emoji (animated = the emoji's animated flag).
+native bool:DCC_GetEmojiCdnUrl(const emoji_id[], bool:animated = false, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Sticker by DCC_STICKER_FORMAT_* (emoji fragment): PNG/APNG ->
+// .png, LOTTIE -> .json (size must be 0), GIF -> media proxy .gif.
+native bool:DCC_GetStickerCdnUrl(const sticker_id[], format_type = 1, size = 0, dest[], max_size = sizeof dest);
+// Application icon / rich-presence cover image, team icon.
+native bool:DCC_GetApplicationIconCdnUrl(const application_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetApplicationCoverCdnUrl(const application_id[], const cover_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetTeamIconCdnUrl(const team_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Attachment URL. Signed since Dec 2023: with ex/is/hm all "" the
+// path builds but Discord answers 404; pass the ex/is/hm values
+// copied from a url/proxy_url Discord gave you to reconstruct a
+// working signed URL (a signature cannot be minted locally).
+native bool:DCC_GetAttachmentCdnUrl(const channel_id[], const attachment_id[], const filename[], const ex[] = "", const is[] = "", const hm[] = "", dest[], max_size = sizeof dest);
+
+// --- voice cache getters -----------------------------------------------------
+// Filled by the voice dispatch forwards below (and VOICE_STATE_
+// UPDATE / GUILD_CREATE voice_states). False = nothing cached for
+// that id since connect; dest "" with true = cached and cleared
+// (endpoint gone, status cleared, user left voice). The voice
+// token is never cached.
+native bool:DCC_GetCachedVoiceServerEndpoint(const guild_id[], dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedVoiceChannelStatus(const channel_id[], dest[], max_size = sizeof dest);
+// Text form as Discord sent it (unix seconds or ISO8601).
+native bool:DCC_GetCachedVoiceChannelStartTime(const channel_id[], dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedVoiceChannelId(const guild_id[], const user_id[], dest[DCC_ID_SIZE], max_size = sizeof dest);
+// flags is a DCC_VOICE_STATE_* bitfield.
+native bool:DCC_GetCachedVoiceStateFlags(const guild_id[], const user_id[], &flags);
+// Stage request-to-speak ISO8601 timestamp, "" = none.
+native bool:DCC_GetCachedVoiceRequestToSpeak(const guild_id[], const user_id[], dest[], max_size = sizeof dest);
+
 // --- forwards ---------------------------------------------------------------
 // Snowflake-string parameters ("" when Discord omits the id), so they
 // also fire for guilds/users that are not in the object cache.
@@ -288,3 +446,21 @@ forward DCC_OnInviteDelete(const guild_id[], const channel_id[], const code[]);
 forward DCC_OnGuildAuditLogEntryCreate(const guild_id[], const entry_id[], const user_id[], action_type, const target_id[], const reason[]);
 forward DCC_OnGuildEmojisUpdate(const guild_id[], emoji_count);
 forward DCC_OnGuildStickersUpdate(const guild_id[], sticker_count);
+
+// Voice dispatch (signalling only: with DCC_UpdateVoiceState op 4
+// this is the whole voice surface; there is no voice gateway/UDP/
+// Opus transport, so these alone cannot play or receive audio).
+// endpoint is "" when Discord sends null. token is "" unless the
+// operator opted in with server.cfg "discord_expose_voice_token 1"
+// (for an external voice process); it is never cached or logged.
+forward DCC_OnVoiceServerUpdate(const guild_id[], const endpoint[], const token[]);
+// Emoji reaction / soundboard sound in a voice channel the bot is
+// connected to. emoji_id "" = unicode emoji (emoji_name is the
+// character) or none; animation_type/animation_id -1 and
+// sound_volume -1.0 when absent; sound_id "" when not soundboard.
+forward DCC_OnVoiceChannelEffectSend(const guild_id[], const channel_id[], const user_id[], const emoji_id[], const emoji_name[], bool:emoji_animated, animation_type, animation_id, const sound_id[], Float:sound_volume);
+// status "" = cleared.
+forward DCC_OnVoiceChannelStatusUpdate(const guild_id[], const channel_id[], const status[]);
+// voice_start_time as text (unix seconds or ISO8601, as sent);
+// "" = voice session ended.
+forward DCC_OnVoiceChannelStartTimeUpdate(const guild_id[], const channel_id[], const voice_start_time[]);

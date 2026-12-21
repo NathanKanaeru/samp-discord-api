@@ -33,6 +33,37 @@ public OnGameModeInit()
     if (DCC_GetGuildWidgetPngUrl(EXAMPLE_GUILD_ID, "banner2", url))
         printf("[guild] widget png: %s", url);
 
+    // CDN URLs are built locally too. format "" = auto (an "a_"
+    // hash is animated and yields .gif), size must be a power of
+    // two between 16 and 4096 (0 = Discord's default size).
+    if (DCC_GetGuildIconCdnUrl(EXAMPLE_GUILD_ID,
+            "a_0123456789abcdef0123456789abcdef", "webp", 256, url))
+        printf("[guild] icon cdn: %s", url); // ...webp?size=256&animated=true
+    if (DCC_GetEmojiCdnUrl("345678901234567890", true, "", 64, url))
+        printf("[guild] emoji cdn: %s", url);
+    if (DCC_GetStickerCdnUrl("456789012345678901",
+            DCC_STICKER_FORMAT_GIF, 0, url))
+        printf("[guild] sticker cdn: %s", url);
+    // Attachment paths need the ex/is/hm signature copied from a
+    // Discord URL; without it Discord answers 404.
+    // DCC_GetAttachmentCdnUrl(channel_id, attachment_id,
+    //     "photo.png", ex, is, hm, url);
+
+    // Cached guild fields + features (handle from the cache).
+    new DCC_Guild:guild = DCC_FindGuildById(EXAMPLE_GUILD_ID);
+    if (guild != DCC_INVALID_GUILD)
+    {
+        new features[256];
+        DCC_GetGuildFeatures(guild, features);
+        if (!DCC_GetCachedGuildIconUrl(guild, "", 128, url))
+            url = "(none)";
+        printf("[guild] features=%s community=%d icon=%s",
+            features,
+            _:DCC_HasGuildFeature(guild,
+                DCC_GUILD_FEATURE_COMMUNITY),
+            url);
+    }
+
     // Modify: description + suppress join notifications, with an
     // audit-log reason.
     DCC_ModifyGuild(EXAMPLE_GUILD_ID,
@@ -195,5 +226,56 @@ public DCC_OnGuildStickersUpdate(const guild_id[], sticker_count)
 {
     printf("[guild] stickers updated guild=%s count=%d",
         guild_id, sticker_count);
+    return 1;
+}
+
+// --- voice dispatch (signalling only, no audio transport) -------------------
+// token is "" unless server.cfg has "discord_expose_voice_token 1".
+// Never print or store it; it is a short-lived voice credential.
+public DCC_OnVoiceServerUpdate(const guild_id[],
+    const endpoint[], const token[])
+{
+    printf("[voice] server update guild=%s endpoint=%s "
+        "token_exposed=%d", guild_id, endpoint, token[0] != 0);
+    new cached[128];
+    if (DCC_GetCachedVoiceServerEndpoint(guild_id, cached))
+        printf("[voice] cached endpoint=%s", cached);
+    return 1;
+}
+
+public DCC_OnVoiceChannelEffectSend(const guild_id[],
+    const channel_id[], const user_id[], const emoji_id[],
+    const emoji_name[], bool:emoji_animated, animation_type,
+    animation_id, const sound_id[], Float:sound_volume)
+{
+    printf("[voice] effect guild=%s channel=%s user=%s emoji=%s/%s "
+        "animated=%d anim=%d/%d sound=%s volume=%.2f",
+        guild_id, channel_id, user_id, emoji_id, emoji_name,
+        _:emoji_animated, animation_type, animation_id, sound_id,
+        sound_volume);
+    return 1;
+}
+
+public DCC_OnVoiceChannelStatusUpdate(const guild_id[],
+    const channel_id[], const status[])
+{
+    printf("[voice] status guild=%s channel=%s status=%s",
+        guild_id, channel_id, status);
+    return 1;
+}
+
+public DCC_OnVoiceChannelStartTimeUpdate(const guild_id[],
+    const channel_id[], const voice_start_time[])
+{
+    printf("[voice] start guild=%s channel=%s voice_start_time=%s",
+        guild_id, channel_id, voice_start_time);
+    // Cached voice state of one member, e.g. the bot itself:
+    // new channel[DCC_ID_SIZE], flags;
+    // if (DCC_GetCachedVoiceChannelId(guild_id, bot_user_id,
+    //         channel)
+    //     && DCC_GetCachedVoiceStateFlags(guild_id, bot_user_id,
+    //         flags))
+    //     printf("bot in %s self_mute=%d", channel,
+    //         !!(flags & DCC_VOICE_STATE_SELF_MUTE));
     return 1;
 }

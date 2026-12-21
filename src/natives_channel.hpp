@@ -79,6 +79,15 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetChannelParentId);
 	AMX_DECLARE_NATIVE(DCC_GetStageInstanceTopic);
 	AMX_DECLARE_NATIVE(DCC_GetStageInstancePrivacyLevel);
+
+	// Wave C2: full create/PATCH channel via options_json
+	// (rtc_region, video_quality_mode, permission_overwrites
+	// array, forum defaults, thread fields) and computed
+	// channel permissions for a member / role.
+	AMX_DECLARE_NATIVE(DCC_CreateGuildChannelEx);
+	AMX_DECLARE_NATIVE(DCC_ModifyChannelEx);
+	AMX_DECLARE_NATIVE(DCC_FetchChannelMemberPermissions);
+	AMX_DECLARE_NATIVE(DCC_FetchChannelRolePermissions);
 }
 
 // Null-terminated, for amx_Register(amx, channel_native_list, -1).

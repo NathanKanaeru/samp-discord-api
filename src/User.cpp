@@ -95,6 +95,7 @@ void User::Update(json const &data, bool in_dispatch)
 	update_nullable_string("global_name", m_GlobalName);
 	update_nullable_string("avatar", m_Avatar);
 	update_nullable_string("banner", m_Banner);
+	update_nullable_string("banner_color", m_BannerColor);
 	std::string locale;
 	if (utils::TryGetJsonString(data, "locale", locale))
 		m_Locale = locale;

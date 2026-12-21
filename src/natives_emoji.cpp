@@ -17,6 +17,7 @@
 
 #include "natives_emoji.hpp"
 #include "Network.hpp"
+#include "Bot.hpp"
 #include "Emoji.hpp"
 #include "Logger.hpp"
 #include "Callback.hpp"
@@ -443,6 +444,29 @@ namespace
 			json const data = ParseHookBody(status, body);
 			if (data.is_object() && EmojiManager::Peek() != nullptr)
 				EmojiManager::Peek()->UpsertGuildEmoji(guild_id, data);
+		};
+	}
+
+	ResponseHook_t ApplicationEmojiListHook(std::string application_id)
+	{
+		return [application_id](unsigned int status,
+			std::string const &body) {
+			json const data = ParseHookBody(status, body);
+			if (data.is_array() && EmojiManager::Peek() != nullptr)
+				EmojiManager::Peek()->ReplaceApplicationEmojis(
+					application_id, data);
+		};
+	}
+
+	ResponseHook_t ApplicationEmojiObjectHook(
+		std::string application_id)
+	{
+		return [application_id](unsigned int status,
+			std::string const &body) {
+			json const data = ParseHookBody(status, body);
+			if (data.is_object() && EmojiManager::Peek() != nullptr)
+				EmojiManager::Peek()->UpsertApplicationEmoji(
+					application_id, data);
 		};
 	}
 
@@ -993,6 +1017,276 @@ namespace
 		return "/guilds/" + guild_id + "/soundboard-sounds/" + sound_id;
 	}
 } // namespace
+
+
+namespace
+{
+	// Resolve an application_id argument: "" means this bot's
+	// application (learned at READY), same rule as the automod
+	// domain. False + invalid=true is a plain validation failure
+	// (return 0, no callback); false + invalid=false means the
+	// id is not known yet (answer status 0 via callback).
+	bool ResolveApplicationId(std::string const &given,
+		std::string &out, bool &invalid, const char *native_name)
+	{
+		invalid = false;
+		out.clear();
+		if (!given.empty())
+		{
+			if (!ValidateSnowflake(given, native_name,
+					"application_id"))
+			{
+				invalid = true;
+				return false;
+			}
+			out = given;
+			return true;
+		}
+		out = ThisBot::Get()->GetApplicationID();
+		if (out.empty() || !utils::IsValidSnowflake(out))
+		{
+			out.clear();
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: application id is not known yet (bot not "
+				"ready); pass application_id explicitly or retry "
+				"after READY", native_name);
+			return false;
+		}
+		return true;
+	}
+
+	// Local failure after validation (application id unknown):
+	// callback fires exactly once with status 0 and the native
+	// returns true; fire-and-forget returns false.
+	cell DeliverEmoLocalFailure(AMX *amx, cell *params,
+		const char *native_name, std::string const &cb_name,
+		std::string const &cb_format, cell param_offset)
+	{
+		if (cb_name.empty())
+			return 0;
+		EmoRestCallback_t cb;
+		if (!PrepareEmoCallback(amx, cb_name, cb_format, params,
+				param_offset, native_name, nullptr, cb))
+			return 0;
+		return DispatchEmoResult(cb, 0, std::string()) ? 1 : 0;
+	}
+
+	std::string ApplicationEmojiPath(std::string const &application_id,
+		std::string const &emoji_id)
+	{
+		return "/applications/" + application_id + "/emojis/"
+			+ emoji_id;
+	}
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Application emoji (wave C3)
+// ---------------------------------------------------------------------------
+
+// native bool:DCC_FetchApplicationEmojis(
+//     const application_id[] = "", const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// GET /applications/{id}/emojis; body is a JSON array of emoji
+// objects ({"items":[...]} wrapping is NOT used here). The
+// application emoji cache is replaced from it before the
+// callback. application_id "" = this bot's application.
+AMX_DEFINE_NATIVE_IMPL(DCC_FetchApplicationEmojis, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_FetchApplicationEmojis",
+		params, "sss");
+	std::string const cb_name = amx_GetCppString(amx, params[2]);
+	std::string const cb_format = amx_GetCppString(amx, params[3]);
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid, "DCC_FetchApplicationEmojis"))
+	{
+		if (invalid)
+			return 0;
+		return DeliverEmoLocalFailure(amx, params,
+			"DCC_FetchApplicationEmojis", cb_name, cb_format, 4);
+	}
+	return QueueEmoRequest(amx, params,
+		"DCC_FetchApplicationEmojis", "GET",
+		"/applications/" + application_id + "/emojis", "", "",
+		cb_name, cb_format, 4,
+		ApplicationEmojiListHook(application_id));
+}
+
+// native bool:DCC_CreateApplicationEmoji(
+//     const application_id[], const name[],
+//     const image_file[] = "", const image_data_uri[] = "",
+//     const audit_reason[] = "", const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// POST /applications/{id}/emojis. Same image rules as guild
+// emoji (exactly one of file/data-URI, PNG/JPEG/GIF/WebP,
+// max 256 KiB); no roles field (application emoji are usable
+// everywhere the app is). Body is the created emoji object and
+// the cache is refreshed before the callback.
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateApplicationEmoji, 7)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_CreateApplicationEmoji",
+		params, "sssssss");
+	std::string const name = amx_GetCppString(amx, params[2]);
+	std::string const image_file = amx_GetCppString(amx, params[3]);
+	std::string const image_data_uri =
+		amx_GetCppString(amx, params[4]);
+	std::string const audit_reason = amx_GetCppString(amx, params[5]);
+	std::string const cb_name = amx_GetCppString(amx, params[6]);
+	std::string const cb_format = amx_GetCppString(amx, params[7]);
+
+	if (!ValidateEmojiName(name, "DCC_CreateApplicationEmoji")
+		|| !ValidateUploadSource(image_file, image_data_uri, false,
+			kMaxEmojiImageSize, "DCC_CreateApplicationEmoji")
+		|| !ValidateAuditReason(audit_reason,
+			"DCC_CreateApplicationEmoji"))
+		return 0;
+
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid, "DCC_CreateApplicationEmoji"))
+	{
+		if (invalid)
+			return 0;
+		return DeliverEmoLocalFailure(amx, params,
+			"DCC_CreateApplicationEmoji", cb_name, cb_format, 8);
+	}
+
+	EmoRestCallback_t cb;
+	if (!PrepareEmoCallback(amx, cb_name, cb_format, params, 8,
+			"DCC_CreateApplicationEmoji",
+			ApplicationEmojiObjectHook(application_id), cb))
+		return 0;
+
+	std::string image_uri;
+	if (!ResolveDataUri(image_file, image_data_uri, false,
+			kMaxEmojiImageSize, image_uri,
+			"DCC_CreateApplicationEmoji"))
+	{
+		if (cb_name.empty())
+			return 0;
+		return DispatchEmoResult(cb, 0, std::string()) ? 1 : 0;
+	}
+
+	json payload = {
+		{"name", name},
+		{"image", image_uri},
+	};
+	std::string const path =
+		"/applications/" + application_id + "/emojis";
+	Http::RequestOptions options;
+	options.audit_reason = audit_reason;
+	Network::Get()->Http().Request("POST", path, DumpJson(payload),
+		MakeEmoResponseCallback(cb, "POST", path),
+		std::move(options));
+	return 1;
+}
+
+// native bool:DCC_FetchApplicationEmoji(
+//     const application_id[], const emoji_id[],
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_FetchApplicationEmoji, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_FetchApplicationEmoji",
+		params, "ssss");
+	std::string const emoji_id = amx_GetCppString(amx, params[2]);
+	std::string const cb_name = amx_GetCppString(amx, params[3]);
+	std::string const cb_format = amx_GetCppString(amx, params[4]);
+	if (!ValidateSnowflake(emoji_id, "DCC_FetchApplicationEmoji",
+			"emoji_id"))
+		return 0;
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid, "DCC_FetchApplicationEmoji"))
+	{
+		if (invalid)
+			return 0;
+		return DeliverEmoLocalFailure(amx, params,
+			"DCC_FetchApplicationEmoji", cb_name, cb_format, 5);
+	}
+	return QueueEmoRequest(amx, params, "DCC_FetchApplicationEmoji",
+		"GET", ApplicationEmojiPath(application_id, emoji_id), "",
+		"", cb_name, cb_format, 5,
+		ApplicationEmojiObjectHook(application_id));
+}
+
+// native bool:DCC_ModifyApplicationEmoji(
+//     const application_id[], const emoji_id[], const name[],
+//     const audit_reason[] = "", const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// PATCH; name is the only editable field and is required.
+AMX_DEFINE_NATIVE_IMPL(DCC_ModifyApplicationEmoji, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_ModifyApplicationEmoji",
+		params, "ssssss");
+	std::string const emoji_id = amx_GetCppString(amx, params[2]);
+	std::string const name = amx_GetCppString(amx, params[3]);
+	std::string const audit_reason = amx_GetCppString(amx, params[4]);
+	std::string const cb_name = amx_GetCppString(amx, params[5]);
+	std::string const cb_format = amx_GetCppString(amx, params[6]);
+	if (!ValidateSnowflake(emoji_id, "DCC_ModifyApplicationEmoji",
+			"emoji_id")
+		|| !ValidateEmojiName(name, "DCC_ModifyApplicationEmoji")
+		|| !ValidateAuditReason(audit_reason,
+			"DCC_ModifyApplicationEmoji"))
+		return 0;
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid, "DCC_ModifyApplicationEmoji"))
+	{
+		if (invalid)
+			return 0;
+		return DeliverEmoLocalFailure(amx, params,
+			"DCC_ModifyApplicationEmoji", cb_name, cb_format, 7);
+	}
+	json payload = {{"name", name}};
+	return QueueEmoRequest(amx, params, "DCC_ModifyApplicationEmoji",
+		"PATCH", ApplicationEmojiPath(application_id, emoji_id),
+		DumpJson(payload), audit_reason, cb_name, cb_format, 7,
+		ApplicationEmojiObjectHook(application_id));
+}
+
+// native bool:DCC_DeleteApplicationEmoji(
+//     const application_id[], const emoji_id[],
+//     const audit_reason[] = "", const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// 204, empty body. The cached copy is evicted on success.
+AMX_DEFINE_NATIVE_IMPL(DCC_DeleteApplicationEmoji, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_DeleteApplicationEmoji",
+		params, "sssss");
+	std::string const emoji_id = amx_GetCppString(amx, params[2]);
+	std::string const audit_reason = amx_GetCppString(amx, params[3]);
+	std::string const cb_name = amx_GetCppString(amx, params[4]);
+	std::string const cb_format = amx_GetCppString(amx, params[5]);
+	if (!ValidateSnowflake(emoji_id, "DCC_DeleteApplicationEmoji",
+			"emoji_id")
+		|| !ValidateAuditReason(audit_reason,
+			"DCC_DeleteApplicationEmoji"))
+		return 0;
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid, "DCC_DeleteApplicationEmoji"))
+	{
+		if (invalid)
+			return 0;
+		return DeliverEmoLocalFailure(amx, params,
+			"DCC_DeleteApplicationEmoji", cb_name, cb_format, 6);
+	}
+	ResponseHook_t hook = [application_id, emoji_id](
+		unsigned int status, std::string const &) {
+		if (status / 100 == 2 && EmojiManager::Peek() != nullptr)
+			EmojiManager::Peek()->RemoveApplicationEmoji(
+				application_id, emoji_id);
+	};
+	return QueueEmoRequest(amx, params, "DCC_DeleteApplicationEmoji",
+		"DELETE", ApplicationEmojiPath(application_id, emoji_id),
+		"", audit_reason, cb_name, cb_format, 6, std::move(hook));
+}
 
 // ---------------------------------------------------------------------------
 // Guild emoji
@@ -1934,6 +2228,53 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedGuildEmoji, 2)
 		static_cast<std::size_t>(params[2]));
 }
 
+
+// native bool:DCC_GetCachedApplicationEmojiCount(
+//     const application_id[], &count);
+// application_id "" reads this bot's application (0 when the id
+// is not known yet / nothing cached; not an error).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedApplicationEmojiCount, 2)
+{
+	ScopedDebugInfo dbg_info(amx,
+		"DCC_GetCachedApplicationEmojiCount", params, "sr");
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid,
+			"DCC_GetCachedApplicationEmojiCount"))
+	{
+		if (invalid)
+			return 0;
+		return SetIntResult(amx, params[2], 0,
+			"DCC_GetCachedApplicationEmojiCount");
+	}
+	return SetIntResult(amx, params[2],
+		static_cast<long long>(EmojiManager::Get()
+			->CachedApplicationEmojiCount(application_id)),
+		"DCC_GetCachedApplicationEmojiCount");
+}
+
+// native DCC_Emoji:DCC_GetCachedApplicationEmoji(
+//     const application_id[], offset);
+// The offset-th cached application emoji (ordered by snowflake)
+// as a DCC_Emoji handle, DCC_INVALID_EMOJI when out of range.
+// Do not DCC_DeleteEmoji it (the REST cache owns it).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedApplicationEmoji, 2)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedApplicationEmoji",
+		params, "sd");
+	if (params[2] < 0)
+		return INVALID_EMOJI_ID;
+	std::string application_id;
+	bool invalid = false;
+	if (!ResolveApplicationId(amx_GetCppString(amx, params[1]),
+			application_id, invalid,
+			"DCC_GetCachedApplicationEmoji"))
+		return INVALID_EMOJI_ID;
+	return EmojiManager::Get()->CachedApplicationEmojiAt(
+		application_id, static_cast<std::size_t>(params[2]));
+}
+
 // native bool:DCC_GetEmojiId(DCC_Emoji:emoji, dest[],
 //     max_size = sizeof dest);
 // Snowflake of a custom emoji; "" for a unicode emoji.
@@ -2054,6 +2395,11 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedGuildSound, 6)
 
 const AMX_NATIVE_INFO emoji_native_list[] =
 {
+	AMX_DEFINE_NATIVE(DCC_FetchApplicationEmojis)
+	AMX_DEFINE_NATIVE(DCC_CreateApplicationEmoji)
+	AMX_DEFINE_NATIVE(DCC_FetchApplicationEmoji)
+	AMX_DEFINE_NATIVE(DCC_ModifyApplicationEmoji)
+	AMX_DEFINE_NATIVE(DCC_DeleteApplicationEmoji)
 	AMX_DEFINE_NATIVE(DCC_FetchGuildEmojis)
 	AMX_DEFINE_NATIVE(DCC_CreateGuildEmoji)
 	AMX_DEFINE_NATIVE(DCC_FetchGuildEmoji)
@@ -2079,6 +2425,8 @@ const AMX_NATIVE_INFO emoji_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_RequestChannelInfo)
 	AMX_DEFINE_NATIVE(DCC_GetCachedGuildEmojiCount)
 	AMX_DEFINE_NATIVE(DCC_GetCachedGuildEmoji)
+	AMX_DEFINE_NATIVE(DCC_GetCachedApplicationEmojiCount)
+	AMX_DEFINE_NATIVE(DCC_GetCachedApplicationEmoji)
 	AMX_DEFINE_NATIVE(DCC_GetEmojiId)
 	AMX_DEFINE_NATIVE(DCC_IsEmojiAnimated)
 	AMX_DEFINE_NATIVE(DCC_GetCachedGuildStickerCount)

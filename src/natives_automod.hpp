@@ -42,12 +42,16 @@
 // token endpoints, but CreateOrJoinLobby, LeaveLobby,
 // LinkLobbyChannel, FetchLobbyMessages, SendLobbyMessage and
 // CreateLobbyInvite with user_id="" are documented by Discord as
-// Bearer (user OAuth2, sdk.social_layer scope) endpoints. This
-// plugin only has a bot token, so those calls are expected to fail
-// with 401 until/unless an OAuth2 user-token path exists; they are
-// implemented typed anyway so the surface is complete and the
-// failure is visible in the callback status, not hidden. See
-// src/inc/automod.inc.txt for the per-native marking.
+// Bearer (user OAuth2, sdk.social_layer scope) endpoints. The
+// plain natives still send the bot token (expected 401, visible
+// in the callback status); since wave C3 each has an *Ex twin
+// taking the user's OAuth2 access token as bearer_token, sent
+// as Authorization: Bearer instead of the bot token
+// (Http::RequestOptions::bearer_token; never logged, censored
+// in the DEBUG native-call log, and a Bearer 401 does not trip
+// the bot-token circuit breaker). The plugin does not run the
+// OAuth2 flow itself: obtaining/refreshing user tokens is the
+// gamemode's job. See src/inc/automod.inc.txt.
 
 #include "natives.hpp"
 
@@ -86,17 +90,23 @@ namespace Native
 	// Lobby (Activities / social layer)
 	AMX_DECLARE_NATIVE(DCC_CreateLobby);
 	AMX_DECLARE_NATIVE(DCC_CreateOrJoinLobby);
+	AMX_DECLARE_NATIVE(DCC_CreateOrJoinLobbyEx);
 	AMX_DECLARE_NATIVE(DCC_FetchLobby);
 	AMX_DECLARE_NATIVE(DCC_ModifyLobby);
 	AMX_DECLARE_NATIVE(DCC_DeleteLobby);
 	AMX_DECLARE_NATIVE(DCC_LinkLobbyChannel);
+	AMX_DECLARE_NATIVE(DCC_LinkLobbyChannelEx);
 	AMX_DECLARE_NATIVE(DCC_AddLobbyMember);
 	AMX_DECLARE_NATIVE(DCC_RemoveLobbyMember);
 	AMX_DECLARE_NATIVE(DCC_LeaveLobby);
+	AMX_DECLARE_NATIVE(DCC_LeaveLobbyEx);
 	AMX_DECLARE_NATIVE(DCC_CreateLobbyInvite);
+	AMX_DECLARE_NATIVE(DCC_CreateLobbyInviteEx);
 	AMX_DECLARE_NATIVE(DCC_BulkUpdateLobbyMembers);
 	AMX_DECLARE_NATIVE(DCC_FetchLobbyMessages);
+	AMX_DECLARE_NATIVE(DCC_FetchLobbyMessagesEx);
 	AMX_DECLARE_NATIVE(DCC_SendLobbyMessage);
+	AMX_DECLARE_NATIVE(DCC_SendLobbyMessageEx);
 	AMX_DECLARE_NATIVE(DCC_SetLobbyMessageModerationMetadata);
 }
 

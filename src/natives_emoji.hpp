@@ -48,6 +48,15 @@
 
 namespace Native
 {
+	// Application emoji (wave C3; application_id "" = this
+	// bot's application, resolved after READY like the automod
+	// domain; before that the callback fires once with status 0)
+	AMX_DECLARE_NATIVE(DCC_FetchApplicationEmojis);
+	AMX_DECLARE_NATIVE(DCC_CreateApplicationEmoji);
+	AMX_DECLARE_NATIVE(DCC_FetchApplicationEmoji);
+	AMX_DECLARE_NATIVE(DCC_ModifyApplicationEmoji);
+	AMX_DECLARE_NATIVE(DCC_DeleteApplicationEmoji);
+
 	// Guild emoji
 	AMX_DECLARE_NATIVE(DCC_FetchGuildEmojis);
 	AMX_DECLARE_NATIVE(DCC_CreateGuildEmoji);
@@ -82,6 +91,8 @@ namespace Native
 	// Cache getters (EmojiManager; no request is sent)
 	AMX_DECLARE_NATIVE(DCC_GetCachedGuildEmojiCount);
 	AMX_DECLARE_NATIVE(DCC_GetCachedGuildEmoji);
+	AMX_DECLARE_NATIVE(DCC_GetCachedApplicationEmojiCount);
+	AMX_DECLARE_NATIVE(DCC_GetCachedApplicationEmoji);
 	AMX_DECLARE_NATIVE(DCC_GetEmojiId);
 	AMX_DECLARE_NATIVE(DCC_IsEmojiAnimated);
 	AMX_DECLARE_NATIVE(DCC_GetCachedGuildStickerCount);

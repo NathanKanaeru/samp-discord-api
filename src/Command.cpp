@@ -9,6 +9,7 @@
 #include "CommandInteraction.hpp"
 #include "User.hpp"
 #include "Role.hpp"
+#include "SampConfigReader.hpp"
 
 #include <limits>
 #include <memory>
@@ -69,6 +70,23 @@ namespace
 					const_cast<json &>(command));
 		}
 		CommandManager::Get()->MarkInitialized();
+	}
+
+	// Same truthy spellings as main.cpp's ParseConfigBool, so
+	// every discord_* server.cfg switch reads alike.
+	bool ParseConfigBoolValue(std::string const &value)
+	{
+		std::string v;
+		for (std::size_t i = 0; i < value.size(); ++i)
+		{
+			char c = value[i];
+			if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+				continue;
+			if (c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c - 'A' + 'a');
+			v.push_back(c);
+		}
+		return v == "1" || v == "true" || v == "yes" || v == "on";
 	}
 
 	// Extract the invoking user object from an interaction payload.
@@ -273,6 +291,27 @@ void CommandManager::Initialize()
 	if (m_HandlersRegistered.exchange(true))
 		return;
 
+	// server.cfg: discord_auto_defer_commands 0 disables the
+	// automatic type-5 defer for application commands, leaving
+	// the initial response (e.g. an ephemeral reply or a modal)
+	// to the script, which must then answer within Discord's
+	// 3-second window. Absent = on, the historical behaviour.
+	// DCC_SetAutoDeferCommands overrides this at runtime.
+	{
+		std::string auto_defer_str;
+		if (SampConfigReader::Get()->GetVar(
+				"discord_auto_defer_commands", auto_defer_str))
+		{
+			bool const enabled = ParseConfigBoolValue(auto_defer_str);
+			CommandInteractionManager::Get()
+				->SetAutoDeferCommands(enabled);
+			Logger::Get()->Log(samplog_LogLevel::INFO,
+				"discord_auto_defer_commands={}: application "
+				"commands {} auto-deferred", enabled ? 1 : 0,
+				enabled ? "are" : "are not");
+		}
+	}
+
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY, [](json const& data)
 	{
 		(void)data;
@@ -415,20 +454,30 @@ void CommandManager::Initialize()
 			}
 
 			// Deferred ack must go out immediately (3s deadline),
-			// before the main thread gets a tick.
-			std::string json_str;
-			if (utils::TryDumpJson(json{ { "type", 5 } }, json_str))
+			// before the main thread gets a tick -- unless
+			// auto-defer is off, in which case the script owns
+			// the initial response and must send it (any type,
+			// ephemeral included) within that same 3 seconds.
+			bool const auto_deferred = CommandInteractionManager::Get()
+				->IsAutoDeferCommands();
+			if (auto_deferred)
 			{
-				Network::Get()->Http().Post(
-					fmt::format("/interactions/{:s}/{:s}/callback",
-						interaction_id, token), json_str);
+				std::string json_str;
+				if (utils::TryDumpJson(json{ { "type", 5 } }, json_str))
+				{
+					Network::Get()->Http().Post(
+						fmt::format("/interactions/{:s}/{:s}/callback",
+							interaction_id, token), json_str);
+				}
 			}
 
-			if (!PawnDispatcher::Get()->Dispatch([data, user_json, command_name]()
+			if (!PawnDispatcher::Get()->Dispatch(
+				[data, user_json, command_name, auto_deferred]()
 			{
 				UserId_t const userid = UserManager::Get()->AddUser(user_json);
 				CommandInteractionId_t const interactionid =
-					CommandInteractionManager::Get()->AddCommandInteraction(userid, data);
+					CommandInteractionManager::Get()->AddCommandInteraction(
+						userid, data, auto_deferred);
 				CommandInteraction_t const &interaction =
 					CommandInteractionManager::Get()->FindCommandInteraction(interactionid);
 				if (!interaction || !interaction->IsValid() || userid == INVALID_USER_ID)
@@ -457,7 +506,10 @@ void CommandManager::Initialize()
 						"no cached command/callback for interaction command '{}'",
 						command_name);
 				}
-				CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+				// No delete: the interaction stays in the
+				// registry for 15 minutes (token lifetime) so
+				// followup/original natives also work from
+				// timers and REST callbacks.
 			}))
 			{
 				Logger::Get()->Log(samplog_LogLevel::WARNING,
@@ -504,7 +556,9 @@ void CommandManager::Initialize()
 					pawn_cb::Callback::CallFirst(error, "DCC_OnAutocomplete",
 						interaction->GetPawnId(), userid, command_name.c_str());
 				}
-				CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+				// Retained for 15 minutes like every interaction
+				// (see the command branch); the autocomplete
+				// answer itself is still due within 3 seconds.
 			}))
 			{
 				Logger::Get()->Log(samplog_LogLevel::WARNING,
@@ -553,7 +607,10 @@ void CommandManager::Initialize()
 						interaction->GetPawnId(), userid, type, custom_id.c_str());
 				}
 				(void)component_type;
-				CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+				// Retained for 15 minutes (see the command
+				// branch): a component interaction can be
+				// answered/followed up from a timer or REST
+				// callback, not only inside this forward.
 			}))
 			{
 				Logger::Get()->Log(samplog_LogLevel::WARNING,
@@ -608,6 +665,165 @@ void CommandManager::Initialize()
 		{
 			Logger::Get()->Log(samplog_LogLevel::WARNING,
 				"command permissions update dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
+	});
+
+	// Gateway lifecycle forwards. These live here (not in
+	// WebSocket) because the forwards are a Pawn-surface concern
+	// and CommandManager::Initialize is where the other
+	// interaction-adjacent handlers register; the event map is
+	// a multimap, so they run alongside the internal READY /
+	// GUILD_MEMBERS_CHUNK cache handlers, exactly once per
+	// dispatch. Fields are extracted/validated on the
+	// WebSocket thread; the forward itself runs on the main
+	// thread via PawnDispatcher, like every other forward.
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::READY,
+		[](json const &data)
+	{
+		// READY: {session_id, resume_gateway_url,
+		// application: {id, flags}, user, guilds, ...}.
+		// session_id is not a credential (resume also needs
+		// the bot token), so it may reach Pawn; it is still
+		// never logged here.
+		std::string session_id;
+		std::string resume_gateway_url;
+		Snowflake_t application_id;
+		utils::TryGetJsonString(data, "session_id", session_id);
+		utils::TryGetJsonString(data, "resume_gateway_url",
+			resume_gateway_url);
+		json application;
+		if (utils::TryGetJsonObject(data, "application", application))
+			utils::TryGetJsonString(application, "id", application_id);
+		if (!utils::IsValidSnowflake(application_id))
+			application_id.clear();
+
+		if (!PawnDispatcher::Get()->Dispatch(
+			[session_id, resume_gateway_url, application_id]()
+		{
+			// The READY payload is authoritative for the
+			// application id; publishing it now lets the
+			// application-command/interaction natives work
+			// before the REST fetch chain above lands (that
+			// chain sets the same value again).
+			if (!application_id.empty())
+				ThisBot::Get()->SetApplicationID(application_id);
+			// forward DCC_OnReady(const session_id[], const resume_gateway_url[], const application_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnReady",
+				session_id.c_str(), resume_gateway_url.c_str(),
+				application_id.c_str());
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"DCC_OnReady dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::RESUMED,
+		[](json const &data)
+	{
+		(void)data; // RESUMED carries an empty object
+		if (!PawnDispatcher::Get()->Dispatch([]()
+		{
+			// forward DCC_OnResumed();
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnResumed");
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"DCC_OnResumed dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::RATE_LIMITED, [](json const &data)
+	{
+		// RATE_LIMITED (exact Discord dispatch name): the
+		// gateway throttled one of our send opcodes.
+		// Payload: {opcode, retry_after (seconds, float),
+		// meta: {guild_id} -- meta only for opcode 8}.
+		std::int64_t opcode = 0;
+		if (!utils::TryGetJsonInt(data, "opcode", opcode))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"ignoring RATE_LIMITED with missing/invalid opcode");
+			return;
+		}
+		double retry_after = 0.0;
+		utils::TryGetJsonDouble(data, "retry_after", retry_after);
+		if (retry_after < 0.0)
+			retry_after = 0.0;
+		Snowflake_t guild_id;
+		json meta;
+		if (utils::TryGetJsonObject(data, "meta", meta))
+			utils::TryGetJsonString(meta, "guild_id", guild_id);
+		if (!utils::IsValidSnowflake(guild_id))
+			guild_id.clear();
+
+		if (!PawnDispatcher::Get()->Dispatch(
+			[opcode, retry_after, guild_id]()
+		{
+			// forward DCC_OnRateLimited(opcode, Float:retry_after, const guild_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnRateLimited",
+				static_cast<int>(opcode),
+				static_cast<float>(retry_after), guild_id.c_str());
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"DCC_OnRateLimited dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::GUILD_MEMBERS_CHUNK, [](json const &data)
+	{
+		// GUILD_MEMBERS_CHUNK: {guild_id, members[], chunk_index,
+		// chunk_count, not_found[]?, presences[]?, nonce?}.
+		// The member cache fill is GuildManager's handler; this
+		// one only surfaces the chunk bookkeeping so a script
+		// can correlate a DCC_RequestGuildMembers nonce and
+		// know when the last chunk landed. Counts come from
+		// the payload, not the cache, so handler order does
+		// not matter.
+		Snowflake_t guild_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::IsValidSnowflake(guild_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"ignoring GUILD_MEMBERS_CHUNK with "
+				"missing/invalid guild_id");
+			return;
+		}
+		std::int64_t chunk_index = 0;
+		std::int64_t chunk_count = 0;
+		utils::TryGetJsonInt(data, "chunk_index", chunk_index);
+		utils::TryGetJsonInt(data, "chunk_count", chunk_count);
+		std::string nonce;
+		utils::TryGetJsonString(data, "nonce", nonce);
+		json members;
+		int member_count = 0;
+		if (utils::TryGetJsonArray(data, "members", members))
+			member_count = static_cast<int>(members.size());
+
+		if (!PawnDispatcher::Get()->Dispatch(
+			[guild_id, chunk_index, chunk_count, nonce, member_count]()
+		{
+			// forward DCC_OnGuildMembersChunk(const guild_id[], chunk_index, chunk_count, const nonce[], member_count);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnGuildMembersChunk", guild_id.c_str(),
+				static_cast<int>(chunk_index),
+				static_cast<int>(chunk_count), nonce.c_str(),
+				member_count);
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"DCC_OnGuildMembersChunk dispatch dropped "
 				"(dispatcher full/stopped)");
 		}
 	});

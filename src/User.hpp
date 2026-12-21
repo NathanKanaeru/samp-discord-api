@@ -43,6 +43,7 @@ private:
 		m_GlobalName,
 		m_Avatar,
 		m_Banner,
+		m_BannerColor,
 		m_Locale;
 	int m_AccentColor = -1;
 	unsigned long long int m_Flags = 0;
@@ -87,6 +88,10 @@ public:
 	inline std::string const &GetBanner() const
 	{
 		return m_Banner;
+	}
+	inline std::string const &GetBannerColor() const
+	{
+		return m_BannerColor;
 	}
 	inline std::string const &GetLocale() const
 	{

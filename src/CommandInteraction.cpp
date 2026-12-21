@@ -39,10 +39,21 @@ namespace
 	const int kMaxOptionDepth = 8;
 }
 
-CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user, nlohmann::json const& interaction_json) :
+const std::chrono::minutes CommandInteractionManager::kRetention(15);
+
+bool CommandInteraction::IsExpired(
+	std::chrono::steady_clock::time_point now) const
+{
+	return now - m_CreatedAt >= CommandInteractionManager::kRetention;
+}
+
+CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user,
+	nlohmann::json const& interaction_json,
+	bool initial_response_queued) :
 	m_ID(id),
 	m_InteractionJson(interaction_json),
-	m_InteractionUser(user)
+	m_InteractionUser(user),
+	m_Responded(initial_response_queued)
 {
 	std::int64_t type_value = 0;
 	if (!interaction_json.is_object()
@@ -91,7 +102,9 @@ CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user,
 
 	if (type == 2 /*application command*/)
 	{
-		m_Responded = true; // deferred ack already sent by CommandManager
+		// m_Responded already reflects whether CommandManager
+		// sent the automatic defer; with auto-defer off the
+		// script owns the initial response (3-second window).
 
 		json data_obj;
 		std::string name;
@@ -432,17 +445,68 @@ void CommandInteraction::SendModal(ModalId_t modalid)
 	m_Responded = true;
 }
 
+void CommandInteractionManager::PruneInteractions(
+	std::chrono::steady_clock::time_point now)
+{
+	for (auto it = m_Interactions.begin(); it != m_Interactions.end();)
+	{
+		if (it->first != m_CurrentInteractionID
+			&& (!it->second || it->second->IsExpired(now)))
+			it = m_Interactions.erase(it);
+		else
+			++it;
+	}
+
+	// Cap: evict oldest-first (by creation time; pawn ids are
+	// monotonic but wrap, timestamps do not). The currently
+	// executing forward's interaction is exempt, so the size
+	// can exceed the cap by at most that one entry.
+	while (m_Interactions.size() >= kMaxRetainedInteractions)
+	{
+		auto oldest = m_Interactions.end();
+		for (auto it = m_Interactions.begin();
+			it != m_Interactions.end(); ++it)
+		{
+			if (it->first == m_CurrentInteractionID || !it->second)
+				continue;
+			if (oldest == m_Interactions.end()
+				|| it->second->GetCreatedAt()
+					< oldest->second->GetCreatedAt())
+				oldest = it;
+		}
+		if (oldest == m_Interactions.end())
+			break;
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"interaction registry full ({} retained); evicting "
+			"oldest interaction '{}' before its 15 minutes are up",
+			m_Interactions.size(), oldest->first);
+		m_Interactions.erase(oldest);
+	}
+}
+
 CommandInteraction_t const & CommandInteractionManager::FindCommandInteraction(CommandInteractionId_t interaction)
 {
 	static CommandInteraction_t invalid_command_interaction;
 	auto it = m_Interactions.find(interaction);
 	if (it == m_Interactions.end() || !it->second)
 		return invalid_command_interaction;
+	if (interaction != m_CurrentInteractionID
+		&& it->second->IsExpired(std::chrono::steady_clock::now()))
+	{
+		// Token lifetime is over; forget it (token included)
+		// instead of queueing a request Discord would reject.
+		m_Interactions.erase(it);
+		return invalid_command_interaction;
+	}
 	return it->second;
 }
 
-CommandInteractionId_t CommandInteractionManager::AddCommandInteraction(UserId_t user, nlohmann::json const& interaction_json)
+CommandInteractionId_t CommandInteractionManager::AddCommandInteraction(UserId_t user,
+	nlohmann::json const& interaction_json,
+	bool initial_response_queued)
 {
+	PruneInteractions(std::chrono::steady_clock::now());
+
 	// Monotonic id, wrapping to a free-id scan instead of overflowing
 	// signed cell (audit-threading #12).
 	CommandInteractionId_t id = INVALID_COMMAND_INTERACTION_ID;
@@ -469,7 +533,8 @@ CommandInteractionId_t CommandInteractionManager::AddCommandInteraction(UserId_t
 	}
 
 	auto inserted = m_Interactions.emplace(id,
-		CommandInteraction_t(new CommandInteraction(id, user, interaction_json)));
+		CommandInteraction_t(new CommandInteraction(id, user,
+			interaction_json, initial_response_queued)));
 	if (!inserted.second || !inserted.first->second)
 	{
 		m_Interactions.erase(id);

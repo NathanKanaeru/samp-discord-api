@@ -180,6 +180,26 @@ namespace
 
 	bool ValidateRequestOptions(Http::RequestOptions const &options)
 	{
+		// Bearer token: opaque OAuth2 credential. Charset is the
+		// RFC 6750 b64token set plus '.' (Discord tokens are
+		// base64-ish); anything else (space, CRLF, controls) is
+		// rejected before it can reach a header. Never logged.
+		if (!options.bearer_token.empty())
+		{
+			if (options.bearer_token.size() > 512)
+				return false;
+			for (unsigned char c : options.bearer_token)
+			{
+				bool const ok = (c >= 'A' && c <= 'Z')
+					|| (c >= 'a' && c <= 'z')
+					|| (c >= '0' && c <= '9')
+					|| c == '-' || c == '.' || c == '_'
+					|| c == '~' || c == '+' || c == '/'
+					|| c == '=';
+				if (!ok)
+					return false;
+			}
+		}
 		// Encoded audit reason must stay a sane header value (each
 		// non-unreserved byte triples). Discord's own 512-character
 		// limit is left for Discord to enforce.
@@ -401,6 +421,20 @@ namespace
 			{
 				info.RouteKey += "{id}";
 			}
+			else if (prev == "identities"
+				|| (std::find(segments.begin(),
+						segments.begin()
+							+ static_cast<std::ptrdiff_t>(i),
+						"application-identities")
+					!= segments.begin()
+						+ static_cast<std::ptrdiff_t>(i)
+					&& segment != "delete"))
+			{
+				// Application-identity provider type / external
+				// user id segments: external ids can be usernames
+				// or account ids, so never key or log them raw.
+				info.RouteKey += "{segment}";
+			}
 			else if (prev == "invites"
 				|| (i >= 2 && (segments[i - 2] == "webhooks"
 					|| segments[i - 2] == "interactions")))
@@ -578,10 +612,17 @@ void Http::NetworkThreadFunc()
 	TimePoint_t last_refill = std::chrono::steady_clock::now();
 
 	auto effective_bucket_key = [this](QueueEntry const &entry) {
-		auto it = m_BucketHashes.find(entry.RouteKey);
+		// Bearer (per-user OAuth2) buckets are kept apart from
+		// the bot-token buckets for the same route: Discord
+		// rate-limits them per user, and a Bearer 429 must not
+		// stall bot traffic (or the other way round). The token
+		// itself is never part of a key.
+		std::string const auth_suffix = entry.BearerAuth
+			? "|bearer" : std::string();
+		auto it = m_BucketHashes.find(entry.RouteKey + auth_suffix);
 		if (it != m_BucketHashes.end())
-			return it->second + '|' + entry.MajorKey;
-		return entry.RouteKey + '|' + entry.MajorKey;
+			return it->second + '|' + entry.MajorKey + auth_suffix;
+		return entry.RouteKey + '|' + entry.MajorKey + auth_suffix;
 	};
 
 	while (m_NetworkThreadRunning)
@@ -741,15 +782,17 @@ void Http::NetworkThreadFunc()
 				if (HeaderValue(response, "X-RateLimit-Bucket",
 						bucket_hash) && !bucket_hash.empty())
 				{
+					std::string const bucket_map_key = entry->RouteKey
+						+ (entry->BearerAuth ? "|bearer" : "");
 					if (m_BucketHashes.size() >= kMaxBucketMappings
-						&& m_BucketHashes.find(entry->RouteKey)
+						&& m_BucketHashes.find(bucket_map_key)
 							== m_BucketHashes.end())
 					{
 						m_BucketHashes.clear();
 						Logger::Get()->Log(samplog_LogLevel::DEBUG,
 							"rate-limit bucket mapping evicted (cap)");
 					}
-					m_BucketHashes[entry->RouteKey] = bucket_hash;
+					m_BucketHashes[bucket_map_key] = bucket_hash;
 				}
 				std::string const bucket_key =
 					effective_bucket_key(*entry);
@@ -883,8 +926,13 @@ void Http::NetworkThreadFunc()
 					break;
 				}
 
-				if (status == 401) // T-1 circuit breaker
+				if (status == 401 && entry->BotAuth)
 				{
+					// T-1 circuit breaker: bot token only. A 401
+					// on a Bearer (user OAuth2) or skip_auth
+					// (webhook-token / public) request says
+					// nothing about the bot token and must not
+					// pause all HTTP traffic.
 					if (++consecutive_401
 						>= kCircuitBreaker401Threshold)
 					{
@@ -897,7 +945,7 @@ void Http::NetworkThreadFunc()
 							consecutive_401);
 					}
 				}
-				else
+				else if (entry->BotAuth)
 				{
 					consecutive_401 = 0;
 				}
@@ -1087,7 +1135,10 @@ Http::SharedRequest_t Http::PrepareRequest(beast::http::verb const method,
 		req->insert(beast::http::field::content_type, content_type);
 	else if (!content.empty())
 		req->insert(beast::http::field::content_type, "application/json");
-	if (!options.skip_auth)
+	if (!options.bearer_token.empty())
+		req->insert(beast::http::field::authorization,
+			"Bearer " + options.bearer_token);
+	else if (!options.skip_auth)
 		req->insert(beast::http::field::authorization, "Bot " + m_Token);
 	if (!options.audit_reason.empty())
 		req->insert("X-Audit-Log-Reason", UrlEncode(options.audit_reason));
@@ -1192,8 +1243,10 @@ void Http::SendRequest(beast::http::verb const method, std::string const &url,
 		return;
 	}
 
+	bool const bearer_auth = !options.bearer_token.empty();
 	std::unique_ptr<QueueEntry> entry(new QueueEntry(req,
-		std::move(callback), route.RouteKey, route.MajorKey));
+		std::move(callback), route.RouteKey, route.MajorKey,
+		!options.skip_auth && !bearer_auth, bearer_auth));
 	if (!m_Queue.push(entry.get())) // S-1: queue full
 	{
 		std::uint64_t const dropped = ++m_QueueFullCount;

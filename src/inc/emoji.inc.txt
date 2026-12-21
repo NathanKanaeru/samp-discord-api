@@ -59,6 +59,30 @@ enum DCC_StickerType
 	DCC_STICKER_TYPE_GUILD = 2
 };
 
+// ---- application emoji (wave C3) ----
+// Emoji owned by the application itself, usable in every guild
+// the app is in and in DMs. application_id "" means this bot's
+// application (known after READY; before that the callback
+// fires once with status 0). Successful replies refresh the
+// application emoji cache before the callback, like guild
+// emoji; there are no gateway events for application emoji, so
+// the cache only moves through these natives.
+// GET all application emoji; body is a JSON array of emoji
+// objects. The cache is replaced from it.
+native bool:DCC_FetchApplicationEmojis(const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a new application emoji. Same image rules as guild emoji
+// (name 2-32 chars; exactly one of image_file / image_data_uri;
+// PNG/JPEG/GIF/WebP, max 256 KiB), but no roles restriction.
+// Body is the created emoji object.
+native bool:DCC_CreateApplicationEmoji(const application_id[], const name[], const image_file[] = "", const image_data_uri[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one application emoji; body is the emoji object.
+native bool:DCC_FetchApplicationEmoji(const application_id[], const emoji_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH an application emoji; name is the only editable field.
+native bool:DCC_ModifyApplicationEmoji(const application_id[], const emoji_id[], const name[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE an application emoji (204, empty body). The cached
+// copy is evicted on success.
+native bool:DCC_DeleteApplicationEmoji(const application_id[], const emoji_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
 // ---- guild emoji ----
 // GET all guild emoji; body is a JSON array of emoji objects.
 // The guild emoji cache is replaced from it.
@@ -189,6 +213,15 @@ native bool:DCC_GetEmojiId(DCC_Emoji:emoji, dest[], max_size = sizeof dest);
 // Animated flag: the real value for cached guild emoji, false
 // for locally created emoji (unknown).
 native bool:DCC_IsEmojiAnimated(DCC_Emoji:emoji, &bool:is_animated);
+
+// application_id "" reads this bot's application (0 when the
+// id is not known yet / nothing cached).
+native bool:DCC_GetCachedApplicationEmojiCount(const application_id[], &count);
+// The offset-th cached application emoji (ordered by
+// snowflake), or DCC_INVALID_EMOJI when out of range. Cached
+// application emoji have stable DCC_Emoji handles and
+// DCC_DeleteEmoji refuses them, like guild emoji.
+native DCC_Emoji:DCC_GetCachedApplicationEmoji(const application_id[], offset);
 
 native bool:DCC_GetCachedGuildStickerCount(const guild_id[], &count);
 // The offset-th cached guild sticker (ordered by snowflake).

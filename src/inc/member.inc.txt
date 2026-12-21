@@ -183,6 +183,12 @@
 // Role flags (DCC_GetRoleFlags low cell).
 #define DCC_ROLE_FLAG_IN_PROMPT (1) // 1 << 0
 
+// User premium (Nitro) types (DCC_GetUserPremiumType).
+#define DCC_PREMIUM_NONE          0
+#define DCC_PREMIUM_NITRO_CLASSIC 1
+#define DCC_PREMIUM_NITRO         2
+#define DCC_PREMIUM_NITRO_BASIC   3
+
 //  guild members (REST, by snowflake id)
 native bool:DCC_FetchGuildMember(const guild_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
 native bool:DCC_ListGuildMembers(const guild_id[], limit = 100, const after_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...); // limit 1..1000, after_id = page cursor
@@ -282,6 +288,44 @@ native bool:DCC_PermissionHas(const permissions[], permission_low, permission_hi
 native bool:DCC_PermissionHasAny(const permissions[], permission_low, permission_high);
 native bool:DCC_PermissionsToString(permission_low, permission_high, dest[], max_size = sizeof dest); // dest needs 21 cells
 native bool:DCC_PermissionsFromString(const permissions[], &permission_low, &permission_high);
+
+//  member/user cache fields (wave C4)
+// banner_color is "#rrggbb", "" = none.
+native bool:DCC_GetUserBannerColor(DCC_User:user, dest[], max_size = sizeof dest);
+// Per-guild member fields; "" = absent/null in the last member
+// payload. Timestamps are ISO8601 strings.
+native bool:DCC_GetGuildMemberAvatar(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest); // avatar hash
+native bool:DCC_GetGuildMemberBanner(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest); // banner hash
+native bool:DCC_GetGuildMemberFlags(DCC_Guild:guild, DCC_User:user, &flags_low, &flags_high); // DCC_MEMBER_FLAG_*
+native bool:DCC_GetGuildMemberJoinedAt(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildMemberPremiumSince(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_GetGuildMemberCommunicationDisabledUntil(DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest);
+native bool:DCC_IsGuildMemberMuted(DCC_Guild:guild, DCC_User:user, &bool:muted);
+native bool:DCC_IsGuildMemberDeafened(DCC_Guild:guild, DCC_User:user, &bool:deafened);
+native bool:DCC_IsGuildMemberPending(DCC_Guild:guild, DCC_User:user, &bool:pending);
+
+//  CDN URL builders (synchronous, no request is sent)
+// format "" = auto (a hash starting with "a_" is animated and
+// yields .gif, anything else .png); explicit formats: "png",
+// "jpg", "webp", "gif". Animated webp gets ?animated=true. size 0
+// = no ?size= parameter, otherwise a power of two 16..4096.
+// dest must fit the whole URL or the native returns false.
+// Empty avatar_hash yields the default avatar URL (format/size
+// then do not apply); discriminator "" or "0" = migrated account.
+native bool:DCC_GetUserAvatarCdnUrl(const user_id[], const avatar_hash[] = "", const discriminator[] = "", const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetUserBannerCdnUrl(const user_id[], const banner_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetDefaultAvatarCdnUrl(const user_id[], const discriminator[] = "", dest[], max_size = sizeof dest);
+native bool:DCC_GetMemberAvatarCdnUrl(const guild_id[], const user_id[], const avatar_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetMemberBannerCdnUrl(const guild_id[], const user_id[], const banner_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetRoleIconCdnUrl(const role_id[], const icon_hash[], const format[] = "", size = 0, dest[], max_size = sizeof dest);
+// Cached variants. User/member avatar fall back to the default
+// avatar (member: per-guild -> user -> default); banner/role icon
+// return false when the asset does not exist.
+native bool:DCC_GetCachedUserAvatarUrl(DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedUserBannerUrl(DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedMemberAvatarUrl(DCC_Guild:guild, DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedMemberBannerUrl(DCC_Guild:guild, DCC_User:user, const format[] = "", size = 0, dest[], max_size = sizeof dest);
+native bool:DCC_GetCachedRoleIconUrl(DCC_Role:role, const format[] = "", size = 0, dest[], max_size = sizeof dest);
 
 //  forwards (member/role)
 // DCC_OnGuildMemberAdd/Update/Remove and

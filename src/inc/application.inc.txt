@@ -1,0 +1,146 @@
+// =====================================================================
+// Application domain (wave C3): application identities,
+// role-connections metadata, GET /oauth2/applications/@me, the
+// event-webhooks fields of PATCH /applications/@me, and gateway
+// REST. Fragment for discord-connector.inc.in -- the coordinator
+// pastes this into the include; it is not a standalone include
+// (it relies on DCC_ID_SIZE from the main include).
+//
+// Conventions for the REST natives below (same as the automod
+// domain):
+//  * Objects are addressed by snowflake id string, not pawn id.
+//    application_id "" means this bot's application (known after
+//    READY; before that the callback fires once with status 0).
+//  * The callback runs on the main thread as
+//        public MyCallback(status, const body[], <format arguments...>)
+//    status is the HTTP status (0 = request never sent / network
+//    failure / application id not known yet), body is the raw
+//    JSON response truncated to 64 KiB (consider
+//    `#pragma dynamic` for large bodies). Read fields with the
+//    DCC_Json* helpers. An empty callback name is
+//    fire-and-forget: failures are only logged.
+//  * The native returns false on invalid arguments (nothing is
+//    sent, no callback). Once it returns true, a given callback
+//    is called exactly once, including on HTTP/local failure --
+//    unless the script unloads first or the dispatcher queue is
+//    full/stopped.
+//  * `format` follows the usual callback specifiers (d, i, f, b,
+//    s, a+size); "r" (reference) is not supported.
+//  * Modify natives: "" / -1 leaves a field unchanged; "-" (or
+//    the JSON literal "null" for JSON fields) clears a nullable
+//    field. At least one field must be given.
+//  * Identity endpoints use the BOT token, but the target user
+//    must have authorized the application with the
+//    application_identities.write OAuth2 scope or Discord
+//    answers 403. provider_issued_user_id / provider_id are
+//    external account identifiers from your own system; they
+//    are never written to the plugin log.
+// =====================================================================
+
+// ---- role-connections metadata types ----
+// metadata record "type" values (linked roles comparisons).
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_LESS_THAN_OR_EQUAL    (1)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_GREATER_THAN_OR_EQUAL (2)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_EQUAL                 (3)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_NOT_EQUAL             (4)
+#define DCC_ROLE_CONNECTION_METADATA_DATETIME_LESS_THAN_OR_EQUAL   (5)
+#define DCC_ROLE_CONNECTION_METADATA_DATETIME_GREATER_THAN_OR_EQUAL (6)
+#define DCC_ROLE_CONNECTION_METADATA_BOOLEAN_EQUAL                 (7)
+#define DCC_ROLE_CONNECTION_METADATA_BOOLEAN_NOT_EQUAL             (8)
+
+// ---- application event webhooks status ----
+// DISABLED_BY_DISCORD is read-only state (Discord turned the
+// events off, usually for inactivity); it cannot be set.
+#define DCC_EVENT_WEBHOOKS_DISABLED           (1)
+#define DCC_EVENT_WEBHOOKS_ENABLED            (2)
+#define DCC_EVENT_WEBHOOKS_DISABLED_BY_DISCORD (3)
+
+// ---- application identities ----
+// Resolve an external account to Discord identities: GET
+// /applications/{id}/application-identities/{provider_type}/
+// {provider_issued_user_id}. provider_type is a Discord string
+// enum ("NONE" for profile-only identities, otherwise the
+// external provider); provider_id disambiguates when the same
+// provider/type pair exists under several provider ids. Body
+// is a wrapped list ({"identities":[{user_id, provider_type,
+// provider_id?, provider_issued_user_id}]}, no profile data;
+// empty when nothing matches.
+native bool:DCC_FetchApplicationIdentitiesByExternalId(const provider_type[], const provider_issued_user_id[], const provider_id[] = "", const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET the profile stored on the user's matching identity; body
+// is {username, metadata, data} (see the update native for the
+// data shape).
+native bool:DCC_FetchApplicationIdentityProfile(const user_id[], const provider_issued_user_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH the profile. username "" = unchanged, "-" clears (max
+// 1024 chars). data_json is the profile data object and
+// REPLACES the stored data wholesale -- always send the
+// complete set; "null" clears it, "" leaves it untouched.
+// Shape: {"primary":{"season":"Season 3","rank_name":"Silver",
+// "playtime_hours":69.41,"total_wins":120,...},
+// "dynamic":[{"type":1,"name":"guild_tag","value":"ABC"},
+// {"type":2,"name":"level","value":42},
+// {"type":3,"name":"banner","value":{"url":"https://..."}}]}
+// (dynamic type 1 string, 2 number, 3 media; max 30 dynamic
+// fields; serialized data max 10 KB). The first successful
+// write answers 201 and creates a profile-only identity
+// (provider type NONE); later writes answer 204. If the user
+// already has an identity, provider_issued_user_id must match
+// one of theirs.
+native bool:DCC_UpdateApplicationIdentityProfile(const user_id[], const provider_issued_user_id[], const username[] = "", const data_json[] = "", const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET all of the user's identities for this application (same
+// wrapped list shape as the by-external-id native). Use it to
+// discover the exact external id values before a delete.
+native bool:DCC_FetchUserApplicationIdentities(const user_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST .../delete: delete one identity and its profile data
+// (204). Discord blocks deleting the user's last
+// account-linking identity; profile-only NONE identities can
+// be deleted.
+native bool:DCC_DeleteApplicationIdentity(const user_id[], const provider_type[], const provider_issued_user_id[], const provider_id[] = "", const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- role-connections metadata (linked roles schema) ----
+// GET the schema; body is a JSON array of at most 5 records
+// {type, key, name, description, name_localizations?,
+// description_localizations?}.
+native bool:DCC_FetchApplicationRoleConnectionMetadata(const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT the schema; metadata_json is a JSON array of at most 5
+// records and REPLACES the whole schema ("[]" clears it).
+// Record: {"type":7,"key":"verified","name":"Verified",
+// "description":"Whether the account is verified"} -- type is
+// a DCC_ROLE_CONNECTION_METADATA_* value, key is 1-50 chars of
+// [a-z0-9_], name 1-100 chars, description 1-200 chars,
+// localizations are optional locale -> string objects. Body is
+// the updated array. Registering the schema is only half of
+// linked roles: users still authorize via
+// role_connections_verification_url + the role_connections.write
+// scope, and their metadata values are written with their own
+// OAuth2 token (not a bot-token endpoint).
+native bool:DCC_UpdateApplicationRoleConnectionMetadata(const metadata_json[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- current application ----
+// GET /oauth2/applications/@me with the bot token; body is the
+// application object (OAuth2-flavoured view). For the full
+// editable object use DCC_FetchCurrentApplication.
+native bool:DCC_FetchOAuth2CurrentApplication(const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /applications/@me, event-webhooks fields only (the
+// other fields stay on DCC_ModifyCurrentApplication).
+// event_webhooks_url must be https:// ("-" clears);
+// event_webhooks_status is -1 (unchanged),
+// DCC_EVENT_WEBHOOKS_DISABLED or DCC_EVENT_WEBHOOKS_ENABLED;
+// event_webhooks_types is a comma-separated list of webhook
+// event type names ("APPLICATION_AUTHORIZED,
+// APPLICATION_DEAUTHORIZED,ENTITLEMENT_CREATE", "-" clears).
+// Discord PINGs a newly set URL and expects a 204 reply within
+// 3 seconds, so the endpoint must be live before enabling.
+// Body is the updated application object.
+native bool:DCC_ModifyCurrentApplicationEventWebhooks(const event_webhooks_url[] = "", event_webhooks_status = -1, const event_webhooks_types[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- gateway REST ----
+// GET /gateway (public, no Authorization header sent). Body:
+// {"url":"wss://gateway.discord.gg"}.
+native bool:DCC_FetchGateway(const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /gateway/bot (bot token). Body: {"url":...,"shards":N,
+// "session_start_limit":{"total":...,"remaining":...,
+// "reset_after":...,"max_concurrency":...}}. Informational:
+// the plugin keeps its single gateway connection and does not
+// shard; remaining/reset_after tell you how close the bot is
+// to its daily Identify limit.
+native bool:DCC_FetchGatewayBot(const callback[] = "", const format[] = "", {Float, _}:...);

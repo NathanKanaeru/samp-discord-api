@@ -239,3 +239,73 @@ public DCC_OnTypingStart(DCC_Channel:channel, DCC_Guild:guild,
 		channel_id, guild_id, user_id, timestamp);
 	return 1;
 }
+
+// ---- wave C2 examples (commented: they send/write for real) -------
+// Full send: embeds + components + nonce + two attachments with
+// alt text, one multipart request.
+// DCC_SendMessageFull(EXAMPLE_CHANNEL_ID, "see files",
+//     "{\"embeds\":[{\"title\":\"Report\"}],"
+//     "\"components\":[{\"type\":1,\"components\":[{\"type\":2,"
+//     "\"style\":1,\"label\":\"Open\",\"custom_id\":\"open\"}]}],"
+//     "\"nonce\":\"report-1\",\"enforce_nonce\":true,"
+//     "\"attachments\":["
+//     "{\"file_path\":\"scriptfiles/report.txt\","
+//     "\"description\":\"text report\"},"
+//     "{\"file_path\":\"scriptfiles/chart.png\","
+//     "\"filename\":\"chart.png\",\"description\":\"chart\"}]}",
+//     "OnMessageSent");
+// Forum/media post: thread_name + applied_tags, files as CSV.
+// DCC_SendMessageFull(EXAMPLE_CHANNEL_ID, "post body",
+//     "{\"thread_name\":\"Weekly report\","
+//     "\"applied_tags\":[\"123456789012345681\"],"
+//     "\"files\":\"scriptfiles/a.txt,scriptfiles/b.txt\"}",
+//     "OnMessageSent");
+// Edit: replace components, keep one attachment, upload a new one,
+// drop the rest -- one multipart PATCH. "attachments":[] alone
+// would remove every attachment.
+// DCC_EditMessageFull(EXAMPLE_CHANNEL_ID, EXAMPLE_MESSAGE_ID,
+//     "{\"content\":\"updated\",\"components\":[],"
+//     "\"attachments\":[{\"id\":\"123456789012345682\"},"
+//     "{\"file_path\":\"scriptfiles/new.txt\","
+//     "\"description\":\"replacement\"}]}",
+//     "OnRestDone", "s", "edit full");
+// Full search filter set (202 + retry_after = index not ready).
+// DCC_SearchGuildMessagesEx("123456789012345683",
+//     "{\"content\":\"report\",\"has\":[\"file\",\"-poll\"],"
+//     "\"author_type\":[\"-bot\"],\"pinned\":false,"
+//     "\"sort_by\":\"timestamp\",\"sort_order\":\"desc\","
+//     "\"limit\":25,\"offset\":0,\"include_nsfw\":false}",
+//     "OnHistoryFetched");
+// Widget PNG to disk; callback body {"file_path":...,"bytes":N}.
+// DCC_FetchGuildWidgetPng("123456789012345683", "banner2",
+//     "scriptfiles/widget.png", "OnRestDone", "s", "widget png");
+
+// Delete/reaction Ex forwards fire even for uncached messages.
+// WARNING: for a cached message the legacy DCC_OnMessageDelete /
+// DCC_OnMessageReaction fires first and these fire right after --
+// handle one or the other per action, not both.
+public DCC_OnMessageDeleteEx(DCC_Message:message,
+	DCC_Channel:channel, DCC_Guild:guild, const message_id[],
+	const channel_id[], const guild_id[])
+{
+	printf("[message] deleteEx message=%s channel=%s guild=%s "
+		"cached=%d", message_id, channel_id, guild_id,
+		_:message != _:DCC_INVALID_MESSAGE);
+	return 1;
+}
+
+public DCC_OnMessageReactionEx(DCC_Message:message,
+	DCC_Channel:channel, DCC_Guild:guild, DCC_User:user,
+	DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type,
+	const message_id[], const channel_id[], const guild_id[],
+	const user_id[], const emoji_id[], const emoji_name[],
+	bool:burst, reaction_kind)
+{
+	printf("[message] reactionEx type=%d message=%s channel=%s "
+		"guild=%s user=%s emoji_id=%s emoji_name=%s burst=%d "
+		"kind=%d cached=%d", _:reaction_type, message_id,
+		channel_id, guild_id, user_id, emoji_id, emoji_name,
+		_:burst, reaction_kind,
+		_:message != _:DCC_INVALID_MESSAGE);
+	return 1;
+}

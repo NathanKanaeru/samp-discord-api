@@ -86,6 +86,12 @@ public OnGameModeInit()
 	DCC_ExecuteGitHubWebhook(EXAMPLE_WEBHOOK_ID, EXAMPLE_TOKEN,
 		"{\"action\":\"opened\"}", false, "",
 		"OnRestDone", "s", "execute github");
+	// Preferred GitHub form (wave C3): event_name is sent as
+	// the X-GitHub-Event header, like a real GitHub delivery.
+	DCC_ExecuteGitHubWebhookEx(EXAMPLE_WEBHOOK_ID, EXAMPLE_TOKEN,
+		"{\"ref\":\"refs/heads/main\",\"commits\":[]}",
+		"push", false, "", "OnRestDone", "s",
+		"execute github push");
 
 	// Invite: fetch with counts, manage target users.
 	DCC_GetInvite(EXAMPLE_INVITE, true, true, "",

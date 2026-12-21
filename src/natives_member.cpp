@@ -2042,6 +2042,408 @@ AMX_DEFINE_NATIVE_IMPL(DCC_PermissionsFromString, 3)
 }
 
 
+// ---------------------------------------------------------------------
+// Wave C4: member/user cache fields and CDN URL builders.
+// Synchronous; no request is sent. CDN format "" = auto (a_ hash ->
+// gif, else png), else png/jpg/webp/gif; size 0 = none, else a
+// power of two between 16 and 4096 (see dcc_cdn in Guild.hpp).
+// ---------------------------------------------------------------------
+
+namespace
+{
+	Guild::Member const *CachedMemberOrNull(cell guild_pawn_id,
+		cell user_pawn_id)
+	{
+		if (GuildManager::Peek() == nullptr)
+			return nullptr;
+		Guild_t const &guild =
+			GuildManager::Peek()->FindGuild(guild_pawn_id);
+		if (!guild)
+			return nullptr;
+		return guild->FindMemberByUserId(user_pawn_id);
+	}
+
+	// A truncated URL is useless: dest too small is an error.
+	bool WriteCdnUrlOut(AMX *amx, cell *params, cell dest_param,
+		cell size_param, std::string const &url,
+		const char *native_name)
+	{
+		if (ClampDestSize(params[size_param])
+			< static_cast<cell>(url.size()) + 1)
+		{
+			LogInvalid(native_name, "dest is too small for the URL");
+			return false;
+		}
+		return WriteStringOut(amx, params, dest_param, size_param, url);
+	}
+
+	bool BuildHashCdnUrl(const char *native_name,
+		std::string const &path, std::string const &hash,
+		std::string const &format, cell size, std::string &url)
+	{
+		if (!dcc_cdn::IsValidImageHash(hash))
+		{
+			LogInvalid(native_name,
+				"invalid image hash (expected the hash from the "
+				"Discord object, \"\" means the asset does not exist)");
+			return false;
+		}
+		if (!dcc_cdn::BuildImageUrl(url, path, hash, format,
+				static_cast<int>(size)))
+		{
+			LogInvalid(native_name,
+				"format must be \"\", png, jpg, webp or gif and "
+				"size 0 or a power of two between 16 and 4096");
+			return false;
+		}
+		return true;
+	}
+} // namespace
+
+// native bool:DCC_GetUserBannerColor(DCC_User:user, dest[],
+//     max_size = sizeof dest); // "#rrggbb", "" = none
+AMX_DEFINE_NATIVE_IMPL(DCC_GetUserBannerColor, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetUserBannerColor", params,
+		"drd");
+	if (UserManager::Peek() == nullptr)
+		return 0;
+	User_t const &user = UserManager::Peek()->FindUser(params[1]);
+	if (!user)
+		return 0;
+	return WriteStringOut(amx, params, 2, 3, user->GetBannerColor())
+		? 1 : 0;
+}
+
+// Member cache string getters:
+// (DCC_Guild:guild, DCC_User:user, dest[], max_size = sizeof dest)
+// "" = absent/null in the last member payload.
+#define MEMBER_STRING_GETTER(native, field) \
+	AMX_DEFINE_NATIVE_IMPL(native, 4) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "ddrd"); \
+		Guild::Member const *member = \
+			CachedMemberOrNull(params[1], params[2]); \
+		if (member == nullptr) \
+			return 0; \
+		return WriteStringOut(amx, params, 3, 4, member->field) \
+			? 1 : 0; \
+	}
+MEMBER_STRING_GETTER(DCC_GetGuildMemberAvatar, Avatar)
+MEMBER_STRING_GETTER(DCC_GetGuildMemberBanner, Banner)
+MEMBER_STRING_GETTER(DCC_GetGuildMemberJoinedAt, JoinedAt)
+MEMBER_STRING_GETTER(DCC_GetGuildMemberPremiumSince, PremiumSince)
+MEMBER_STRING_GETTER(DCC_GetGuildMemberCommunicationDisabledUntil,
+	CommunicationDisabledUntil)
+#undef MEMBER_STRING_GETTER
+
+// native bool:DCC_GetGuildMemberFlags(DCC_Guild:guild,
+//     DCC_User:user, &flags_low, &flags_high);
+// DCC_MEMBER_FLAG_* bitfield as a (low, high) pair.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildMemberFlags, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildMemberFlags", params,
+		"ddrr");
+	Guild::Member const *member =
+		CachedMemberOrNull(params[1], params[2]);
+	if (member == nullptr)
+		return 0;
+	cell low = 0, high = 0;
+	SplitU64(member->Flags, low, high);
+	return (WriteCellOut(amx, params, 3, low)
+		&& WriteCellOut(amx, params, 4, high)) ? 1 : 0;
+}
+
+// Member cache bool getters:
+// (DCC_Guild:guild, DCC_User:user, &bool:value)
+#define MEMBER_BOOL_GETTER(native, field) \
+	AMX_DEFINE_NATIVE_IMPL(native, 3) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "ddr"); \
+		Guild::Member const *member = \
+			CachedMemberOrNull(params[1], params[2]); \
+		if (member == nullptr) \
+			return 0; \
+		return WriteCellOut(amx, params, 3, \
+			member->field ? 1 : 0) ? 1 : 0; \
+	}
+MEMBER_BOOL_GETTER(DCC_IsGuildMemberMuted, Mute)
+MEMBER_BOOL_GETTER(DCC_IsGuildMemberDeafened, Deaf)
+MEMBER_BOOL_GETTER(DCC_IsGuildMemberPending, Pending)
+#undef MEMBER_BOOL_GETTER
+
+// native bool:DCC_GetUserAvatarCdnUrl(const user_id[],
+//     const avatar_hash[] = "", const discriminator[] = "",
+//     const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest);
+// Empty avatar_hash yields the default avatar URL (like
+// discord.js displayAvatarURL); format/size then do not apply.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetUserAvatarCdnUrl, 7)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetUserAvatarCdnUrl", params,
+		"ssssdrd");
+	std::string const user_id = StrParam(amx, params, 1);
+	std::string const hash = StrParam(amx, params, 2);
+	if (!CheckSnowflake("DCC_GetUserAvatarCdnUrl", "user_id", user_id))
+		return 0;
+	std::string url;
+	if (hash.empty())
+	{
+		if (!dcc_cdn::BuildDefaultAvatarUrl(url, user_id,
+				StrParam(amx, params, 3)))
+		{
+			LogInvalid("DCC_GetUserAvatarCdnUrl",
+				"discriminator must be \"\", \"0\" or 1..9999");
+			return 0;
+		}
+	}
+	else if (!BuildHashCdnUrl("DCC_GetUserAvatarCdnUrl",
+			"avatars/" + user_id + "/" + hash, hash,
+			StrParam(amx, params, 4), params[5], url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 6, 7, url,
+		"DCC_GetUserAvatarCdnUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetUserBannerCdnUrl(const user_id[],
+//     const banner_hash[], const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest);
+AMX_DEFINE_NATIVE_IMPL(DCC_GetUserBannerCdnUrl, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetUserBannerCdnUrl", params,
+		"sssdrd");
+	std::string const user_id = StrParam(amx, params, 1);
+	std::string const hash = StrParam(amx, params, 2);
+	if (!CheckSnowflake("DCC_GetUserBannerCdnUrl", "user_id", user_id))
+		return 0;
+	std::string url;
+	if (!BuildHashCdnUrl("DCC_GetUserBannerCdnUrl",
+			"banners/" + user_id + "/" + hash, hash,
+			StrParam(amx, params, 3), params[4], url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 5, 6, url,
+		"DCC_GetUserBannerCdnUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetDefaultAvatarCdnUrl(const user_id[],
+//     const discriminator[] = "", dest[],
+//     max_size = sizeof dest);
+AMX_DEFINE_NATIVE_IMPL(DCC_GetDefaultAvatarCdnUrl, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetDefaultAvatarCdnUrl",
+		params, "ssrd");
+	std::string url;
+	if (!dcc_cdn::BuildDefaultAvatarUrl(url,
+			StrParam(amx, params, 1), StrParam(amx, params, 2)))
+	{
+		LogInvalid("DCC_GetDefaultAvatarCdnUrl",
+			"user_id must be a snowflake and discriminator \"\", "
+			"\"0\" or 1..9999");
+		return 0;
+	}
+	return WriteCdnUrlOut(amx, params, 3, 4, url,
+		"DCC_GetDefaultAvatarCdnUrl") ? 1 : 0;
+}
+
+// Member avatar/banner string builders:
+// (const guild_id[], const user_id[], const hash[],
+//  const format[] = "", size = 0, dest[], max_size = sizeof dest)
+// guilds/{guild}/users/{user}/avatars|banners/{hash}
+#define MEMBER_CDN_NATIVE(native, segment) \
+	AMX_DEFINE_NATIVE_IMPL(native, 7) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "ssssdrd"); \
+		std::string const guild_id = StrParam(amx, params, 1); \
+		std::string const user_id = StrParam(amx, params, 2); \
+		std::string const hash = StrParam(amx, params, 3); \
+		if (!CheckSnowflake(#native, "guild_id", guild_id) \
+			|| !CheckSnowflake(#native, "user_id", user_id)) \
+			return 0; \
+		std::string url; \
+		if (!BuildHashCdnUrl(#native, \
+				"guilds/" + guild_id + "/users/" + user_id \
+					+ "/" segment "/" + hash, \
+				hash, StrParam(amx, params, 4), params[5], url)) \
+			return 0; \
+		return WriteCdnUrlOut(amx, params, 6, 7, url, #native) \
+			? 1 : 0; \
+	}
+MEMBER_CDN_NATIVE(DCC_GetMemberAvatarCdnUrl, "avatars")
+MEMBER_CDN_NATIVE(DCC_GetMemberBannerCdnUrl, "banners")
+#undef MEMBER_CDN_NATIVE
+
+// native bool:DCC_GetRoleIconCdnUrl(const role_id[],
+//     const icon_hash[], const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest);
+AMX_DEFINE_NATIVE_IMPL(DCC_GetRoleIconCdnUrl, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetRoleIconCdnUrl", params,
+		"sssdrd");
+	std::string const role_id = StrParam(amx, params, 1);
+	std::string const hash = StrParam(amx, params, 2);
+	if (!CheckSnowflake("DCC_GetRoleIconCdnUrl", "role_id", role_id))
+		return 0;
+	std::string url;
+	if (!BuildHashCdnUrl("DCC_GetRoleIconCdnUrl",
+			"role-icons/" + role_id + "/" + hash, hash,
+			StrParam(amx, params, 3), params[4], url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 5, 6, url,
+		"DCC_GetRoleIconCdnUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetCachedUserAvatarUrl(DCC_User:user,
+//     const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest);
+// Falls back to the default avatar when the user has none.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedUserAvatarUrl, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedUserAvatarUrl",
+		params, "dsdrd");
+	if (UserManager::Peek() == nullptr)
+		return 0;
+	User_t const &user = UserManager::Peek()->FindUser(params[1]);
+	if (!user)
+		return 0;
+	std::string url;
+	if (user->GetAvatar().empty())
+	{
+		if (!dcc_cdn::BuildDefaultAvatarUrl(url, user->GetId(),
+				user->GetDiscriminator()))
+			return 0;
+	}
+	else if (!BuildHashCdnUrl("DCC_GetCachedUserAvatarUrl",
+			"avatars/" + user->GetId() + "/" + user->GetAvatar(),
+			user->GetAvatar(), StrParam(amx, params, 2), params[3],
+			url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 4, 5, url,
+		"DCC_GetCachedUserAvatarUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetCachedUserBannerUrl(DCC_User:user,
+//     const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest); // false = no banner
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedUserBannerUrl, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedUserBannerUrl",
+		params, "dsdrd");
+	if (UserManager::Peek() == nullptr)
+		return 0;
+	User_t const &user = UserManager::Peek()->FindUser(params[1]);
+	if (!user || user->GetBanner().empty())
+		return 0;
+	std::string url;
+	if (!BuildHashCdnUrl("DCC_GetCachedUserBannerUrl",
+			"banners/" + user->GetId() + "/" + user->GetBanner(),
+			user->GetBanner(), StrParam(amx, params, 2), params[3],
+			url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 4, 5, url,
+		"DCC_GetCachedUserBannerUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetCachedMemberAvatarUrl(DCC_Guild:guild,
+//     DCC_User:user, const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest);
+// Per-guild avatar, falling back to the user avatar and then the
+// default avatar (discord.js displayAvatarURL chain). The member
+// must be cached; the user handle must resolve for the fallback.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedMemberAvatarUrl, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedMemberAvatarUrl",
+		params, "ddsdrd");
+	if (GuildManager::Peek() == nullptr
+		|| UserManager::Peek() == nullptr)
+		return 0;
+	Guild_t const &guild =
+		GuildManager::Peek()->FindGuild(params[1]);
+	User_t const &user = UserManager::Peek()->FindUser(params[2]);
+	if (!guild || !user)
+		return 0;
+	Guild::Member const *member =
+		guild->FindMemberByUserId(params[2]);
+	if (member == nullptr)
+		return 0;
+	std::string url;
+	if (!member->Avatar.empty())
+	{
+		if (!BuildHashCdnUrl("DCC_GetCachedMemberAvatarUrl",
+				"guilds/" + guild->GetId() + "/users/" + user->GetId()
+					+ "/avatars/" + member->Avatar,
+				member->Avatar, StrParam(amx, params, 3),
+				params[4], url))
+			return 0;
+	}
+	else if (!user->GetAvatar().empty())
+	{
+		if (!BuildHashCdnUrl("DCC_GetCachedMemberAvatarUrl",
+				"avatars/" + user->GetId() + "/" + user->GetAvatar(),
+				user->GetAvatar(), StrParam(amx, params, 3),
+				params[4], url))
+			return 0;
+	}
+	else if (!dcc_cdn::BuildDefaultAvatarUrl(url, user->GetId(),
+			user->GetDiscriminator()))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 5, 6, url,
+		"DCC_GetCachedMemberAvatarUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetCachedMemberBannerUrl(DCC_Guild:guild,
+//     DCC_User:user, const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest);
+// Per-guild banner only (no user-banner fallback, matching
+// discord.js GuildMember bannerURL); false = none.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedMemberBannerUrl, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedMemberBannerUrl",
+		params, "ddsdrd");
+	if (GuildManager::Peek() == nullptr
+		|| UserManager::Peek() == nullptr)
+		return 0;
+	Guild_t const &guild =
+		GuildManager::Peek()->FindGuild(params[1]);
+	User_t const &user = UserManager::Peek()->FindUser(params[2]);
+	if (!guild || !user)
+		return 0;
+	Guild::Member const *member =
+		guild->FindMemberByUserId(params[2]);
+	if (member == nullptr || member->Banner.empty())
+		return 0;
+	std::string url;
+	if (!BuildHashCdnUrl("DCC_GetCachedMemberBannerUrl",
+			"guilds/" + guild->GetId() + "/users/" + user->GetId()
+				+ "/banners/" + member->Banner,
+			member->Banner, StrParam(amx, params, 3), params[4],
+			url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 5, 6, url,
+		"DCC_GetCachedMemberBannerUrl") ? 1 : 0;
+}
+
+// native bool:DCC_GetCachedRoleIconUrl(DCC_Role:role,
+//     const format[] = "", size = 0, dest[],
+//     max_size = sizeof dest); // false = role has no icon
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedRoleIconUrl, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedRoleIconUrl", params,
+		"dsdrd");
+	if (RoleManager::Peek() == nullptr)
+		return 0;
+	Role_t const &role = RoleManager::Peek()->FindRole(params[1]);
+	if (!role || role->GetIcon().empty())
+		return 0;
+	std::string url;
+	if (!BuildHashCdnUrl("DCC_GetCachedRoleIconUrl",
+			"role-icons/" + role->GetId() + "/" + role->GetIcon(),
+			role->GetIcon(), StrParam(amx, params, 2), params[3],
+			url))
+		return 0;
+	return WriteCdnUrlOut(amx, params, 4, 5, url,
+		"DCC_GetCachedRoleIconUrl") ? 1 : 0;
+}
+
 // Registration table (see natives_member.hpp for integrator wiring).
 const AMX_NATIVE_INFO member_native_list[] = {
 	{ "DCC_FetchGuildMember", Native::DCC_FetchGuildMember },
@@ -2104,5 +2506,37 @@ const AMX_NATIVE_INFO member_native_list[] = {
 	{ "DCC_PermissionHasAny", Native::DCC_PermissionHasAny },
 	{ "DCC_PermissionsToString", Native::DCC_PermissionsToString },
 	{ "DCC_PermissionsFromString", Native::DCC_PermissionsFromString },
+	{ "DCC_GetUserBannerColor", Native::DCC_GetUserBannerColor },
+	{ "DCC_GetGuildMemberAvatar", Native::DCC_GetGuildMemberAvatar },
+	{ "DCC_GetGuildMemberBanner", Native::DCC_GetGuildMemberBanner },
+	{ "DCC_GetGuildMemberFlags", Native::DCC_GetGuildMemberFlags },
+	{ "DCC_GetGuildMemberJoinedAt",
+		Native::DCC_GetGuildMemberJoinedAt },
+	{ "DCC_GetGuildMemberPremiumSince",
+		Native::DCC_GetGuildMemberPremiumSince },
+	{ "DCC_GetGuildMemberCommunicationDisabledUntil",
+		Native::DCC_GetGuildMemberCommunicationDisabledUntil },
+	{ "DCC_IsGuildMemberMuted", Native::DCC_IsGuildMemberMuted },
+	{ "DCC_IsGuildMemberDeafened",
+		Native::DCC_IsGuildMemberDeafened },
+	{ "DCC_IsGuildMemberPending", Native::DCC_IsGuildMemberPending },
+	{ "DCC_GetUserAvatarCdnUrl", Native::DCC_GetUserAvatarCdnUrl },
+	{ "DCC_GetUserBannerCdnUrl", Native::DCC_GetUserBannerCdnUrl },
+	{ "DCC_GetDefaultAvatarCdnUrl",
+		Native::DCC_GetDefaultAvatarCdnUrl },
+	{ "DCC_GetMemberAvatarCdnUrl",
+		Native::DCC_GetMemberAvatarCdnUrl },
+	{ "DCC_GetMemberBannerCdnUrl",
+		Native::DCC_GetMemberBannerCdnUrl },
+	{ "DCC_GetRoleIconCdnUrl", Native::DCC_GetRoleIconCdnUrl },
+	{ "DCC_GetCachedUserAvatarUrl",
+		Native::DCC_GetCachedUserAvatarUrl },
+	{ "DCC_GetCachedUserBannerUrl",
+		Native::DCC_GetCachedUserBannerUrl },
+	{ "DCC_GetCachedMemberAvatarUrl",
+		Native::DCC_GetCachedMemberAvatarUrl },
+	{ "DCC_GetCachedMemberBannerUrl",
+		Native::DCC_GetCachedMemberBannerUrl },
+	{ "DCC_GetCachedRoleIconUrl", Native::DCC_GetCachedRoleIconUrl },
 	{ NULL, NULL }
 };

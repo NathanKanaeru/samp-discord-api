@@ -5,6 +5,7 @@
 #include "Role.hpp"
 #include "PawnDispatcher.hpp"
 #include "Logger.hpp"
+#include "SampConfigReader.hpp"
 #include "utils.hpp"
 
 #include <unordered_map>
@@ -43,6 +44,155 @@ namespace
 		CreatedRoleIdGuard(CreatedRoleIdGuard const &) = delete;
 		CreatedRoleIdGuard &operator=(CreatedRoleIdGuard const &) = delete;
 	};
+}
+
+// ---------------------------------------------------------------------------
+// CDN URL builders (see Guild.hpp for the contract).
+// ---------------------------------------------------------------------------
+namespace dcc_cdn
+{
+	bool IsValidImageHash(std::string const &hash)
+	{
+		if (hash.empty() || hash.size() > 128)
+			return false;
+		for (char const c : hash)
+		{
+			bool const allowed = (c >= 'A' && c <= 'Z')
+				|| (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+				|| c == '_';
+			if (!allowed)
+				return false;
+		}
+		return true;
+	}
+
+	bool IsValidCdnSize(int size)
+	{
+		return size == 0
+			|| (size >= 16 && size <= 4096 && (size & (size - 1)) == 0);
+	}
+
+	bool IsAnimatedHash(std::string const &hash)
+	{
+		return hash.size() > 2 && hash[0] == 'a' && hash[1] == '_';
+	}
+
+	bool BuildImageUrl(std::string &out, std::string const &path,
+		std::string const &animated_hash, std::string const &format,
+		int size, bool animated)
+	{
+		if (path.empty() || !IsValidCdnSize(size))
+			return false;
+		bool const is_animated = animated || IsAnimatedHash(animated_hash);
+		std::string ext;
+		if (format.empty())
+			ext = is_animated ? "gif" : "png";
+		else if (format == "png" || format == "jpg"
+			|| format == "webp" || format == "gif")
+			ext = format;
+		else
+			return false;
+
+		std::string url = "https://cdn.discordapp.com/" + path
+			+ "." + ext;
+		bool first_query = true;
+		if (size != 0)
+		{
+			url += "?size=" + std::to_string(size);
+			first_query = false;
+		}
+		// Animated WebP needs the explicit opt-in; .gif animates on
+		// its own and static formats ignore the parameter.
+		if (ext == "webp" && is_animated)
+			url += first_query ? "?animated=true" : "&animated=true";
+		out = std::move(url);
+		return true;
+	}
+
+	int DefaultAvatarIndex(std::string const &user_id,
+		std::string const &discriminator)
+	{
+		std::uint64_t id = 0;
+		if (!utils::ParseSnowflake(user_id, id) || id == 0)
+			return -1;
+		if (discriminator.empty() || discriminator == "0")
+			return static_cast<int>((id >> 22) % 6);
+		std::uint64_t disc = 0;
+		if (!utils::ParseSnowflake(discriminator, disc) || disc > 9999)
+			return -1;
+		return static_cast<int>(disc % 5);
+	}
+
+	bool BuildDefaultAvatarUrl(std::string &out,
+		std::string const &user_id, std::string const &discriminator)
+	{
+		int const index = DefaultAvatarIndex(user_id, discriminator);
+		if (index < 0)
+			return false;
+		out = "https://cdn.discordapp.com/embed/avatars/"
+			+ std::to_string(index) + ".png";
+		return true;
+	}
+}
+
+namespace
+{
+	// Voice-state object (GUILD_CREATE voice_states[] entry or
+	// VOICE_STATE_UPDATE payload) -> cache entry. channel_id is
+	// passed in because the two callers validate it differently
+	// (null means "left voice" in both). session_id is not cached.
+	GuildManager::CachedVoiceState VoiceStateFromJson(json const &data,
+		Snowflake_t const &channel_id)
+	{
+		using State = GuildManager::CachedVoiceState;
+		State state;
+		state.ChannelId = channel_id;
+		bool flag = false;
+		if (utils::TryGetJsonBool(data, "mute", flag) && flag)
+			state.Flags |= State::FLAG_MUTE;
+		if (utils::TryGetJsonBool(data, "deaf", flag) && flag)
+			state.Flags |= State::FLAG_DEAF;
+		if (utils::TryGetJsonBool(data, "self_mute", flag) && flag)
+			state.Flags |= State::FLAG_SELF_MUTE;
+		if (utils::TryGetJsonBool(data, "self_deaf", flag) && flag)
+			state.Flags |= State::FLAG_SELF_DEAF;
+		if (utils::TryGetJsonBool(data, "self_stream", flag) && flag)
+			state.Flags |= State::FLAG_SELF_STREAM;
+		if (utils::TryGetJsonBool(data, "self_video", flag) && flag)
+			state.Flags |= State::FLAG_SELF_VIDEO;
+		if (utils::TryGetJsonBool(data, "suppress", flag) && flag)
+			state.Flags |= State::FLAG_SUPPRESS;
+		utils::TryGetJsonString(data, "request_to_speak_timestamp",
+			state.RequestToSpeakTimestamp);
+		if (state.RequestToSpeakTimestamp.size() > 64)
+			state.RequestToSpeakTimestamp.clear();
+		return state;
+	}
+
+	// server.cfg "discord_expose_voice_token 1" opt-in (default off).
+	// Read on every VOICE_SERVER_UPDATE so the safe default cannot
+	// be latched on by an earlier config; the reader caches the
+	// file content, so this is a short string scan.
+	bool ExposeVoiceToken()
+	{
+		SampConfigReader *reader = SampConfigReader::Peek();
+		if (reader == nullptr)
+			return false;
+		std::string value;
+		if (!reader->GetVar("discord_expose_voice_token", value))
+			return false;
+		// First whitespace-separated token, lower-cased.
+		std::string token;
+		for (char const c : value)
+		{
+			if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+				break;
+			token.push_back((c >= 'A' && c <= 'Z')
+				? static_cast<char>(c - 'A' + 'a') : c);
+		}
+		return token == "1" || token == "true" || token == "yes"
+			|| token == "on";
+	}
 }
 
 Guild::Guild(GuildId_t pawn_id, json const &data) :
@@ -155,6 +305,14 @@ Guild::Guild(GuildId_t pawn_id, json const &data) :
 				continue;
 			}
 
+			// Seed the snowflake voice-state cache (wave C4);
+			// the constructor runs on the main thread.
+			if (GuildManager::Peek() != nullptr
+				&& utils::IsValidSnowflake(channel_id)
+				&& utils::IsValidSnowflake(user_id))
+				GuildManager::Peek()->NoteVoiceState(m_Id, user_id,
+					VoiceStateFromJson(v, channel_id));
+
 			if (ChannelManager::Peek() == nullptr
 				|| UserManager::Peek() == nullptr)
 				break;
@@ -254,6 +412,36 @@ void Guild::Member::Update(json const &data)
 				"invalid JSON: invalid datatype for \"nick\" in \"{}\"",
 				utils::DumpJsonForLog(data));
 	}
+
+	// Wave C4 fields: string sets, explicit null clears, absent or
+	// mistyped keeps the previous value (partial member payloads
+	// such as GUILD_MEMBER_UPDATE omit most of these).
+	auto update_nullable = [&data](const char *key, std::string &dest)
+	{
+		json const *value = utils::FindJsonValue(data, key);
+		if (value == nullptr)
+			return;
+		if (value->is_null())
+			dest.clear();
+		else if (value->is_string() && value->get<std::string>().size() <= 128)
+			dest = value->get<std::string>();
+	};
+	update_nullable("avatar", Avatar);
+	update_nullable("banner", Banner);
+	update_nullable("joined_at", JoinedAt);
+	update_nullable("premium_since", PremiumSince);
+	update_nullable("communication_disabled_until",
+		CommunicationDisabledUntil);
+	std::uint64_t flags = Flags;
+	if (utils::TryGetJsonUInt(data, "flags", flags, flags))
+		Flags = flags;
+	bool flag = false;
+	if (utils::TryGetJsonBool(data, "deaf", flag))
+		Deaf = flag;
+	if (utils::TryGetJsonBool(data, "mute", flag))
+		Mute = flag;
+	if (utils::TryGetJsonBool(data, "pending", flag))
+		Pending = flag;
 }
 
 void Guild::Member::UpdatePresence(std::string const &status)
@@ -367,6 +555,7 @@ void Guild::Update(json const &data)
 	UpdateNullableString(data, "icon", m_Icon);
 	UpdateNullableString(data, "banner", m_Banner);
 	UpdateNullableString(data, "splash", m_Splash);
+	UpdateNullableString(data, "discovery_splash", m_DiscoverySplash);
 	UpdateNullableString(data, "vanity_url_code", m_VanityUrlCode);
 	utils::TryGetJsonString(data, "preferred_locale",
 		m_PreferredLocale, m_PreferredLocale);
@@ -660,6 +849,16 @@ Guild::Member const &Guild::FindMember(Snowflake_t const &member)
 			return m;
 	}
 	return invalid_member;
+}
+
+Guild::Member const *Guild::FindMemberByUserId(UserId_t userid) const
+{
+	if (userid == INVALID_USER_ID)
+		return nullptr;
+	for (auto const &m : m_Members)
+		if (m.UserId == userid)
+			return &m;
+	return nullptr;
 }
 
 namespace
@@ -1275,13 +1474,21 @@ void GuildManager::Initialize()
 			return;
 		}
 
+		// Wave C4: full voice state for the snowflake cache,
+		// extracted here so the dispatched lambda stays plain data.
+		auto const voice_state = VoiceStateFromJson(data, channel_id);
+
 		if (PawnDispatcher *dispatcher = PawnDispatcher::Peek())
-		dispatcher->Dispatch([guild_id, user_id, channel_id]() mutable
+		dispatcher->Dispatch([guild_id, user_id, channel_id,
+			voice_state]() mutable
 		{
 			GuildManager *mgr = GuildManager::Peek();
 			if (mgr == nullptr || UserManager::Peek() == nullptr
 				|| ChannelManager::Peek() == nullptr)
 				return;
+			// Cache first, even when guild/user/channel are not
+			// in the object cache (the getters are snowflake-keyed).
+			mgr->NoteVoiceState(guild_id, user_id, voice_state);
 			auto const &guild = mgr->FindGuildById(guild_id);
 			if (!guild)
 			{
@@ -1635,6 +1842,246 @@ void GuildManager::Initialize()
 				sticker_count);
 		}, "GUILD_STICKERS_UPDATE");
 	});
+
+	// ------------------------------------------------------------------
+	// Wave C4 voice dispatch. Signalling only: these forwards plus
+	// DCC_UpdateVoiceState (op 4) are the boundary of this wave.
+	// There is still no voice gateway / UDP / Opus transport, so a
+	// gamemode cannot play or receive audio with these alone (see
+	// the wave report). Parameters are snowflake strings ("" when
+	// Discord omits the id), like the other phase-2 forwards.
+	// ------------------------------------------------------------------
+
+	// VOICE_SERVER_UPDATE {token, guild_id, endpoint}. The token is
+	// a short-lived voice credential: discord.js exposes it to the
+	// voice transport, but a Pawn gamemode has no transport, so by
+	// default it is dropped on this thread and the forward receives
+	// "". Only server.cfg "discord_expose_voice_token 1" passes it
+	// through (for an external voice process the operator runs);
+	// it is never cached and never logged. endpoint is "" when
+	// Discord sends null (voice server gone / moving).
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::VOICE_SERVER_UPDATE, [](json const &data)
+	{
+		Snowflake_t guild_id;
+		if (!GetOptionalSnowflakeField(data, "guild_id", guild_id))
+		{
+			// No payload dump here: it contains the voice token.
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected snowflake \"guild_id\" in "
+				"VOICE_SERVER_UPDATE");
+			return;
+		}
+		std::string endpoint;
+		json const *endpoint_json = utils::FindJsonValue(data, "endpoint");
+		if (endpoint_json != nullptr && !endpoint_json->is_null())
+		{
+			if (!endpoint_json->is_string()
+				|| endpoint_json->get<std::string>().size() > 255)
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"invalid JSON: expected string-or-null "
+					"\"endpoint\" in VOICE_SERVER_UPDATE");
+				return;
+			}
+			endpoint = endpoint_json->get<std::string>();
+			for (unsigned char const c : endpoint)
+				if (c <= 0x20 || c == 0x7F)
+					endpoint.clear();
+		}
+		std::string token;
+		if (ExposeVoiceToken())
+		{
+			utils::TryGetJsonString(data, "token", token);
+			if (token.size() > 512)
+				token.clear();
+			for (unsigned char const c : token)
+				if (c <= 0x20 || c == 0x7F)
+					token.clear();
+		}
+		DispatchToMain([guild_id, endpoint, token]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			if (!guild_id.empty())
+				mgr->NoteVoiceServer(guild_id, endpoint);
+			// forward DCC_OnVoiceServerUpdate(const guild_id[],
+			//     const endpoint[], const token[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnVoiceServerUpdate", guild_id.c_str(),
+				endpoint.c_str(), token.c_str());
+		}, "VOICE_SERVER_UPDATE");
+	});
+
+	// VOICE_CHANNEL_EFFECT_SEND {channel_id, guild_id, user_id,
+	// emoji?, animation_type?, animation_id?, sound_id?,
+	// sound_volume?}. Emoji reaction or soundboard sound in a
+	// voice channel the bot is connected to. animation_* are -1
+	// and sound_volume -1.0 when absent; emoji_id "" for a unicode
+	// emoji (name carries the character) or no emoji.
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::VOICE_CHANNEL_EFFECT_SEND,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, channel_id, user_id;
+		if (!GetOptionalSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "channel_id", channel_id)
+			|| !GetSnowflakeField(data, "user_id", user_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected \"channel_id\" and "
+				"\"user_id\" in \"{}\"", utils::DumpJsonForLog(data));
+			return;
+		}
+		std::string emoji_id, emoji_name;
+		bool emoji_animated = false;
+		json emoji_json;
+		if (utils::TryGetJsonObject(data, "emoji", emoji_json))
+		{
+			// id is a snowflake string, or null for unicode emoji.
+			utils::TryGetJsonString(emoji_json, "id", emoji_id);
+			if (!emoji_id.empty()
+				&& !utils::IsValidSnowflake(emoji_id))
+				emoji_id.clear();
+			emoji_name = GetOptionalStringField(emoji_json, "name");
+			utils::TryGetJsonBool(emoji_json, "animated",
+				emoji_animated);
+		}
+		int const animation_type =
+			GetOptionalIntField(data, "animation_type", -1);
+		int const animation_id =
+			GetOptionalIntField(data, "animation_id", -1);
+		// sound_id arrives as a snowflake string in current
+		// payloads; accept an unsigned integer too.
+		std::string sound_id;
+		if (!utils::TryGetJsonString(data, "sound_id", sound_id))
+		{
+			std::uint64_t sound_value = 0;
+			if (utils::TryGetJsonUInt(data, "sound_id", sound_value)
+				&& sound_value != 0)
+				sound_id = std::to_string(sound_value);
+		}
+		if (!sound_id.empty() && !utils::IsValidSnowflake(sound_id))
+			sound_id.clear();
+		double sound_volume = -1.0;
+		utils::TryGetJsonDouble(data, "sound_volume", sound_volume,
+			-1.0);
+		if (!(sound_volume >= 0.0 && sound_volume <= 1.0))
+			sound_volume = -1.0;
+		DispatchToMain([guild_id, channel_id, user_id, emoji_id,
+			emoji_name, emoji_animated, animation_type, animation_id,
+			sound_id, sound_volume]()
+		{
+			// forward DCC_OnVoiceChannelEffectSend(
+			//     const guild_id[], const channel_id[],
+			//     const user_id[], const emoji_id[],
+			//     const emoji_name[], bool:emoji_animated,
+			//     animation_type, animation_id,
+			//     const sound_id[], Float:sound_volume);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnVoiceChannelEffectSend", guild_id.c_str(),
+				channel_id.c_str(), user_id.c_str(),
+				emoji_id.c_str(), emoji_name.c_str(),
+				emoji_animated ? 1 : 0, animation_type,
+				animation_id, sound_id.c_str(),
+				static_cast<float>(sound_volume));
+		}, "VOICE_CHANNEL_EFFECT_SEND");
+	});
+
+	// VOICE_CHANNEL_STATUS_UPDATE {id, guild_id, status}. id is the
+	// voice channel; status "" = cleared. Cached for
+	// DCC_GetCachedVoiceChannelStatus.
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::VOICE_CHANNEL_STATUS_UPDATE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, channel_id;
+		if (!GetOptionalSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "id", channel_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected channel \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		// Voice channel statuses are short; cap like other strings.
+		std::string status = GetOptionalStringField(data, "status");
+		DispatchToMain([guild_id, channel_id, status]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			mgr->NoteVoiceChannelStatus(guild_id, channel_id, status);
+			// forward DCC_OnVoiceChannelStatusUpdate(
+			//     const guild_id[], const channel_id[],
+			//     const status[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnVoiceChannelStatusUpdate", guild_id.c_str(),
+				channel_id.c_str(), status.c_str());
+		}, "VOICE_CHANNEL_STATUS_UPDATE");
+	});
+
+	// VOICE_CHANNEL_START_TIME_UPDATE {id, guild_id,
+	// voice_start_time}. voice_start_time is forwarded as text:
+	// Discord sends unix seconds (integer, as in CHANNEL_INFO) in
+	// current payloads and an ISO8601 string in some client
+	// libraries' models, so both shapes are accepted; "" = the
+	// channel's voice session ended / field absent. Cached for
+	// DCC_GetCachedVoiceChannelStartTime.
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::VOICE_CHANNEL_START_TIME_UPDATE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id, channel_id;
+		if (!GetOptionalSnowflakeField(data, "guild_id", guild_id)
+			|| !GetSnowflakeField(data, "id", channel_id))
+		{
+			Logger::Get()->Log(samplog_LogLevel::ERROR,
+				"invalid JSON: expected channel \"id\" in \"{}\"",
+				utils::DumpJsonForLog(data));
+			return;
+		}
+		std::string start_time;
+		json const *start_json =
+			utils::FindJsonValue(data, "voice_start_time");
+		if (start_json != nullptr && !start_json->is_null())
+		{
+			if (start_json->is_string())
+			{
+				start_time = start_json->get<std::string>();
+				if (start_time.size() > 64)
+					start_time.clear();
+			}
+			else if (start_json->is_number_unsigned()
+				|| start_json->is_number_integer())
+			{
+				std::int64_t value = 0;
+				if (utils::TryGetJsonInt(data, "voice_start_time",
+						value) && value > 0)
+					start_time = std::to_string(value);
+			}
+		}
+		DispatchToMain([guild_id, channel_id, start_time]()
+		{
+			GuildManager *mgr = GuildManager::Peek();
+			if (mgr == nullptr)
+				return;
+			mgr->NoteVoiceChannelStartTime(guild_id, channel_id,
+				start_time);
+			// forward DCC_OnVoiceChannelStartTimeUpdate(
+			//     const guild_id[], const channel_id[],
+			//     const voice_start_time[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnVoiceChannelStartTimeUpdate",
+				guild_id.c_str(), channel_id.c_str(),
+				start_time.c_str());
+		}, "VOICE_CHANNEL_START_TIME_UPDATE");
+	});
 }
 
 bool GuildManager::IsInitialized()
@@ -1831,6 +2278,16 @@ void GuildManager::DeleteGuild(Guild_t const &guild)
 		&& index_it->second == guild->GetPawnId())
 		m_GuildIndex.erase(index_it);
 	m_Bans.erase(guild->GetId());
+	m_VoiceServers.erase(guild->GetId());
+	m_VoiceStates.erase(guild->GetId());
+	for (auto it = m_VoiceChannels.begin();
+		it != m_VoiceChannels.end(); )
+	{
+		if (it->second.GuildId == guild->GetId())
+			it = m_VoiceChannels.erase(it);
+		else
+			++it;
+	}
 	for (auto it = m_Invites.begin(); it != m_Invites.end(); )
 	{
 		if (it->second.GuildId == guild->GetId())
@@ -1994,4 +2451,104 @@ GuildManager::CachedInvite const *GuildManager::FindCachedInvite(
 {
 	auto const it = m_Invites.find(code);
 	return it == m_Invites.end() ? nullptr : &it->second;
+}
+
+// ---------------------------------------------------------------------------
+// Voice caches (wave C4, main thread only). Same bounded-eviction
+// approach as the ban/invite caches above. The voice token is never
+// stored here (see Guild.hpp).
+// ---------------------------------------------------------------------------
+namespace
+{
+	constexpr std::size_t kMaxCachedVoiceGuilds = 1000;
+	constexpr std::size_t kMaxCachedVoiceChannels = 10000;
+	constexpr std::size_t kMaxCachedVoiceStatesPerGuild = 10000;
+}
+
+void GuildManager::NoteVoiceServer(Snowflake_t const &guild_id,
+	std::string const &endpoint)
+{
+	if (!utils::IsValidSnowflake(guild_id) || endpoint.size() > 255)
+		return;
+	if (m_VoiceServers.find(guild_id) == m_VoiceServers.end()
+		&& m_VoiceServers.size() >= kMaxCachedVoiceGuilds)
+		m_VoiceServers.erase(m_VoiceServers.begin());
+	m_VoiceServers[guild_id].Endpoint = endpoint;
+}
+
+GuildManager::CachedVoiceServer const *
+GuildManager::FindCachedVoiceServer(Snowflake_t const &guild_id) const
+{
+	auto const it = m_VoiceServers.find(guild_id);
+	return it == m_VoiceServers.end() ? nullptr : &it->second;
+}
+
+void GuildManager::NoteVoiceChannelStatus(Snowflake_t const &guild_id,
+	Snowflake_t const &channel_id, std::string const &status)
+{
+	if (!utils::IsValidSnowflake(channel_id) || status.size() > 1024)
+		return;
+	if (m_VoiceChannels.find(channel_id) == m_VoiceChannels.end()
+		&& m_VoiceChannels.size() >= kMaxCachedVoiceChannels)
+		m_VoiceChannels.erase(m_VoiceChannels.begin());
+	auto &entry = m_VoiceChannels[channel_id];
+	if (!guild_id.empty())
+		entry.GuildId = guild_id;
+	entry.Status = status;
+	entry.StatusKnown = true;
+}
+
+void GuildManager::NoteVoiceChannelStartTime(
+	Snowflake_t const &guild_id, Snowflake_t const &channel_id,
+	std::string const &start_time)
+{
+	if (!utils::IsValidSnowflake(channel_id)
+		|| start_time.size() > 64)
+		return;
+	if (m_VoiceChannels.find(channel_id) == m_VoiceChannels.end()
+		&& m_VoiceChannels.size() >= kMaxCachedVoiceChannels)
+		m_VoiceChannels.erase(m_VoiceChannels.begin());
+	auto &entry = m_VoiceChannels[channel_id];
+	if (!guild_id.empty())
+		entry.GuildId = guild_id;
+	entry.VoiceStartTime = start_time;
+	entry.VoiceStartTimeKnown = true;
+}
+
+GuildManager::CachedVoiceChannel const *
+GuildManager::FindCachedVoiceChannel(
+	Snowflake_t const &channel_id) const
+{
+	auto const it = m_VoiceChannels.find(channel_id);
+	return it == m_VoiceChannels.end() ? nullptr : &it->second;
+}
+
+void GuildManager::NoteVoiceState(Snowflake_t const &guild_id,
+	Snowflake_t const &user_id, CachedVoiceState state)
+{
+	if (!utils::IsValidSnowflake(guild_id)
+		|| !utils::IsValidSnowflake(user_id))
+		return;
+	if (!state.ChannelId.empty()
+		&& !utils::IsValidSnowflake(state.ChannelId))
+		state.ChannelId.clear();
+	if (m_VoiceStates.find(guild_id) == m_VoiceStates.end()
+		&& m_VoiceStates.size() >= kMaxCachedVoiceGuilds)
+		m_VoiceStates.erase(m_VoiceStates.begin());
+	auto &guild_states = m_VoiceStates[guild_id];
+	if (guild_states.find(user_id) == guild_states.end()
+		&& guild_states.size() >= kMaxCachedVoiceStatesPerGuild)
+		guild_states.erase(guild_states.begin());
+	guild_states[user_id] = std::move(state);
+}
+
+GuildManager::CachedVoiceState const *
+GuildManager::FindCachedVoiceState(Snowflake_t const &guild_id,
+	Snowflake_t const &user_id) const
+{
+	auto const guild_it = m_VoiceStates.find(guild_id);
+	if (guild_it == m_VoiceStates.end())
+		return nullptr;
+	auto const it = guild_it->second.find(user_id);
+	return it == guild_it->second.end() ? nullptr : &it->second;
 }

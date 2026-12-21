@@ -30,10 +30,20 @@
 //    The interaction token is copied into the request path
 //    internally; it is never exposed to Pawn and never logged
 //    (log lines carry only the redacted route template). The pawn
-//    id is only valid while the forward that delivered it
-//    (command callback, DCC_OnInteraction, DCC_OnAutocomplete) is
-//    running, exactly like DCC_SendInteractionMessage: queue the
-//    response/followup calls synchronously inside that forward.
+//    id stays valid for 15 minutes after the delivering forward
+//    (command callback, DCC_OnInteraction, DCC_OnAutocomplete),
+//    matching the token lifetime, so response/followup natives
+//    also work later from a timer or a REST callback; after that
+//    (or registry-cap eviction) the id is invalid again.
+//  * Application commands are auto-deferred (type 5) before
+//    their callback unless disabled via server.cfg
+//    discord_auto_defer_commands 0 or DCC_SetAutoDeferCommands;
+//    with auto-defer off the script owns the initial response
+//    and must send it within Discord's 3-second window.
+//  * The gateway natives at the bottom (DCC_RequestGuildMembers,
+//    DCC_SetBotActivityEx, auto-defer toggle) live in this list
+//    because it is the registered table this slice owns; they
+//    are not REST natives and have no (status, body) callback.
 
 #include "natives.hpp"
 
@@ -72,6 +82,16 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetInteractionType);
 	AMX_DECLARE_NATIVE(DCC_GetInteractionId);
 	AMX_DECLARE_NATIVE(DCC_GetInteractionFocusedOption);
+	AMX_DECLARE_NATIVE(DCC_GetInteractionLocale);
+	AMX_DECLARE_NATIVE(DCC_GetInteractionResolved);
+	AMX_DECLARE_NATIVE(DCC_GetInteractionEntitlements);
+	AMX_DECLARE_NATIVE(DCC_GetInteractionAuthorizingOwners);
+
+	// Gateway / presence / auto-defer (wave C1)
+	AMX_DECLARE_NATIVE(DCC_SetAutoDeferCommands);
+	AMX_DECLARE_NATIVE(DCC_GetAutoDeferCommands);
+	AMX_DECLARE_NATIVE(DCC_RequestGuildMembers);
+	AMX_DECLARE_NATIVE(DCC_SetBotActivityEx);
 
 	// Components V2 JSON builders (write component JSON to dest)
 	AMX_DECLARE_NATIVE(DCC_BuildTextDisplayComponent);

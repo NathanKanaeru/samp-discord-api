@@ -453,129 +453,180 @@ void MessageManager::Initialize()
 		});
 	});
 
+	// Wave C2: MESSAGE_DELETE and the four MESSAGE_REACTION_*
+	// dispatches always fire the snowflake-carrying Ex forwards,
+	// cached or not. The legacy forwards keep their exact
+	// signatures and cached-only conditions, so a cached message
+	// double-fires by design: legacy first, then Ex (documented in
+	// message.inc.txt; gamemodes should handle one or the other,
+	// not both, for the same action). Cache eviction for deletes
+	// happens after both forwards so getters work inside either.
+
 	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_DELETE, [](json const &data)
 	{
-		Snowflake_t sfid;
-		if (!utils::TryGetJsonValue(data, sfid, "id"))
+		Snowflake_t message_id, channel_id, guild_id;
+		if (!utils::TryGetJsonString(data, "id", message_id)
+			|| message_id.empty())
 			return;
+		utils::TryGetJsonString(data, "channel_id", channel_id);
+		utils::TryGetJsonString(data, "guild_id", guild_id);
 
-		PawnDispatcher::Get()->Dispatch([sfid]() mutable
+		PawnDispatcher::Get()->Dispatch(
+			[message_id, channel_id, guild_id]() mutable
 		{
-			auto const &msg = MessageManager::Get()->FindById(sfid);
+			Message_t const &msg =
+				MessageManager::Get()->FindById(message_id);
 			if (msg)
 			{
 				MessageId_t const pawn_id = msg->GetPawnId();
 				// forward DCC_OnMessageDelete(DCC_Message:message);
 				pawn_cb::Error error;
-				pawn_cb::Callback::CallFirst(error, "DCC_OnMessageDelete", pawn_id);
-
-				// Delete() is a no-op if the forward already
-				// removed it.
-				MessageManager::Get()->Delete(pawn_id);
+				pawn_cb::Callback::CallFirst(error,
+					"DCC_OnMessageDelete", pawn_id);
 			}
+			// The legacy forward may have removed the cached copy
+			// itself; re-resolve before the Ex forward.
+			Message_t const &current =
+				MessageManager::Get()->FindById(message_id);
+			ChannelId_t const channel = LookupChannelPawn(channel_id);
+			GuildId_t const guild = LookupGuildPawn(guild_id, channel);
+			// forward DCC_OnMessageDeleteEx(DCC_Message:message,
+			//     DCC_Channel:channel, DCC_Guild:guild,
+			//     const message_id[], const channel_id[],
+			//     const guild_id[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error, "DCC_OnMessageDeleteEx",
+				current ? current->GetPawnId() : INVALID_MESSAGE_ID,
+				channel, guild,
+				message_id.c_str(), channel_id.c_str(),
+				guild_id.c_str());
+
+			// Delete() is a no-op if a forward already removed it.
+			MessageManager::Get()->DeleteBySnowflake(message_id);
 		});
 	});
 
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_REACTION_ADD, [](json const& data)
-	{
-		Snowflake_t user_id, message_id, emoji_id;
-		std::string name;
-		if (!utils::TryGetJsonValue(data, user_id, "user_id"))
-			return;
-
-		if (!utils::TryGetJsonValue(data, message_id, "message_id"))
-			return;
-		if (!utils::TryGetJsonValue(data, name, "emoji", "name"))
-			return;
-		utils::TryGetJsonValue(data, emoji_id, "emoji", "id");
-
-		PawnDispatcher::Get()->Dispatch([user_id, message_id, emoji_id, name]() mutable
+	// The four reaction dispatches share one shape. ADD/REMOVE
+	// carry user_id + emoji, REMOVE_EMOJI only emoji, REMOVE_ALL
+	// neither; burst/type ride along on ADD/REMOVE. The legacy
+	// forward keeps its cached-only condition per event; the Ex
+	// forward always fires with snowflakes ("" for absent ids,
+	// DCC_INVALID_* pawn ids for uncached objects). The temporary
+	// DCC_Emoji handle lives across both forwards.
+	auto reaction_handler = [](Message::ReactionType reaction_type,
+		bool has_user, bool has_emoji) {
+		return [reaction_type, has_user, has_emoji](json const &data)
 		{
-			auto const& msg = MessageManager::Get()->FindById(message_id);
-			auto const& user = UserManager::Get()->FindUserById(user_id);
-			if (msg && user)
+			Snowflake_t message_id, channel_id, guild_id, user_id,
+				emoji_id;
+			std::string emoji_name;
+			bool burst = false;
+			std::int64_t reaction_kind = 0;
+			if (!utils::TryGetJsonString(data, "message_id",
+					message_id)
+				|| message_id.empty())
+				return;
+			utils::TryGetJsonString(data, "channel_id", channel_id);
+			utils::TryGetJsonString(data, "guild_id", guild_id);
+			if (has_user)
+				utils::TryGetJsonString(data, "user_id", user_id);
+			if (has_emoji)
 			{
-				auto const id = EmojiManager::Get()->AddEmoji(emoji_id, name);
-				// forward DCC_OnMessageReactionAdd(DCC_Message:message, DCC_User:reaction_user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type);
-				pawn_cb::Error error;
-				pawn_cb::Callback::CallFirst(error, "DCC_OnMessageReaction", msg->GetPawnId(), user->GetPawnId(), id, static_cast<int>(Message::ReactionType::REACTION_ADD));
-				EmojiManager::Get()->DeleteEmoji(id);
+				// emoji.name is null for some custom emoji; the
+				// id still identifies it, so neither is required.
+				json const *emoji =
+					utils::FindJsonValue(data, "emoji");
+				if (emoji != nullptr && emoji->is_object())
+				{
+					utils::TryGetJsonString(*emoji, "id", emoji_id);
+					utils::TryGetJsonString(*emoji, "name",
+						emoji_name);
+				}
 			}
-		});
-	});
+			utils::TryGetJsonBool(data, "burst", burst);
+			utils::TryGetJsonInt(data, "type", reaction_kind);
 
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_REACTION_REMOVE, [](json const& data)
-	{
-		Snowflake_t user_id, message_id, emoji_id;
-		std::string name;
-		if (!utils::TryGetJsonValue(data, user_id, "user_id"))
-			return;
-
-		if (!utils::TryGetJsonValue(data, message_id, "message_id"))
-			return;
-
-		if (!utils::TryGetJsonValue(data, name, "emoji", "name"))
-			return;
-		utils::TryGetJsonValue(data, emoji_id, "emoji", "id");
-
-		PawnDispatcher::Get()->Dispatch([user_id, message_id, emoji_id, name]() mutable
-		{
-			auto const& msg = MessageManager::Get()->FindById(message_id);
-			auto const& user = UserManager::Get()->FindUserById(user_id);
-			if (msg && user)
+			PawnDispatcher::Get()->Dispatch(
+				[reaction_type, has_user, has_emoji, message_id,
+					channel_id, guild_id, user_id, emoji_id,
+					emoji_name, burst, reaction_kind]() mutable
 			{
-				auto const id = EmojiManager::Get()->AddEmoji(emoji_id, name);
-				// forward DCC_OnMessageReactionAdd(DCC_Message:message, DCC_User:reaction_user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type);
+				EmojiId_t const emoji = has_emoji
+					? EmojiManager::Get()->AddEmoji(emoji_id,
+						emoji_name)
+					: INVALID_EMOJI_ID;
+				Message_t const &msg =
+					MessageManager::Get()->FindById(message_id);
+				User_t const &user =
+					UserManager::Get()->FindUserById(user_id);
+				bool const legacy_cached = msg
+					&& (!has_user || user);
+				if (legacy_cached)
+				{
+					// forward DCC_OnMessageReaction(
+					//     DCC_Message:message,
+					//     DCC_User:reaction_user, DCC_Emoji:emoji,
+					//     DCC_MessageReactionType:reaction_type);
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error,
+						"DCC_OnMessageReaction", msg->GetPawnId(),
+						has_user ? user->GetPawnId()
+							: INVALID_USER_ID,
+						emoji, static_cast<int>(reaction_type));
+				}
+				// Re-resolve: the legacy forward may have deleted
+				// the cached message/user.
+				Message_t const &current_msg =
+					MessageManager::Get()->FindById(message_id);
+				User_t const &current_user =
+					UserManager::Get()->FindUserById(user_id);
+				ChannelId_t const channel =
+					LookupChannelPawn(channel_id);
+				GuildId_t const guild =
+					LookupGuildPawn(guild_id, channel);
+				// forward DCC_OnMessageReactionEx(
+				//     DCC_Message:message, DCC_Channel:channel,
+				//     DCC_Guild:guild, DCC_User:user,
+				//     DCC_Emoji:emoji,
+				//     DCC_MessageReactionType:reaction_type,
+				//     const message_id[], const channel_id[],
+				//     const guild_id[], const user_id[],
+				//     const emoji_id[], const emoji_name[],
+				//     bool:burst, reaction_kind);
 				pawn_cb::Error error;
-				pawn_cb::Callback::CallFirst(error, "DCC_OnMessageReaction", msg->GetPawnId(), user->GetPawnId(), id, static_cast<int>(Message::ReactionType::REACTION_REMOVE));
-				EmojiManager::Get()->DeleteEmoji(id);
-			}
-		});
-	});
-
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_REACTION_REMOVE_ALL, [](json const& data)
-	{
-		Snowflake_t message_id;
-
-		if (!utils::TryGetJsonValue(data, message_id, "message_id"))
-			return;
-
-		PawnDispatcher::Get()->Dispatch([message_id]() mutable
-		{
-			auto const& msg = MessageManager::Get()->FindById(message_id);
-			if (msg)
-			{
-				// forward DCC_OnMessageReactionAdd(DCC_Message:message, DCC_User:reaction_user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type);
-				pawn_cb::Error error;
-				pawn_cb::Callback::CallFirst(error, "DCC_OnMessageReaction", msg->GetPawnId(), INVALID_USER_ID, INVALID_EMOJI_ID, static_cast<int>(Message::ReactionType::REACTION_REMOVE_ALL));
-			}
-		});
-	});
-
-	Network::Get()->WebSocket().RegisterEvent(WebSocket::Event::MESSAGE_REACTION_REMOVE_EMOJI, [](json const& data)
-	{
-		Snowflake_t  message_id, emoji_id;
-		std::string name;
-
-		if (!utils::TryGetJsonValue(data, message_id, "message_id"))
-			return;
-		if (!utils::TryGetJsonValue(data, name, "emoji", "name"))
-			return;
-		utils::TryGetJsonValue(data, emoji_id, "emoji", "id");
-
-		PawnDispatcher::Get()->Dispatch([message_id, emoji_id, name]() mutable
-		{
-			auto const& msg = MessageManager::Get()->FindById(message_id);
-			if (msg)
-			{
-				auto const id = EmojiManager::Get()->AddEmoji(emoji_id, name);
-				// forward DCC_OnMessageReactionAdd(DCC_Message:message, DCC_User:reaction_user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type);
-				pawn_cb::Error error;
-				pawn_cb::Callback::CallFirst(error, "DCC_OnMessageReaction", msg->GetPawnId(), INVALID_USER_ID, id, static_cast<int>(Message::ReactionType::REACTION_REMOVE_EMOJI));
-				EmojiManager::Get()->DeleteEmoji(id);
-			}
-		});
-	});
+				pawn_cb::Callback::CallFirst(error,
+					"DCC_OnMessageReactionEx",
+					current_msg ? current_msg->GetPawnId()
+						: INVALID_MESSAGE_ID,
+					channel, guild,
+					current_user ? current_user->GetPawnId()
+						: INVALID_USER_ID,
+					emoji, static_cast<int>(reaction_type),
+					message_id.c_str(), channel_id.c_str(),
+					guild_id.c_str(), user_id.c_str(),
+					emoji_id.c_str(), emoji_name.c_str(),
+					burst ? 1 : 0, static_cast<int>(reaction_kind));
+				if (emoji != INVALID_EMOJI_ID)
+					EmojiManager::Get()->DeleteEmoji(emoji);
+			});
+		};
+	};
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::MESSAGE_REACTION_ADD,
+		reaction_handler(Message::ReactionType::REACTION_ADD, true,
+			true));
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::MESSAGE_REACTION_REMOVE,
+		reaction_handler(Message::ReactionType::REACTION_REMOVE, true,
+			true));
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::MESSAGE_REACTION_REMOVE_ALL,
+		reaction_handler(Message::ReactionType::REACTION_REMOVE_ALL,
+			false, false));
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::MESSAGE_REACTION_REMOVE_EMOJI,
+		reaction_handler(Message::ReactionType::REACTION_REMOVE_EMOJI,
+			false, true));
 
 	// ---- Phase-2 dispatch forwards (message domain) ----
 	// Every handler below extracts plain strings/ints on the

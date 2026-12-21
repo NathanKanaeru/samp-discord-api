@@ -58,6 +58,15 @@ public:
 		// C++14 rejects an NSDMI here because RequestOptions()
 		// is used as a default argument inside class Http.)
 		bool skip_auth;
+		// OAuth2 user access token (wave C3): when non-empty the
+		// request carries "Authorization: Bearer <token>" INSTEAD
+		// of the bot token (skip_auth is then irrelevant). The
+		// token is a credential: Http never logs it (only the
+		// templated RouteKey is logged, as before), validates its
+		// charset/length in SendRequest, and a 401 on a Bearer
+		// request does not trip the bot-token circuit breaker.
+		// Empty (default) = bot auth / skip_auth as before.
+		std::string bearer_token;
 		RequestOptions() : skip_auth(false) { }
 	};
 
@@ -84,11 +93,14 @@ private:
 	struct QueueEntry
 	{
 		QueueEntry(SharedRequest_t req, ResponseCallback_t &&cb,
-			std::string route_key, std::string major_key) :
+			std::string route_key, std::string major_key,
+			bool bot_auth = true, bool bearer_auth = false) :
 			Request(req),
 			Callback(std::move(cb)),
 			RouteKey(std::move(route_key)),
 			MajorKey(std::move(major_key)),
+			BotAuth(bot_auth),
+			BearerAuth(bearer_auth),
 			ReadyAt(std::chrono::steady_clock::now())
 		{ }
 		SharedRequest_t Request;
@@ -98,6 +110,11 @@ private:
 		// reported by Discord, identify the effective rate-limit bucket.
 		std::string RouteKey;
 		std::string MajorKey;
+		// Auth kind, for the 401 circuit breaker (bot token only)
+		// and rate-limit bucket separation (Bearer buckets are
+		// per-user at Discord and must not share the bot's).
+		bool BotAuth;
+		bool BearerAuth;
 		// Earliest time this entry may be (re)sent (429 / 5xx backoff).
 		TimePoint_t ReadyAt;
 		unsigned int Attempts429 = 0;

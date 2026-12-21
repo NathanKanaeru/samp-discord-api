@@ -37,6 +37,11 @@
 // DCC_SendMessageWithAttachment / DCC_EditMessageById.
 #define DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS (4)
 #define DCC_MESSAGE_FLAG_SUPPRESS_NOTIFICATIONS (4096)
+// DCC_SendMessageFull only (voice message needs one attachment
+// with duration_secs + waveform metadata; components v2 messages
+// cannot carry content/embeds -- Discord enforces that).
+#define DCC_MESSAGE_FLAG_IS_VOICE_MESSAGE (8192)
+#define DCC_MESSAGE_FLAG_IS_COMPONENTS_V2 (32768)
 
 // DCC_FetchMessageReactions reaction_type values.
 #define DCC_REACTION_TYPE_NORMAL (0)
@@ -183,3 +188,87 @@ forward DCC_OnMessagePollVoteAdd(DCC_Message:message, DCC_Channel:channel, DCC_G
 forward DCC_OnMessagePollVoteRemove(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
 // A user started typing. timestamp is unix seconds.
 forward DCC_OnTypingStart(DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const channel_id[], const guild_id[], const user_id[], timestamp);
+
+// ---- wave C2: full send/edit, search, widget PNG ------------------
+// POST a message with the full create field set. options_json keys
+// (unknown keys are rejected): content (only when the content
+// argument is ""), embeds (array, max 10), components (array, max
+// 40), allowed_mentions (object, same shape as DCC_SendMessageEx),
+// message_reference ({message_id, channel_id?, guild_id?,
+// fail_if_not_exists?, type? 0=default/1=forward}), sticker_ids
+// (snowflake or array, max 3), flags (DCC_MESSAGE_FLAG_* send
+// mask), tts, nonce (string max 25 or integer), enforce_nonce
+// (needs nonce), thread_name (1-100, forum/media post title) +
+// applied_tags (snowflake or array, max 5, needs thread_name),
+// soundboard_sound_id + soundboard_source_guild_id (snowflakes;
+// passed through to Discord -- the proven playback path stays
+// DCC_SendSoundboardSound), poll (object), shared_client_theme
+// (object), and attachments:
+//   "files": "scriptfiles/a.txt,scriptfiles/b.png"  (CSV of
+//       server paths; paths cannot contain ',')
+//   "files": ["scriptfiles/a.txt", "scriptfiles/b.png"]
+//   "attachments": [{"file_path":"scriptfiles/a.txt",
+//       "filename":"report.txt", "description":"alt text",
+//       "content_type":"text/plain", "title":"...",
+//       "duration_secs":1.5, "waveform":"...", "flags":0}, ...]
+//   "attachments": [{"description":"alt text"}, ...] paired in
+//       order with a "files" list (metadata only).
+// Max 10 attachments; uploads go multipart as payload_json +
+// files[n] with attachment metadata (id = n, filename,
+// description/title/...). Total upload is capped at 25 MiB; a
+// file that cannot be read answers the callback with status 0
+// (native returns true), or returns false with no callback.
+// At least one of content/embeds/components/sticker_ids/poll/
+// message_reference/soundboard_sound_id/attachments is required.
+native bool:DCC_SendMessageFull(const channel_id[], const content[], const options_json[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH a message with components and attachment replacement.
+// options_json keys: content (string, or null to clear), embeds
+// (array max 10 or null), components (array max 40 or null; "[]"
+// removes all), allowed_mentions, flags (0 or
+// DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS only), files / attachments as
+// in DCC_SendMessageFull, plus keep entries
+// {"id":"<existing attachment snowflake>"} in attachments.
+// Attachments absent = keep current set; "attachments":[] removes
+// all; keep+upload mixed goes multipart in the same PATCH.
+native bool:DCC_EditMessageFull(const channel_id[], const message_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/messages/search, full filter set (the
+// subset DCC_SearchGuildMessages in the guild fragment stays).
+// options_json keys, at least one filter required: content,
+// author_id / channel_id / mentions (snowflake or array, max 100
+// each), mention_everyone, has (link/embed/file/image/video/
+// sound/sticker/poll/snapshot, '-' negates), embed_type
+// (image/video/gif/sound/article), link_hostname, embed_provider,
+// attachment_filename, attachment_extension (string or array),
+// author_type (user/bot/webhook, '-' negates), pinned,
+// include_nsfw, min_id, max_id, sort_by (timestamp/relevance),
+// sort_order (asc/desc), offset (0-9975), limit (1-25), slop
+// (0-100). Body is Discord's search JSON
+// ({total_results, messages:[[...]], analytics_id, ...}); a 202
+// with retry_after means the index is not ready -- retry later.
+native bool:DCC_SearchGuildMessagesEx(const guild_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{guild.id}/widget.png saved as binary to file_path
+// (style "", shield, banner1-banner4). The file is written on the
+// main thread (temp file + rename) before the callback; success
+// body is {"file_path":"...","bytes":N}, a Discord error body is
+// the raw error JSON, status 0 = nothing written (network
+// failure, non-PNG response, or local write error).
+native bool:DCC_FetchGuildWidgetPng(const guild_id[], const style[], const file_path[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- wave C2 forwards: delete / reactions, always -----------------
+// DCC_OnMessageDeleteEx and DCC_OnMessageReactionEx fire for EVERY
+// MESSAGE_DELETE / MESSAGE_REACTION_* dispatch, cached or not:
+// snowflake strings are always passed ("" for absent ids, e.g.
+// user_id on REMOVE_ALL/REMOVE_EMOJI, guild_id in DMs), pawn ids
+// are DCC_INVALID_* for uncached objects, and emoji_id is "" for
+// unicode emoji (emoji_name then carries the character).
+// DOUBLE-FIRE WARNING: when the message (and, for ADD/REMOVE, the
+// user) IS cached, the legacy DCC_OnMessageDelete /
+// DCC_OnMessageReaction forward fires FIRST and the Ex forward
+// fires right after it for the same event. Handle one or the
+// other for a given action, not both, or it runs twice. The
+// cached message is evicted only after both delete forwards, so
+// getters work inside either. reaction_kind is Discord's reaction
+// type field (DCC_REACTION_TYPE_NORMAL / _BURST), burst mirrors
+// the payload burst flag; both are 0/false on REMOVE_ALL/EMOJI.
+forward DCC_OnMessageDeleteEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+forward DCC_OnMessageReactionEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type, const message_id[], const channel_id[], const guild_id[], const user_id[], const emoji_id[], const emoji_name[], bool:burst, reaction_kind);

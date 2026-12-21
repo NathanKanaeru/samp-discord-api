@@ -280,3 +280,35 @@ public DCC_OnStageInstanceDelete(DCC_Channel:channel, const topic[],
 	printf("[channel] stage ended: %s (privacy %d)", topic, privacy_level);
 	return 1;
 }
+
+// ---- wave C2 examples (commented: they change real channels) ------
+// Create a forum channel with tags, defaults and overwrites in one
+// request; DCC_GetCreatedChannel() works inside the callback.
+// DCC_CreateGuildChannelEx("111111111111111112",
+//     "{\"name\":\"reports\",\"type\":15,"
+//     "\"topic\":\"weekly reports\",\"rate_limit_per_user\":5,"
+//     "\"default_sort_order\":1,\"default_forum_layout\":1,"
+//     "\"default_reaction_emoji\":{\"emoji_name\":\"👍\"},"
+//     "\"available_tags\":[{\"name\":\"weekly\"},"
+//     "{\"name\":\"urgent\",\"moderated\":true}],"
+//     "\"permission_overwrites\":[{\"id\":\"444444444444444444\","
+//     "\"type\":0,\"allow\":\"3072\",\"deny\":\"0\"}]}",
+//     "example setup", "OnChannelFetched", "i", 2);
+// Create a voice channel with region + video quality, then PATCH
+// rtc_region / video_quality_mode / permission_overwrites together
+// (null rtc_region = automatic region again).
+// DCC_CreateGuildChannelEx("111111111111111112",
+//     "{\"name\":\"voice\",\"type\":2,\"bitrate\":96000,"
+//     "\"user_limit\":10,\"rtc_region\":\"us-east\","
+//     "\"video_quality_mode\":2}",
+//     "example setup", "OnChannelFetched", "i", 3);
+// DCC_ModifyChannelEx(EXAMPLE_TEXT_CHANNEL_ID,
+//     "{\"rtc_region\":null,\"video_quality_mode\":1,"
+//     "\"permission_overwrites\":[{\"id\":\"444444444444444444\","
+//     "\"type\":0,\"allow\":\"1024\",\"deny\":\"2048\"}]}",
+//     "example setup", "OnChannelModified");
+// Computed permissions in a channel (body JSON, bitfield string).
+// DCC_FetchChannelMemberPermissions(EXAMPLE_TEXT_CHANNEL_ID,
+//     "555555555555555555", "OnChannelModified");
+// DCC_FetchChannelRolePermissions(EXAMPLE_TEXT_CHANNEL_ID,
+//     EXAMPLE_ROLE_ID, "OnChannelModified");

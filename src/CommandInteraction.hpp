@@ -6,6 +6,8 @@
 #include "Callback.hpp"
 #include "Command.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -29,7 +31,14 @@ struct CommandInteractionOption
 class CommandInteraction
 {
 public:
-	CommandInteraction(CommandInteractionId_t id, UserId_t user, nlohmann::json const& interaction_json);
+	// initial_response_queued: true when the automatic type-5
+	// defer for an application command was already sent before
+	// this object was created (see discord_auto_defer_commands);
+	// false leaves the initial response to the script, which must
+	// then answer within Discord's 3-second window.
+	CommandInteraction(CommandInteractionId_t id, UserId_t user,
+		nlohmann::json const& interaction_json,
+		bool initial_response_queued = false);
 	~CommandInteraction() = default;
 	void ParseOptions(nlohmann::json const& interaction_json, std::string const& guildid);
 	void ParseOption(nlohmann::json const& option_json, std::string const& guildid, std::string const& parent_path = "");
@@ -83,7 +92,17 @@ public:
 	// never exposed to Pawn and must never be logged; natives copy
 	// it into the request path and log only the redacted route.
 	Snowflake_t const &GetToken() const { return m_Token; }
+	// Full gateway payload, token included: internal use only.
+	// Pawn getters pick individual fields out of it; the whole
+	// object must never be serialised towards Pawn or a log.
 	nlohmann::json const& GetInteractionData() const { return m_InteractionJson; }
+	// Discord keeps an interaction token valid for 15 minutes;
+	// the registry mirrors that lifetime (see the manager below).
+	std::chrono::steady_clock::time_point GetCreatedAt() const
+	{
+		return m_CreatedAt;
+	}
+	bool IsExpired(std::chrono::steady_clock::time_point now) const;
 
 	void SendEmbed(EmbedId_t embedid, const std::string message = "", std::vector<ActionRowId_t> const &rows = {}, bool ephemeral = false);
 	void SendInteractionMessage(const std::string message, std::vector<ActionRowId_t> const &rows = {}, bool ephemeral = false);
@@ -108,6 +127,8 @@ private:
 	std::vector<UserId_t> m_Mentions;
 	bool m_Responded = false;
 	bool m_Valid = false;
+	std::chrono::steady_clock::time_point m_CreatedAt =
+		std::chrono::steady_clock::now();
 };
 
 class CommandInteractionManager : public Singleton<CommandInteractionManager>
@@ -121,10 +142,49 @@ private:
 	std::map<CommandInteractionId_t, CommandInteraction_t> m_Interactions;
 	// Monotonic pawn ids (audit-threading #12), main thread only.
 	CommandInteractionId_t m_NextInteractionId = 1;
+	// Automatic type-5 defer for application commands. Read on
+	// the WebSocket thread (the defer must beat Discord's
+	// 3-second initial-response deadline, before the main
+	// thread gets a tick), written from the main thread
+	// (server.cfg at load, DCC_SetAutoDeferCommands at runtime),
+	// hence atomic. Default true = the historical behaviour.
+	std::atomic<bool> m_AutoDeferCommands{ true };
+
+	// Main thread only. Drops expired entries, then, while the
+	// registry is at/over the cap, evicts the oldest entries.
+	// The interaction whose forward is currently running
+	// (m_CurrentInteractionID) is never evicted from under it.
+	void PruneInteractions(std::chrono::steady_clock::time_point now);
 public:
+	// Retention: an interaction (and its token, which never
+	// leaves C++) stays addressable by its pawn id for
+	// kRetention after the delivering forward, matching the
+	// 15-minute token lifetime, so response/followup natives
+	// can be called later from a timer or a REST callback.
+	// Expired entries are pruned lazily on add/lookup (no timer
+	// thread); the cap bounds memory under interaction spam,
+	// evicting oldest-first. Ids are stable for the whole
+	// lifetime and are not reused while an entry lives.
+	static const std::chrono::minutes kRetention;
+	static const std::size_t kMaxRetainedInteractions = 512;
+
+	// Main thread only. An expired id is pruned and reported
+	// invalid, exactly like an unknown id.
 	CommandInteraction_t const& FindCommandInteraction(CommandInteractionId_t interaction);
-	CommandInteractionId_t AddCommandInteraction(UserId_t user, nlohmann::json const& interaction_json);
+	CommandInteractionId_t AddCommandInteraction(UserId_t user,
+		nlohmann::json const& interaction_json,
+		bool initial_response_queued = false);
 	bool DeleteCommandInteraction(CommandInteractionId_t interaction);
+	std::size_t RetainedCount() const { return m_Interactions.size(); }
+
+	bool IsAutoDeferCommands() const
+	{
+		return m_AutoDeferCommands.load(std::memory_order_relaxed);
+	}
+	void SetAutoDeferCommands(bool enabled)
+	{
+		m_AutoDeferCommands.store(enabled, std::memory_order_relaxed);
+	}
 
 	CommandInteractionId_t m_CurrentInteractionID = 0;
 };

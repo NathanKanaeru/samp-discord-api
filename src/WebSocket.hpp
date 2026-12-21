@@ -223,6 +223,13 @@ private: // variables
 	std::string _currentPort;
 	std::string _currentPath;
 	int _intents = 0;
+	// Shard for identify, from discord_shard_id /
+	// discord_shard_count in server.cfg (read once in
+	// Initialize). One process serves exactly one shard; a
+	// sharded bot runs one server process per shard id, each
+	// with the same total count. Defaults [0, 1] = unsharded.
+	int _shardId = 0;
+	int _shardCount = 1;
 
 	// Sequence starts out absent (heartbeat "d": null), not 0.
 	std::uint64_t _sequenceNumber = 0;
@@ -341,7 +348,28 @@ public: // functions
 		});
 	}
 	void RequestGuildMembers(std::string guild_id);
+	// Op 8 Request Guild Members, full form. guild_id must be a
+	// snowflake. With user_ids non-empty (at most 100 snowflakes)
+	// exactly those members are requested and query/limit are
+	// omitted; otherwise query ("" = everyone) + limit
+	// (0 = all matching) are sent. presences asks Discord to
+	// include presence objects in the chunks (needs the
+	// GUILD_PRESENCES intent); nonce (max 32 bytes) is echoed
+	// back in GUILD_MEMBERS_CHUNK for correlation. Answers
+	// arrive as GUILD_MEMBERS_CHUNK dispatches, or RATE_LIMITED
+	// (opcode 8, meta.guild_id) when throttled -- Discord
+	// rate-limits op 8 hard, so callers must not spam it.
+	// Returns false on local validation failure (nothing sent).
+	bool RequestGuildMembersEx(std::string guild_id,
+		std::string query, int limit, bool presences,
+		std::string nonce, std::vector<std::string> user_ids);
 	void UpdateStatus(std::string const &status, std::string const &activity_name);
+	// Op 3 Update Presence with a caller-built "activities"
+	// array (Bot builds it from DCC_SetBotActivityEx fields).
+	// Same store-and-replay-after-READY/RESUMED behaviour as
+	// UpdateStatus; the two share the stored payload, so the
+	// last call of either kind wins.
+	void UpdatePresence(std::string const &status, json const &activities);
 
 	// Installs (or, with an empty callback, clears) the raw gateway
 	// hook. Safe from any thread: the assignment is posted to the

@@ -27,6 +27,7 @@ namespace
 	// the caps only stop a malformed/hostile payload from growing
 	// the caches without limit.
 	constexpr std::size_t kMaxCachedEmojisPerGuild = 2000;
+	constexpr std::size_t kMaxCachedEmojisPerApplication = 2000;
 	constexpr std::size_t kMaxCachedStickersPerGuild = 1000;
 	constexpr std::size_t kMaxCachedSoundsPerGuild = 1000;
 	constexpr std::size_t kMaxCachedStickersById = 10000;
@@ -243,6 +244,18 @@ bool EmojiManager::DeleteEmoji(EmojiId_t id)
 			"deleted locally; use DCC_DeleteGuildEmoji", id);
 		return false;
 	}
+	Snowflake_t const &application_id =
+		it->second->GetApplicationId();
+	if (!application_id.empty()
+		&& FindApplicationEmoji(application_id,
+			it->second->GetSnowflake()) == id)
+	{
+		Logger::Get()->Log(samplog_LogLevel::WARNING,
+			"emoji '{}' is a cached application emoji and cannot "
+			"be deleted locally; use DCC_DeleteApplicationEmoji",
+			id);
+		return false;
+	}
 
 	m_Emojis.erase(it);
 	Logger::Get()->Log(samplog_LogLevel::INFO, "successfully deleted emoji with id '{}'", id);
@@ -376,6 +389,133 @@ EmojiId_t EmojiManager::FindGuildEmoji(Snowflake_t const &guild_id,
 		return INVALID_EMOJI_ID;
 	auto const emoji_it = guild_it->second.find(emoji_id);
 	return emoji_it == guild_it->second.end()
+		? INVALID_EMOJI_ID : emoji_it->second;
+}
+
+// ---------------------------------------------------------------------------
+// Application emoji cache (REST-only; no gateway events)
+// ---------------------------------------------------------------------------
+
+void EmojiManager::EraseApplicationEmoji(
+	Snowflake_t const &application_id, Snowflake_t const &emoji_id)
+{
+	auto const app_it = m_ApplicationEmojis.find(application_id);
+	if (app_it == m_ApplicationEmojis.end())
+		return;
+	auto const emoji_it = app_it->second.find(emoji_id);
+	if (emoji_it == app_it->second.end())
+		return;
+	m_Emojis.erase(emoji_it->second);
+	app_it->second.erase(emoji_it);
+	if (app_it->second.empty())
+		m_ApplicationEmojis.erase(app_it);
+}
+
+EmojiId_t EmojiManager::UpsertApplicationEmoji(
+	Snowflake_t const &application_id, json const &emoji)
+{
+	Snowflake_t emoji_id;
+	if (!utils::IsValidSnowflake(application_id)
+		|| !GetSnowflakeField(emoji, "id", emoji_id))
+		return INVALID_EMOJI_ID;
+
+	auto &app_emojis = m_ApplicationEmojis[application_id];
+	auto const existing = app_emojis.find(emoji_id);
+	if (existing != app_emojis.end())
+	{
+		auto const pawn_it = m_Emojis.find(existing->second);
+		if (pawn_it != m_Emojis.end() && pawn_it->second)
+		{
+			// Empty guild hint: an application emoji payload
+			// carries no guild_id, so Update() leaves the
+			// (empty) guild id alone.
+			pawn_it->second->Update(emoji, Snowflake_t());
+			pawn_it->second->SetApplicationId(application_id);
+			return existing->second;
+		}
+		app_emojis.erase(existing);
+	}
+	if (app_emojis.size() >= kMaxCachedEmojisPerApplication)
+		return INVALID_EMOJI_ID;
+
+	EmojiId_t const pawn_id = AllocateEmojiId();
+	Emoji_t entry(new Emoji(emoji_id, std::string()));
+	if (!entry->Update(emoji, Snowflake_t()))
+		return INVALID_EMOJI_ID;
+	entry->SetApplicationId(application_id);
+	if (!m_Emojis.emplace(pawn_id, std::move(entry)).second)
+		return INVALID_EMOJI_ID;
+	app_emojis.emplace(emoji_id, pawn_id);
+	return pawn_id;
+}
+
+void EmojiManager::ReplaceApplicationEmojis(
+	Snowflake_t const &application_id, json const &emojis)
+{
+	if (!utils::IsValidSnowflake(application_id)
+		|| !emojis.is_array())
+		return;
+
+	std::set<Snowflake_t> seen;
+	for (auto const &emoji : emojis)
+	{
+		Snowflake_t emoji_id;
+		if (!GetSnowflakeField(emoji, "id", emoji_id))
+			continue;
+		if (seen.size() >= kMaxCachedEmojisPerApplication
+			&& seen.count(emoji_id) == 0)
+			break;
+		seen.insert(emoji_id);
+		UpsertApplicationEmoji(application_id, emoji);
+	}
+
+	auto const app_it = m_ApplicationEmojis.find(application_id);
+	if (app_it == m_ApplicationEmojis.end())
+		return;
+	std::vector<Snowflake_t> vanished;
+	for (auto const &pair : app_it->second)
+	{
+		if (seen.count(pair.first) == 0)
+			vanished.push_back(pair.first);
+	}
+	for (auto const &emoji_id : vanished)
+		EraseApplicationEmoji(application_id, emoji_id);
+}
+
+void EmojiManager::RemoveApplicationEmoji(
+	Snowflake_t const &application_id, Snowflake_t const &emoji_id)
+{
+	EraseApplicationEmoji(application_id, emoji_id);
+}
+
+std::size_t EmojiManager::CachedApplicationEmojiCount(
+	Snowflake_t const &application_id) const
+{
+	auto const it = m_ApplicationEmojis.find(application_id);
+	return it == m_ApplicationEmojis.end() ? 0 : it->second.size();
+}
+
+EmojiId_t EmojiManager::CachedApplicationEmojiAt(
+	Snowflake_t const &application_id, std::size_t offset) const
+{
+	auto const it = m_ApplicationEmojis.find(application_id);
+	if (it == m_ApplicationEmojis.end()
+		|| offset >= it->second.size())
+		return INVALID_EMOJI_ID;
+	auto emoji_it = it->second.begin();
+	std::advance(emoji_it, static_cast<std::ptrdiff_t>(offset));
+	return emoji_it->second;
+}
+
+EmojiId_t EmojiManager::FindApplicationEmoji(
+	Snowflake_t const &application_id,
+	Snowflake_t const &emoji_id) const
+{
+	auto const app_it = m_ApplicationEmojis.find(application_id);
+	if (app_it == m_ApplicationEmojis.end())
+		return INVALID_EMOJI_ID;
+	auto const emoji_it = app_it->second.find(emoji_id);
+	return emoji_it == app_it->second.end()
 		? INVALID_EMOJI_ID : emoji_it->second;
 }
 

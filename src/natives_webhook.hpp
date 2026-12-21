@@ -59,6 +59,7 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_ExecuteWebhookWithFile);
 	AMX_DECLARE_NATIVE(DCC_ExecuteSlackWebhook);
 	AMX_DECLARE_NATIVE(DCC_ExecuteGitHubWebhook);
+	AMX_DECLARE_NATIVE(DCC_ExecuteGitHubWebhookEx);
 
 	// Webhook messages (token auth)
 	AMX_DECLARE_NATIVE(DCC_GetWebhookMessage);

@@ -362,7 +362,8 @@ namespace
 	cell QueueAmRequest(AMX *amx, cell *params, const char *native_name,
 		std::string method, std::string path, std::string body,
 		std::string audit_reason, std::string const &cb_name,
-		std::string const &cb_format, cell param_offset)
+		std::string const &cb_format, cell param_offset,
+		std::string bearer_token = std::string())
 	{
 		AmRestCallback_t cb;
 		if (!PrepareAmCallback(amx, cb_name, cb_format, params,
@@ -371,9 +372,39 @@ namespace
 
 		Http::RequestOptions options;
 		options.audit_reason = std::move(audit_reason);
+		// Empty = bot token (all pre-C3 natives). Non-empty =
+		// OAuth2 Bearer instead of bot auth; Http validates the
+		// charset and never logs the token.
+		options.bearer_token = std::move(bearer_token);
 		Network::Get()->Http().Request(method, path, body,
 			MakeAmResponseCallback(cb, method, path), std::move(options));
 		return 1;
+	}
+
+	// Bearer token argument of the *Ex lobby natives: required,
+	// opaque OAuth2 credential. Same charset/length rule Http
+	// enforces, checked here so the native returns false (no
+	// callback) instead of queueing a doomed request. The token
+	// is never logged (wrappers censor it with '*' too).
+	bool ValidateBearerToken(std::string const &token,
+		const char *native_name)
+	{
+		bool ok = !token.empty() && token.size() <= 512;
+		for (char const c : token)
+		{
+			ok = ok && ((c >= 'A' && c <= 'Z')
+				|| (c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9') || c == '-' || c == '.'
+				|| c == '_' || c == '~' || c == '+' || c == '/'
+				|| c == '=');
+		}
+		if (!ok)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: invalid bearer_token (expected the user's "
+				"OAuth2 access token, 1-512 characters)", native_name);
+		}
+		return ok;
 	}
 
 	// Local failure after argument validation (application id not
@@ -2716,46 +2747,88 @@ AMX_DEFINE_NATIVE_IMPL(DCC_CreateLobby, 5)
 		amx_GetCppString(amx, params[5]), 6);
 }
 
+namespace
+{
+	cell CreateOrJoinLobbyImpl(AMX *amx, cell *params,
+		const char *native_name, std::string const &bearer_token,
+		std::string const &secret,
+		std::string const &lobby_metadata_json,
+		std::string const &member_metadata_json, cell idle_timeout,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		json lobby_metadata;
+		json member_metadata;
+		bool lobby_given = false;
+		bool member_given = false;
+		if (!ValidateText(secret, 250, false, native_name, "secret")
+			|| HasControlChars(secret)
+			|| !ParseLobbyMetadata(lobby_metadata_json,
+				lobby_metadata, lobby_given, native_name,
+				"lobby_metadata_json")
+			|| !ParseLobbyMetadata(member_metadata_json,
+				member_metadata, member_given, native_name,
+				"member_metadata_json")
+			|| !ValidateIdleTimeout(idle_timeout, native_name))
+			return 0;
+
+		json payload = {{"secret", secret}};
+		if (idle_timeout != -1)
+			payload["idle_timeout_seconds"] =
+				static_cast<int>(idle_timeout);
+		if (lobby_given)
+			payload["lobby_metadata"] = lobby_metadata;
+		if (member_given)
+			payload["member_metadata"] = member_metadata;
+
+		return QueueAmRequest(amx, params, native_name, "PUT",
+			"/lobbies", DumpJson(payload), "", cb_name, cb_format,
+			param_offset, bearer_token);
+	}
+} // namespace
+
 // native bool:DCC_CreateOrJoinLobby(const secret[],
 //     const lobby_metadata_json[] = "",
 //     const member_metadata_json[] = "", idle_timeout_seconds = -1,
 //     const callback[] = "", const format[] = "", {Float, _}:...);
 // PUT /lobbies. BEARER endpoint (user OAuth2 sdk.social_layer):
-// with this plugin's bot token Discord is expected to answer 401.
+// with this plugin's bot token Discord is expected to answer
+// 401; use DCC_CreateOrJoinLobbyEx with the user's access token.
 AMX_DEFINE_NATIVE_IMPL(DCC_CreateOrJoinLobby, 6)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateOrJoinLobby", params,
-		"sssdss");
-	std::string const secret = amx_GetCppString(amx, params[1]);
-	cell const idle_timeout = params[4];
-	json lobby_metadata;
-	json member_metadata;
-	bool lobby_given = false;
-	bool member_given = false;
-	if (!ValidateText(secret, 250, false, "DCC_CreateOrJoinLobby",
-			"secret")
-		|| HasControlChars(secret)
-		|| !ParseLobbyMetadata(amx_GetCppString(amx, params[2]),
-			lobby_metadata, lobby_given, "DCC_CreateOrJoinLobby",
-			"lobby_metadata_json")
-		|| !ParseLobbyMetadata(amx_GetCppString(amx, params[3]),
-			member_metadata, member_given, "DCC_CreateOrJoinLobby",
-			"member_metadata_json")
-		|| !ValidateIdleTimeout(idle_timeout, "DCC_CreateOrJoinLobby"))
-		return 0;
-
-	json payload = {{"secret", secret}};
-	if (idle_timeout != -1)
-		payload["idle_timeout_seconds"] = static_cast<int>(idle_timeout);
-	if (lobby_given)
-		payload["lobby_metadata"] = lobby_metadata;
-	if (member_given)
-		payload["member_metadata"] = member_metadata;
-
-	return QueueAmRequest(amx, params, "DCC_CreateOrJoinLobby", "PUT",
-		"/lobbies", DumpJson(payload), "",
+		"*ssdss");
+	return CreateOrJoinLobbyImpl(amx, params,
+		"DCC_CreateOrJoinLobby", std::string(),
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]), params[4],
 		amx_GetCppString(amx, params[5]),
 		amx_GetCppString(amx, params[6]), 7);
+}
+
+// native bool:DCC_CreateOrJoinLobbyEx(const secret[],
+//     const bearer_token[], const lobby_metadata_json[] = "",
+//     const member_metadata_json[] = "", idle_timeout_seconds = -1,
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// Same PUT /lobbies, authorized with the user's OAuth2 access
+// token (sdk.social_layer) instead of the bot token. The token
+// is never logged.
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateOrJoinLobbyEx, 7)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_CreateOrJoinLobbyEx", params,
+		"**ssdss");
+	std::string const bearer_token = amx_GetCppString(amx, params[2]);
+	if (!ValidateBearerToken(bearer_token,
+			"DCC_CreateOrJoinLobbyEx"))
+		return 0;
+	return CreateOrJoinLobbyImpl(amx, params,
+		"DCC_CreateOrJoinLobbyEx", bearer_token,
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]), params[5],
+		amx_GetCppString(amx, params[6]),
+		amx_GetCppString(amx, params[7]), 8);
 }
 
 // native bool:DCC_FetchLobby(const lobby_id[],
@@ -2838,31 +2911,63 @@ AMX_DEFINE_NATIVE_IMPL(DCC_DeleteLobby, 3)
 		amx_GetCppString(amx, params[3]), 4);
 }
 
+namespace
+{
+	cell LinkLobbyChannelImpl(AMX *amx, cell *params,
+		const char *native_name, std::string const &bearer_token,
+		std::string const &lobby_id, std::string const &channel_id,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		if (!ValidateSnowflake(lobby_id, native_name, "lobby_id")
+			|| !ValidateOptionalSnowflake(channel_id, native_name,
+				"channel_id"))
+			return 0;
+
+		json payload = json::object();
+		if (!channel_id.empty())
+			payload["channel_id"] = channel_id;
+		return QueueAmRequest(amx, params, native_name, "PATCH",
+			"/lobbies/" + lobby_id + "/channel-linking",
+			DumpJson(payload), "", cb_name, cb_format, param_offset,
+			bearer_token);
+	}
+} // namespace
+
 // native bool:DCC_LinkLobbyChannel(const lobby_id[],
 //     const channel_id[] = "", const callback[] = "",
 //     const format[] = "", {Float, _}:...);
 // PATCH /lobbies/{id}/channel-linking. channel_id "" unlinks.
 // BEARER endpoint: the calling user must be a lobby member with
-// the CanLinkLobby flag; with a bot token expect 401.
+// the CanLinkLobby flag; with a bot token expect 401. Use
+// DCC_LinkLobbyChannelEx with the user's access token.
 AMX_DEFINE_NATIVE_IMPL(DCC_LinkLobbyChannel, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_LinkLobbyChannel", params,
 		"ssss");
-	std::string const lobby_id = amx_GetCppString(amx, params[1]);
-	std::string const channel_id = amx_GetCppString(amx, params[2]);
-	if (!ValidateSnowflake(lobby_id, "DCC_LinkLobbyChannel", "lobby_id")
-		|| !ValidateOptionalSnowflake(channel_id, "DCC_LinkLobbyChannel",
-			"channel_id"))
-		return 0;
-
-	json payload = json::object();
-	if (!channel_id.empty())
-		payload["channel_id"] = channel_id;
-	return QueueAmRequest(amx, params, "DCC_LinkLobbyChannel", "PATCH",
-		"/lobbies/" + lobby_id + "/channel-linking", DumpJson(payload),
-		"",
+	return LinkLobbyChannelImpl(amx, params, "DCC_LinkLobbyChannel",
+		std::string(), amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
 		amx_GetCppString(amx, params[3]),
 		amx_GetCppString(amx, params[4]), 5);
+}
+
+// native bool:DCC_LinkLobbyChannelEx(const lobby_id[],
+//     const bearer_token[], const channel_id[] = "",
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_LinkLobbyChannelEx, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_LinkLobbyChannelEx", params,
+		"s*sss");
+	std::string const bearer_token = amx_GetCppString(amx, params[2]);
+	if (!ValidateBearerToken(bearer_token, "DCC_LinkLobbyChannelEx"))
+		return 0;
+	return LinkLobbyChannelImpl(amx, params,
+		"DCC_LinkLobbyChannelEx", bearer_token,
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]), 6);
 }
 
 // native bool:DCC_AddLobbyMember(const lobby_id[], const user_id[],
@@ -2938,23 +3043,71 @@ AMX_DEFINE_NATIVE_IMPL(DCC_RemoveLobbyMember, 4)
 		amx_GetCppString(amx, params[4]), 5);
 }
 
+namespace
+{
+	cell LeaveLobbyImpl(AMX *amx, cell *params,
+		const char *native_name, std::string const &bearer_token,
+		std::string const &lobby_id, std::string const &cb_name,
+		std::string const &cb_format, cell param_offset)
+	{
+		if (!ValidateSnowflake(lobby_id, native_name, "lobby_id"))
+			return 0;
+		return QueueAmRequest(amx, params, native_name, "DELETE",
+			"/lobbies/" + lobby_id + "/members/@me", "", "",
+			cb_name, cb_format, param_offset, bearer_token);
+	}
+} // namespace
+
 // native bool:DCC_LeaveLobby(const lobby_id[],
 //     const callback[] = "", const format[] = "", {Float, _}:...);
 // DELETE /lobbies/{id}/members/@me. BEARER endpoint (the calling
 // user leaves); with a bot token expect 401 -- use
+// DCC_LeaveLobbyEx with the user's token, or
 // DCC_RemoveLobbyMember for server-side removal.
 AMX_DEFINE_NATIVE_IMPL(DCC_LeaveLobby, 3)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_LeaveLobby", params, "sss");
-	std::string const lobby_id = amx_GetCppString(amx, params[1]);
-	if (!ValidateSnowflake(lobby_id, "DCC_LeaveLobby", "lobby_id"))
-		return 0;
-
-	return QueueAmRequest(amx, params, "DCC_LeaveLobby", "DELETE",
-		"/lobbies/" + lobby_id + "/members/@me", "", "",
+	return LeaveLobbyImpl(amx, params, "DCC_LeaveLobby",
+		std::string(), amx_GetCppString(amx, params[1]),
 		amx_GetCppString(amx, params[2]),
 		amx_GetCppString(amx, params[3]), 4);
 }
+
+// native bool:DCC_LeaveLobbyEx(const lobby_id[],
+//     const bearer_token[], const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_LeaveLobbyEx, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_LeaveLobbyEx", params, "s*ss");
+	std::string const bearer_token = amx_GetCppString(amx, params[2]);
+	if (!ValidateBearerToken(bearer_token, "DCC_LeaveLobbyEx"))
+		return 0;
+	return LeaveLobbyImpl(amx, params, "DCC_LeaveLobbyEx",
+		bearer_token, amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]), 5);
+}
+
+namespace
+{
+	cell CreateLobbyInviteImpl(AMX *amx, cell *params,
+		const char *native_name, std::string const &bearer_token,
+		std::string const &lobby_id, std::string const &user_id,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		if (!ValidateSnowflake(lobby_id, native_name, "lobby_id")
+			|| !ValidateOptionalSnowflake(user_id, native_name,
+				"user_id"))
+			return 0;
+
+		std::string const member = user_id.empty() ? "@me" : user_id;
+		return QueueAmRequest(amx, params, native_name, "POST",
+			"/lobbies/" + lobby_id + "/members/" + member
+				+ "/invites",
+			"", "", cb_name, cb_format, param_offset, bearer_token);
+	}
+} // namespace
 
 // native bool:DCC_CreateLobbyInvite(const lobby_id[],
 //     const user_id[] = "", const callback[] = "",
@@ -2963,24 +3116,39 @@ AMX_DEFINE_NATIVE_IMPL(DCC_LeaveLobby, 3)
 // channel; body is {"code": "..."}. With a user_id this is the
 // Bot-token endpoint (invite on behalf of the application);
 // user_id="" is the BEARER @me variant (expect 401 with a bot
-// token). The lobby must have a linked channel.
+// token; use DCC_CreateLobbyInviteEx). The lobby must have a
+// linked channel.
 AMX_DEFINE_NATIVE_IMPL(DCC_CreateLobbyInvite, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_CreateLobbyInvite", params,
 		"ssss");
-	std::string const lobby_id = amx_GetCppString(amx, params[1]);
-	std::string const user_id = amx_GetCppString(amx, params[2]);
-	if (!ValidateSnowflake(lobby_id, "DCC_CreateLobbyInvite", "lobby_id")
-		|| !ValidateOptionalSnowflake(user_id, "DCC_CreateLobbyInvite",
-			"user_id"))
-		return 0;
-
-	std::string const member = user_id.empty() ? "@me" : user_id;
-	return QueueAmRequest(amx, params, "DCC_CreateLobbyInvite", "POST",
-		"/lobbies/" + lobby_id + "/members/" + member + "/invites",
-		"", "",
+	return CreateLobbyInviteImpl(amx, params,
+		"DCC_CreateLobbyInvite", std::string(),
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
 		amx_GetCppString(amx, params[3]),
 		amx_GetCppString(amx, params[4]), 5);
+}
+
+// native bool:DCC_CreateLobbyInviteEx(const lobby_id[],
+//     const bearer_token[], const user_id[] = "",
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// Bearer variant; user_id "" (@me, the token's user) is the
+// documented form.
+AMX_DEFINE_NATIVE_IMPL(DCC_CreateLobbyInviteEx, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_CreateLobbyInviteEx", params,
+		"s*sss");
+	std::string const bearer_token = amx_GetCppString(amx, params[2]);
+	if (!ValidateBearerToken(bearer_token,
+			"DCC_CreateLobbyInviteEx"))
+		return 0;
+	return CreateLobbyInviteImpl(amx, params,
+		"DCC_CreateLobbyInviteEx", bearer_token,
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[3]),
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]), 6);
 }
 
 // native bool:DCC_BulkUpdateLobbyMembers(const lobby_id[],
@@ -3009,71 +3177,133 @@ AMX_DEFINE_NATIVE_IMPL(DCC_BulkUpdateLobbyMembers, 4)
 		amx_GetCppString(amx, params[4]), 5);
 }
 
+namespace
+{
+	cell FetchLobbyMessagesImpl(AMX *amx, cell *params,
+		const char *native_name, std::string const &bearer_token,
+		std::string const &lobby_id, cell limit,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		if (!ValidateSnowflake(lobby_id, native_name, "lobby_id")
+			|| !ValidateRange(limit, 1, 200, native_name, "limit"))
+			return 0;
+		return QueueAmRequest(amx, params, native_name, "GET",
+			"/lobbies/" + lobby_id + "/messages?limit="
+				+ std::to_string(limit),
+			"", "", cb_name, cb_format, param_offset, bearer_token);
+	}
+} // namespace
+
 // native bool:DCC_FetchLobbyMessages(const lobby_id[], limit = 50,
 //     const callback[] = "", const format[] = "", {Float, _}:...);
 // GET /lobbies/{id}/messages, limit 1-200. BEARER endpoint (the
 // calling user must be a lobby member); expect 401 with a bot
-// token.
+// token, use DCC_FetchLobbyMessagesEx.
 AMX_DEFINE_NATIVE_IMPL(DCC_FetchLobbyMessages, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_FetchLobbyMessages", params,
 		"sdss");
-	std::string const lobby_id = amx_GetCppString(amx, params[1]);
-	cell const limit = params[2];
-	if (!ValidateSnowflake(lobby_id, "DCC_FetchLobbyMessages", "lobby_id")
-		|| !ValidateRange(limit, 1, 200, "DCC_FetchLobbyMessages",
-			"limit"))
-		return 0;
-
-	return QueueAmRequest(amx, params, "DCC_FetchLobbyMessages", "GET",
-		"/lobbies/" + lobby_id + "/messages?limit="
-			+ std::to_string(limit),
-		"", "",
+	return FetchLobbyMessagesImpl(amx, params,
+		"DCC_FetchLobbyMessages", std::string(),
+		amx_GetCppString(amx, params[1]), params[2],
 		amx_GetCppString(amx, params[3]),
 		amx_GetCppString(amx, params[4]), 5);
 }
+
+// native bool:DCC_FetchLobbyMessagesEx(const lobby_id[],
+//     const bearer_token[], limit = 50, const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_FetchLobbyMessagesEx, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_FetchLobbyMessagesEx",
+		params, "s*dss");
+	std::string const bearer_token = amx_GetCppString(amx, params[2]);
+	if (!ValidateBearerToken(bearer_token,
+			"DCC_FetchLobbyMessagesEx"))
+		return 0;
+	return FetchLobbyMessagesImpl(amx, params,
+		"DCC_FetchLobbyMessagesEx", bearer_token,
+		amx_GetCppString(amx, params[1]), params[3],
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]), 6);
+}
+
+namespace
+{
+	cell SendLobbyMessageImpl(AMX *amx, cell *params,
+		const char *native_name, std::string const &bearer_token,
+		std::string const &lobby_id, std::string const &content,
+		std::string const &metadata_json, cell flags,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		json metadata;
+		bool metadata_given = false;
+		if (!ValidateSnowflake(lobby_id, native_name, "lobby_id")
+			|| !ValidateText(content, 2000, false, native_name,
+				"content")
+			|| !ParseLobbyMetadata(metadata_json, metadata,
+				metadata_given, native_name, "metadata_json"))
+			return 0;
+		if (flags < -1)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: flags must be -1 (omit) or a non-negative "
+				"bitfield, got {}", native_name, flags);
+			return 0;
+		}
+
+		json payload = {{"content", content}};
+		if (metadata_given && !metadata.is_null())
+			payload["metadata"] = metadata;
+		if (flags != -1)
+			payload["flags"] = static_cast<int>(flags);
+
+		return QueueAmRequest(amx, params, native_name, "POST",
+			"/lobbies/" + lobby_id + "/messages", DumpJson(payload),
+			"", cb_name, cb_format, param_offset, bearer_token);
+	}
+} // namespace
 
 // native bool:DCC_SendLobbyMessage(const lobby_id[],
 //     const content[], const metadata_json[] = "", flags = -1,
 //     const callback[] = "", const format[] = "", {Float, _}:...);
 // POST /lobbies/{id}/messages. BEARER endpoint (the calling user
-// must be a lobby member); expect 401 with a bot token. flags -1
-// omits the field; otherwise raw message flags (Discord only
-// accepts Social-SDK-creatable flags).
+// must be a lobby member); expect 401 with a bot token, use
+// DCC_SendLobbyMessageEx. flags -1 omits the field; otherwise
+// raw message flags (Discord only accepts Social-SDK-creatable
+// flags).
 AMX_DEFINE_NATIVE_IMPL(DCC_SendLobbyMessage, 6)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_SendLobbyMessage", params,
 		"sssdss");
-	std::string const lobby_id = amx_GetCppString(amx, params[1]);
-	std::string const content = amx_GetCppString(amx, params[2]);
-	cell const flags = params[4];
-	json metadata;
-	bool metadata_given = false;
-	if (!ValidateSnowflake(lobby_id, "DCC_SendLobbyMessage", "lobby_id")
-		|| !ValidateText(content, 2000, false, "DCC_SendLobbyMessage",
-			"content")
-		|| !ParseLobbyMetadata(amx_GetCppString(amx, params[3]),
-			metadata, metadata_given, "DCC_SendLobbyMessage",
-			"metadata_json"))
-		return 0;
-	if (flags < -1)
-	{
-		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
-			"DCC_SendLobbyMessage: flags must be -1 (omit) or a "
-			"non-negative bitfield, got {}", flags);
-		return 0;
-	}
-
-	json payload = {{"content", content}};
-	if (metadata_given && !metadata.is_null())
-		payload["metadata"] = metadata;
-	if (flags != -1)
-		payload["flags"] = static_cast<int>(flags);
-
-	return QueueAmRequest(amx, params, "DCC_SendLobbyMessage", "POST",
-		"/lobbies/" + lobby_id + "/messages", DumpJson(payload), "",
+	return SendLobbyMessageImpl(amx, params, "DCC_SendLobbyMessage",
+		std::string(), amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]), params[4],
 		amx_GetCppString(amx, params[5]),
 		amx_GetCppString(amx, params[6]), 7);
+}
+
+// native bool:DCC_SendLobbyMessageEx(const lobby_id[],
+//     const content[], const bearer_token[],
+//     const metadata_json[] = "", flags = -1,
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+AMX_DEFINE_NATIVE_IMPL(DCC_SendLobbyMessageEx, 7)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SendLobbyMessageEx", params,
+		"ss*sdss");
+	std::string const bearer_token = amx_GetCppString(amx, params[3]);
+	if (!ValidateBearerToken(bearer_token, "DCC_SendLobbyMessageEx"))
+		return 0;
+	return SendLobbyMessageImpl(amx, params,
+		"DCC_SendLobbyMessageEx", bearer_token,
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[4]), params[5],
+		amx_GetCppString(amx, params[6]),
+		amx_GetCppString(amx, params[7]), 8);
 }
 
 // native bool:DCC_SetLobbyMessageModerationMetadata(
@@ -3573,17 +3803,23 @@ const AMX_NATIVE_INFO automod_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_FetchSkuSubscription)
 	AMX_DEFINE_NATIVE(DCC_CreateLobby)
 	AMX_DEFINE_NATIVE(DCC_CreateOrJoinLobby)
+	AMX_DEFINE_NATIVE(DCC_CreateOrJoinLobbyEx)
 	AMX_DEFINE_NATIVE(DCC_FetchLobby)
 	AMX_DEFINE_NATIVE(DCC_ModifyLobby)
 	AMX_DEFINE_NATIVE(DCC_DeleteLobby)
 	AMX_DEFINE_NATIVE(DCC_LinkLobbyChannel)
+	AMX_DEFINE_NATIVE(DCC_LinkLobbyChannelEx)
 	AMX_DEFINE_NATIVE(DCC_AddLobbyMember)
 	AMX_DEFINE_NATIVE(DCC_RemoveLobbyMember)
 	AMX_DEFINE_NATIVE(DCC_LeaveLobby)
+	AMX_DEFINE_NATIVE(DCC_LeaveLobbyEx)
 	AMX_DEFINE_NATIVE(DCC_CreateLobbyInvite)
+	AMX_DEFINE_NATIVE(DCC_CreateLobbyInviteEx)
 	AMX_DEFINE_NATIVE(DCC_BulkUpdateLobbyMembers)
 	AMX_DEFINE_NATIVE(DCC_FetchLobbyMessages)
+	AMX_DEFINE_NATIVE(DCC_FetchLobbyMessagesEx)
 	AMX_DEFINE_NATIVE(DCC_SendLobbyMessage)
+	AMX_DEFINE_NATIVE(DCC_SendLobbyMessageEx)
 	AMX_DEFINE_NATIVE(DCC_SetLobbyMessageModerationMetadata)
 	{nullptr, nullptr}
 };

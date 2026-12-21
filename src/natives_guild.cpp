@@ -2118,6 +2118,487 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedInviteChannel, 3)
 	return SetStringResult(amx, params[2], params[3], invite->ChannelId);
 }
 
+// ---------------------------------------------------------------------------
+// Wave C4: remaining cached guild fields, CDN URL builders and voice
+// cache getters. All synchronous; no request is sent.
+// ---------------------------------------------------------------------------
+
+// Cache string/int/bool getters for the fields wave A stored but
+// did not expose (same shapes as the getters above).
+#define GUILD_STRING_GETTER_C4(native, getter) \
+	AMX_DEFINE_NATIVE_IMPL(native, 3) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "drd"); \
+		Guild_t const &guild = CachedGuildOrLog(#native, params[1]); \
+		if (!guild) \
+			return 0; \
+		return SetStringResult(amx, params[2], params[3], \
+			guild->getter()); \
+	}
+GUILD_STRING_GETTER_C4(DCC_GetGuildSplash, GetSplash)
+GUILD_STRING_GETTER_C4(DCC_GetGuildDiscoverySplash, GetDiscoverySplash)
+GUILD_STRING_GETTER_C4(DCC_GetGuildPreferredLocale, GetPreferredLocale)
+GUILD_STRING_GETTER_C4(DCC_GetGuildRulesChannelId, GetRulesChannelId)
+GUILD_STRING_GETTER_C4(DCC_GetGuildPublicUpdatesChannelId,
+	GetPublicUpdatesChannelId)
+GUILD_STRING_GETTER_C4(DCC_GetGuildAfkChannelId, GetAfkChannelId)
+GUILD_STRING_GETTER_C4(DCC_GetGuildWidgetChannelId, GetWidgetChannelId)
+#undef GUILD_STRING_GETTER_C4
+
+#define GUILD_INT_GETTER_C4(native, getter) \
+	AMX_DEFINE_NATIVE_IMPL(native, 2) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "dr"); \
+		Guild_t const &guild = CachedGuildOrLog(#native, params[1]); \
+		if (!guild) \
+			return 0; \
+		return SetIntResult(amx, params[2], \
+			static_cast<long long>(guild->getter())); \
+	}
+GUILD_INT_GETTER_C4(DCC_GetGuildNsfwLevel, GetNsfwLevel)
+GUILD_INT_GETTER_C4(DCC_GetGuildExplicitContentFilter,
+	GetExplicitContentFilter)
+GUILD_INT_GETTER_C4(DCC_GetGuildDefaultMessageNotifications,
+	GetDefaultMessageNotifications)
+GUILD_INT_GETTER_C4(DCC_GetGuildAfkTimeout, GetAfkTimeout)
+GUILD_INT_GETTER_C4(DCC_GetGuildSystemChannelFlags,
+	GetSystemChannelFlags)
+GUILD_INT_GETTER_C4(DCC_GetGuildApproximateMemberCount,
+	GetApproximateMemberCount)
+GUILD_INT_GETTER_C4(DCC_GetGuildApproximatePresenceCount,
+	GetApproximatePresenceCount)
+#undef GUILD_INT_GETTER_C4
+
+#define GUILD_BOOL_GETTER_C4(native, getter) \
+	AMX_DEFINE_NATIVE_IMPL(native, 2) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "dr"); \
+		Guild_t const &guild = CachedGuildOrLog(#native, params[1]); \
+		if (!guild) \
+			return 0; \
+		return SetIntResult(amx, params[2], guild->getter() ? 1 : 0); \
+	}
+GUILD_BOOL_GETTER_C4(DCC_IsGuildWidgetEnabled, IsWidgetEnabled)
+GUILD_BOOL_GETTER_C4(DCC_IsGuildPremiumProgressBarEnabled,
+	IsPremiumProgressBarEnabled)
+#undef GUILD_BOOL_GETTER_C4
+
+// native bool:DCC_GetGuildFeatures(DCC_Guild:guild, dest[],
+//     max_size = sizeof dest);
+// All feature strings comma-joined ("" = none known), e.g.
+// "COMMUNITY,VANITY_URL". DCC_GetGuildFeature(offset) remains the
+// per-feature read; this is the one-call string form.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetGuildFeatures, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetGuildFeatures", params, "drd");
+	Guild_t const &guild = CachedGuildOrLog("DCC_GetGuildFeatures",
+		params[1]);
+	if (!guild)
+		return 0;
+	std::string joined;
+	for (auto const &feature : guild->GetFeatures())
+	{
+		if (!joined.empty())
+			joined += ',';
+		joined += feature;
+	}
+	return SetStringResult(amx, params[2], params[3], joined);
+}
+
+// native bool:DCC_HasGuildFeature(DCC_Guild:guild,
+//     const feature[]);
+// feature is a DCC_GUILD_FEATURE_* string constant; unknown
+// feature strings simply return false.
+AMX_DEFINE_NATIVE_IMPL(DCC_HasGuildFeature, 2)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_HasGuildFeature", params, "ds");
+	Guild_t const &guild = CachedGuildOrLog("DCC_HasGuildFeature",
+		params[1]);
+	if (!guild)
+		return 0;
+	return guild->HasFeature(amx_GetCppString(amx, params[2])) ? 1 : 0;
+}
+
+namespace
+{
+	// Shared CDN result writer: unlike the hash getters, a URL
+	// that does not fit dest is an error (a truncated URL is
+	// useless and would fail silently downstream).
+	cell CdnUrlResult(AMX *amx, const char *native_name,
+		std::string const &url, cell dest_param, cell size_param)
+	{
+		if (ClampDestSize(size_param)
+			< static_cast<cell>(url.size()) + 1)
+		{
+			LogError(native_name, "dest is too small for the URL");
+			return 0;
+		}
+		return SetStringResult(amx, dest_param, size_param, url);
+	}
+
+	// <prefix>/<id>/<hash> image (guild icon/splash/banner,
+	// application icon/cover, team icon).
+	cell HashCdnUrl(AMX *amx, cell *params, const char *native_name,
+		const char *id_name, const char *prefix)
+	{
+		std::string const id = amx_GetCppString(amx, params[1]);
+		std::string const hash = amx_GetCppString(amx, params[2]);
+		std::string const format = amx_GetCppString(amx, params[3]);
+		if (!ValidSnowflake(native_name, id_name, id))
+			return 0;
+		if (!dcc_cdn::IsValidImageHash(hash))
+		{
+			LogError(native_name,
+				"invalid image hash (expected the hash from the "
+				"Discord object, \"\" means the asset does not exist)");
+			return 0;
+		}
+		std::string url;
+		if (!dcc_cdn::BuildImageUrl(url,
+				std::string(prefix) + "/" + id + "/" + hash, hash,
+				format, static_cast<int>(params[4])))
+		{
+			LogError(native_name,
+				"format must be \"\", png, jpg, webp or gif and "
+				"size 0 or a power of two between 16 and 4096");
+			return 0;
+		}
+		return CdnUrlResult(amx, native_name, url, params[5], params[6]);
+	}
+
+	// Cached-guild variant: id + hash come from the guild cache.
+	cell CachedGuildCdnUrl(AMX *amx, cell *params,
+		const char *native_name, const char *prefix,
+		std::string const &(Guild::*hash_getter)() const)
+	{
+		Guild_t const &guild = CachedGuildOrLog(native_name, params[1]);
+		if (!guild)
+			return 0;
+		std::string const &hash = (guild.get()->*hash_getter)();
+		if (!dcc_cdn::IsValidImageHash(hash))
+			return 0; // asset absent in the last guild payload
+		std::string url;
+		if (!dcc_cdn::BuildImageUrl(url,
+				std::string(prefix) + "/" + guild->GetId() + "/" + hash,
+				hash, amx_GetCppString(amx, params[2]),
+				static_cast<int>(params[3])))
+		{
+			LogError(native_name,
+				"format must be \"\", png, jpg, webp or gif and "
+				"size 0 or a power of two between 16 and 4096");
+			return 0;
+		}
+		return CdnUrlResult(amx, native_name, url, params[4], params[5]);
+	}
+}
+
+// CDN string builders:
+// (const id[], const hash[], const format[] = "", size = 0,
+//  dest[], max_size = sizeof dest)
+#define GUILD_CDN_NATIVE(native, id_name, prefix) \
+	AMX_DEFINE_NATIVE_IMPL(native, 6) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "sssdrd"); \
+		return HashCdnUrl(amx, params, #native, id_name, prefix); \
+	}
+GUILD_CDN_NATIVE(DCC_GetGuildIconCdnUrl, "guild_id", "icons")
+GUILD_CDN_NATIVE(DCC_GetGuildSplashCdnUrl, "guild_id", "splashes")
+GUILD_CDN_NATIVE(DCC_GetGuildDiscoverySplashCdnUrl, "guild_id",
+	"discovery-splashes")
+GUILD_CDN_NATIVE(DCC_GetGuildBannerCdnUrl, "guild_id", "banners")
+GUILD_CDN_NATIVE(DCC_GetApplicationIconCdnUrl, "application_id",
+	"app-icons")
+GUILD_CDN_NATIVE(DCC_GetApplicationCoverCdnUrl, "application_id",
+	"app-icons")
+GUILD_CDN_NATIVE(DCC_GetTeamIconCdnUrl, "team_id", "team-icons")
+#undef GUILD_CDN_NATIVE
+
+// Cached variants:
+// (DCC_Guild:guild, const format[] = "", size = 0, dest[],
+//  max_size = sizeof dest); false when the guild has no such asset.
+#define CACHED_GUILD_CDN_NATIVE(native, prefix, getter) \
+	AMX_DEFINE_NATIVE_IMPL(native, 5) \
+	{ \
+		ScopedDebugInfo dbg_info(amx, #native, params, "dsdrd"); \
+		return CachedGuildCdnUrl(amx, params, #native, prefix, \
+			&Guild::getter); \
+	}
+CACHED_GUILD_CDN_NATIVE(DCC_GetCachedGuildIconUrl, "icons", GetIcon)
+CACHED_GUILD_CDN_NATIVE(DCC_GetCachedGuildSplashUrl, "splashes",
+	GetSplash)
+CACHED_GUILD_CDN_NATIVE(DCC_GetCachedGuildDiscoverySplashUrl,
+	"discovery-splashes", GetDiscoverySplash)
+CACHED_GUILD_CDN_NATIVE(DCC_GetCachedGuildBannerUrl, "banners",
+	GetBanner)
+#undef CACHED_GUILD_CDN_NATIVE
+
+// native bool:DCC_GetEmojiCdnUrl(const emoji_id[],
+//     bool:animated = false, const format[] = "", size = 0,
+//     dest[], max_size = sizeof dest);
+// Custom emoji: https://cdn.discordapp.com/emojis/{id}.png|gif|webp
+AMX_DEFINE_NATIVE_IMPL(DCC_GetEmojiCdnUrl, 6)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetEmojiCdnUrl", params,
+		"sdsdrd");
+	std::string const emoji_id = amx_GetCppString(amx, params[1]);
+	if (!ValidSnowflake("DCC_GetEmojiCdnUrl", "emoji_id", emoji_id))
+		return 0;
+	std::string url;
+	if (!dcc_cdn::BuildImageUrl(url, "emojis/" + emoji_id, "",
+			amx_GetCppString(amx, params[3]),
+			static_cast<int>(params[4]), params[2] != 0))
+	{
+		LogError("DCC_GetEmojiCdnUrl",
+			"format must be \"\", png, jpg, webp or gif and size 0 "
+			"or a power of two between 16 and 4096");
+		return 0;
+	}
+	return CdnUrlResult(amx, "DCC_GetEmojiCdnUrl", url, params[5],
+		params[6]);
+}
+
+// native bool:DCC_GetStickerCdnUrl(const sticker_id[],
+//     DCC_StickerFormat:format_type = DCC_STICKER_FORMAT_PNG,
+//     size = 0, dest[], max_size = sizeof dest);
+// PNG/APNG -> cdn.../stickers/{id}.png, LOTTIE -> .json (size
+// must be 0), GIF -> media.discordapp.net/stickers/{id}.gif.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetStickerCdnUrl, 5)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetStickerCdnUrl", params,
+		"sddrd");
+	std::string const sticker_id = amx_GetCppString(amx, params[1]);
+	if (!ValidSnowflake("DCC_GetStickerCdnUrl", "sticker_id",
+			sticker_id))
+		return 0;
+	int const size = static_cast<int>(params[3]);
+	if (!dcc_cdn::IsValidCdnSize(size))
+	{
+		LogError("DCC_GetStickerCdnUrl",
+			"size must be 0 or a power of two between 16 and 4096");
+		return 0;
+	}
+	std::string url;
+	switch (params[2])
+	{
+	case 1: // DCC_STICKER_FORMAT_PNG
+	case 2: // DCC_STICKER_FORMAT_APNG
+		url = "https://cdn.discordapp.com/stickers/" + sticker_id
+			+ ".png";
+		break;
+	case 3: // DCC_STICKER_FORMAT_LOTTIE
+		if (size != 0)
+		{
+			LogError("DCC_GetStickerCdnUrl",
+				"size does not apply to Lottie stickers");
+			return 0;
+		}
+		url = "https://cdn.discordapp.com/stickers/" + sticker_id
+			+ ".json";
+		break;
+	case 4: // DCC_STICKER_FORMAT_GIF (media proxy host)
+		url = "https://media.discordapp.net/stickers/" + sticker_id
+			+ ".gif";
+		break;
+	default:
+		LogError("DCC_GetStickerCdnUrl",
+			"format_type must be a DCC_STICKER_FORMAT_* value");
+		return 0;
+	}
+	if (size != 0)
+		url += "?size=" + std::to_string(size);
+	return CdnUrlResult(amx, "DCC_GetStickerCdnUrl", url, params[4],
+		params[5]);
+}
+
+// native bool:DCC_GetAttachmentCdnUrl(const channel_id[],
+//     const attachment_id[], const filename[],
+//     const ex[] = "", const is[] = "", const hm[] = "",
+//     dest[], max_size = sizeof dest);
+// Attachment URLs are signed since Dec 2023: the path alone
+// (ex/is/hm all "") builds but Discord answers 404 for it. Pass
+// the ex/is/hm values copied from a url/proxy_url Discord gave
+// you to reconstruct a working signed URL; a signature cannot be
+// minted locally. All three or none.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetAttachmentCdnUrl, 8)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetAttachmentCdnUrl", params,
+		"ssssssrd");
+	std::string const channel_id = amx_GetCppString(amx, params[1]);
+	std::string const attachment_id = amx_GetCppString(amx, params[2]);
+	std::string const filename = amx_GetCppString(amx, params[3]);
+	std::string const ex = amx_GetCppString(amx, params[4]);
+	std::string const is = amx_GetCppString(amx, params[5]);
+	std::string const hm = amx_GetCppString(amx, params[6]);
+	if (!ValidSnowflake("DCC_GetAttachmentCdnUrl", "channel_id",
+			channel_id)
+		|| !ValidSnowflake("DCC_GetAttachmentCdnUrl",
+			"attachment_id", attachment_id))
+		return 0;
+	if (filename.empty() || filename.size() > 255
+		|| HasControlChars(filename)
+		|| filename.find('/') != std::string::npos
+		|| filename.find('\\') != std::string::npos)
+	{
+		LogError("DCC_GetAttachmentCdnUrl",
+			"filename must be a plain file name (no path)");
+		return 0;
+	}
+	auto const is_hex = [](std::string const &value,
+		std::size_t max_length)
+	{
+		if (value.empty() || value.size() > max_length)
+			return false;
+		for (char const c : value)
+		{
+			bool const hex = (c >= '0' && c <= '9')
+				|| (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+			if (!hex)
+				return false;
+		}
+		return true;
+	};
+	bool const any_signature = !ex.empty() || !is.empty() || !hm.empty();
+	if (any_signature
+		&& (!is_hex(ex, 16) || !is_hex(is, 16) || !is_hex(hm, 128)))
+	{
+		LogError("DCC_GetAttachmentCdnUrl",
+			"ex, is and hm must all be given as hex values copied "
+			"from a Discord attachment URL (or all empty)");
+		return 0;
+	}
+	std::string url = "https://cdn.discordapp.com/attachments/"
+		+ channel_id + "/" + attachment_id + "/"
+		+ utils::UrlEncodePathSegment(filename);
+	if (any_signature)
+		url += "?ex=" + ex + "&is=" + is + "&hm=" + hm;
+	return CdnUrlResult(amx, "DCC_GetAttachmentCdnUrl", url, params[7],
+		params[8]);
+}
+
+// Voice cache getters. False = nothing cached for that id yet
+// (no event seen since connect); dest "" with true = cached and
+// cleared (endpoint gone, status cleared, user left voice).
+
+// native bool:DCC_GetCachedVoiceServerEndpoint(const guild_id[],
+//     dest[], max_size = sizeof dest);
+// Endpoint only; the voice token is never cached.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedVoiceServerEndpoint, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedVoiceServerEndpoint",
+		params, "srd");
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	if (!ValidSnowflake("DCC_GetCachedVoiceServerEndpoint",
+			"guild_id", guild_id))
+		return 0;
+	auto const *server =
+		GuildManager::Get()->FindCachedVoiceServer(guild_id);
+	if (server == nullptr)
+		return 0;
+	return SetStringResult(amx, params[2], params[3],
+		server->Endpoint);
+}
+
+// native bool:DCC_GetCachedVoiceChannelStatus(const channel_id[],
+//     dest[], max_size = sizeof dest);
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedVoiceChannelStatus, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedVoiceChannelStatus",
+		params, "srd");
+	std::string const channel_id = amx_GetCppString(amx, params[1]);
+	if (!ValidSnowflake("DCC_GetCachedVoiceChannelStatus",
+			"channel_id", channel_id))
+		return 0;
+	auto const *channel =
+		GuildManager::Get()->FindCachedVoiceChannel(channel_id);
+	if (channel == nullptr || !channel->StatusKnown)
+		return 0;
+	return SetStringResult(amx, params[2], params[3], channel->Status);
+}
+
+// native bool:DCC_GetCachedVoiceChannelStartTime(
+//     const channel_id[], dest[], max_size = sizeof dest);
+// Text form as Discord sent it (unix seconds or ISO8601).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedVoiceChannelStartTime, 3)
+{
+	ScopedDebugInfo dbg_info(amx,
+		"DCC_GetCachedVoiceChannelStartTime", params, "srd");
+	std::string const channel_id = amx_GetCppString(amx, params[1]);
+	if (!ValidSnowflake("DCC_GetCachedVoiceChannelStartTime",
+			"channel_id", channel_id))
+		return 0;
+	auto const *channel =
+		GuildManager::Get()->FindCachedVoiceChannel(channel_id);
+	if (channel == nullptr || !channel->VoiceStartTimeKnown)
+		return 0;
+	return SetStringResult(amx, params[2], params[3],
+		channel->VoiceStartTime);
+}
+
+// native bool:DCC_GetCachedVoiceChannelId(const guild_id[],
+//     const user_id[], dest[DCC_ID_SIZE], max_size = sizeof dest);
+// dest "" = cached state says the user is not in voice.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedVoiceChannelId, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedVoiceChannelId",
+		params, "ssrd");
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	std::string const user_id = amx_GetCppString(amx, params[2]);
+	if (!ValidSnowflake("DCC_GetCachedVoiceChannelId", "guild_id",
+			guild_id)
+		|| !ValidSnowflake("DCC_GetCachedVoiceChannelId", "user_id",
+			user_id))
+		return 0;
+	auto const *state = GuildManager::Get()->FindCachedVoiceState(
+		guild_id, user_id);
+	if (state == nullptr)
+		return 0;
+	return SetStringResult(amx, params[3], params[4],
+		state->ChannelId);
+}
+
+// native bool:DCC_GetCachedVoiceStateFlags(const guild_id[],
+//     const user_id[], &flags);
+// flags is a DCC_VOICE_STATE_* bitfield.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedVoiceStateFlags, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedVoiceStateFlags",
+		params, "ssr");
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	std::string const user_id = amx_GetCppString(amx, params[2]);
+	if (!ValidSnowflake("DCC_GetCachedVoiceStateFlags", "guild_id",
+			guild_id)
+		|| !ValidSnowflake("DCC_GetCachedVoiceStateFlags", "user_id",
+			user_id))
+		return 0;
+	auto const *state = GuildManager::Get()->FindCachedVoiceState(
+		guild_id, user_id);
+	if (state == nullptr)
+		return 0;
+	return SetIntResult(amx, params[3], state->Flags);
+}
+
+// native bool:DCC_GetCachedVoiceRequestToSpeak(const guild_id[],
+//     const user_id[], dest[], max_size = sizeof dest);
+// Stage request-to-speak ISO8601 timestamp, "" = none.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedVoiceRequestToSpeak, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetCachedVoiceRequestToSpeak",
+		params, "ssrd");
+	std::string const guild_id = amx_GetCppString(amx, params[1]);
+	std::string const user_id = amx_GetCppString(amx, params[2]);
+	if (!ValidSnowflake("DCC_GetCachedVoiceRequestToSpeak",
+			"guild_id", guild_id)
+		|| !ValidSnowflake("DCC_GetCachedVoiceRequestToSpeak",
+			"user_id", user_id))
+		return 0;
+	auto const *state = GuildManager::Get()->FindCachedVoiceState(
+		guild_id, user_id);
+	if (state == nullptr)
+		return 0;
+	return SetStringResult(amx, params[3], params[4],
+		state->RequestToSpeakTimestamp);
+}
+
 // Registration list for the integrator (see natives_guild.hpp).
 const AMX_NATIVE_INFO guild_native_list[] =
 {
@@ -2184,5 +2665,43 @@ const AMX_NATIVE_INFO guild_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_GetCachedInviteCount)
 	AMX_DEFINE_NATIVE(DCC_GetCachedInviteGuild)
 	AMX_DEFINE_NATIVE(DCC_GetCachedInviteChannel)
+	AMX_DEFINE_NATIVE(DCC_GetGuildSplash)
+	AMX_DEFINE_NATIVE(DCC_GetGuildDiscoverySplash)
+	AMX_DEFINE_NATIVE(DCC_GetGuildPreferredLocale)
+	AMX_DEFINE_NATIVE(DCC_GetGuildRulesChannelId)
+	AMX_DEFINE_NATIVE(DCC_GetGuildPublicUpdatesChannelId)
+	AMX_DEFINE_NATIVE(DCC_GetGuildAfkChannelId)
+	AMX_DEFINE_NATIVE(DCC_GetGuildWidgetChannelId)
+	AMX_DEFINE_NATIVE(DCC_GetGuildNsfwLevel)
+	AMX_DEFINE_NATIVE(DCC_GetGuildExplicitContentFilter)
+	AMX_DEFINE_NATIVE(DCC_GetGuildDefaultMessageNotifications)
+	AMX_DEFINE_NATIVE(DCC_GetGuildAfkTimeout)
+	AMX_DEFINE_NATIVE(DCC_GetGuildSystemChannelFlags)
+	AMX_DEFINE_NATIVE(DCC_GetGuildApproximateMemberCount)
+	AMX_DEFINE_NATIVE(DCC_GetGuildApproximatePresenceCount)
+	AMX_DEFINE_NATIVE(DCC_IsGuildWidgetEnabled)
+	AMX_DEFINE_NATIVE(DCC_IsGuildPremiumProgressBarEnabled)
+	AMX_DEFINE_NATIVE(DCC_GetGuildFeatures)
+	AMX_DEFINE_NATIVE(DCC_HasGuildFeature)
+	AMX_DEFINE_NATIVE(DCC_GetGuildIconCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetGuildSplashCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetGuildDiscoverySplashCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetGuildBannerCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetCachedGuildIconUrl)
+	AMX_DEFINE_NATIVE(DCC_GetCachedGuildSplashUrl)
+	AMX_DEFINE_NATIVE(DCC_GetCachedGuildDiscoverySplashUrl)
+	AMX_DEFINE_NATIVE(DCC_GetCachedGuildBannerUrl)
+	AMX_DEFINE_NATIVE(DCC_GetEmojiCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetStickerCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetApplicationIconCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetApplicationCoverCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetTeamIconCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetAttachmentCdnUrl)
+	AMX_DEFINE_NATIVE(DCC_GetCachedVoiceServerEndpoint)
+	AMX_DEFINE_NATIVE(DCC_GetCachedVoiceChannelStatus)
+	AMX_DEFINE_NATIVE(DCC_GetCachedVoiceChannelStartTime)
+	AMX_DEFINE_NATIVE(DCC_GetCachedVoiceChannelId)
+	AMX_DEFINE_NATIVE(DCC_GetCachedVoiceStateFlags)
+	AMX_DEFINE_NATIVE(DCC_GetCachedVoiceRequestToSpeak)
 	{ NULL, NULL }
 };

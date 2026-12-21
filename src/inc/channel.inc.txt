@@ -203,3 +203,53 @@ forward DCC_OnThreadMembersUpdate(DCC_Channel:thread, member_count, added_count,
 forward DCC_OnStageInstanceCreate(DCC_Channel:channel, const topic[], privacy_level);
 forward DCC_OnStageInstanceUpdate(DCC_Channel:channel, const topic[], privacy_level);
 forward DCC_OnStageInstanceDelete(DCC_Channel:channel, const topic[], privacy_level);
+
+// ---- wave C2: full create/PATCH, computed permissions -------------
+// Video quality mode (options_json video_quality_mode)
+#define DCC_VIDEO_QUALITY_AUTO (1)
+#define DCC_VIDEO_QUALITY_FULL (2)
+// Forum default_tag_setting values
+#define DCC_FORUM_TAG_MATCH_SOME (0)
+#define DCC_FORUM_TAG_MATCH_ALL  (1)
+
+// POST /guilds/{guild.id}/channels with every create field.
+// options_json: name (required, 1-100), type (0 text, 2 voice,
+// 4 category, 5 announcement, 13 stage, 14 directory, 15 forum,
+// 16 media), topic (null or max 4096), bitrate (8000-384000),
+// user_limit (0-10000; 99 voice / 10000 stage), rate_limit_per_user
+// (0-21600), position, permission_overwrites (array of
+// {id, type 0=role/1=member, allow, deny} with allow/deny as
+// decimal bitfield strings, max 500), parent_id (snowflake or
+// null), nsfw, rtc_region (voice region id like "us-east", or null
+// for automatic), video_quality_mode (DCC_VIDEO_QUALITY_* or null),
+// default_auto_archive_duration (60/1440/4320/10080 or null),
+// default_reaction_emoji ({emoji_id, emoji_name}, exactly one set,
+// or null), available_tags (array of {name, moderated?,
+// emoji_id?, emoji_name?}, max 20), default_sort_order
+// (DCC_FORUM_SORT_* or null), default_forum_layout
+// (DCC_FORUM_LAYOUT_*), default_thread_rate_limit_per_user
+// (0-21600), default_tag_setting (DCC_FORUM_TAG_*), flags.
+// Unknown keys are rejected. The created channel is cached before
+// the callback (DCC_GetCreatedChannel() inside it).
+// DCC_CreateGuildChannel (name+type) is unchanged.
+native bool:DCC_CreateGuildChannelEx(const guild_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /channels/{channel.id} by snowflake (uncached channels
+// work) with every modify field in one request, including
+// rtc_region (null = automatic), video_quality_mode and the
+// permission_overwrites array (null clears all overwrites; needs
+// MANAGE_ROLES), plus type conversion (0 <-> 5), the thread fields
+// archived/locked/invitable/auto_archive_duration/applied_tags
+// (array of tag snowflakes, max 5) and all forum defaults above.
+// Absent fields are unchanged; explicit null clears nullable
+// fields (topic, parent_id, rtc_region, bitrate, user_limit,
+// video_quality_mode, default_auto_archive_duration,
+// default_sort_order, default_reaction_emoji,
+// permission_overwrites). Updated channel is cached before the
+// callback. DCC_ModifyChannel/-Thread/-ForumChannel are unchanged.
+native bool:DCC_ModifyChannelEx(const channel_id[], const options_json[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{channel.id}/permissions/member/{user.id} and
+// .../role/{role.id}: computed permissions in this channel with
+// overwrites applied. Body is Discord's JSON (permissions
+// bitfield as a decimal string -- read it with DCC_JsonGetString).
+native bool:DCC_FetchChannelMemberPermissions(const channel_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchChannelRolePermissions(const channel_id[], const role_id[], const callback[] = "", const format[] = "", {Float, _}:...);

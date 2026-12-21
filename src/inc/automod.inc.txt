@@ -33,11 +33,15 @@
 //    application (known after READY; before that the callback
 //    fires once with status 0).
 //  * LOBBY AUTH: natives marked [Bearer] are documented by Discord
-//    as user-OAuth2 (sdk.social_layer) endpoints. This plugin only
-//    has a bot token, so they are expected to answer 401; they are
-//    declared typed anyway so the surface is complete and the
-//    failure is visible in the callback status. Unmarked lobby
-//    natives are server-side Bot-token endpoints.
+//    as user-OAuth2 (sdk.social_layer) endpoints. The plain
+//    natives send the bot token and are expected to answer 401
+//    (visible in the callback status). Each has an *Ex twin
+//    taking the user's OAuth2 access token as bearer_token,
+//    sent as Authorization: Bearer instead of the bot token;
+//    the token is never logged. The plugin does not run the
+//    OAuth2 flow: obtaining/refreshing user tokens (and storing
+//    them safely) is the gamemode's job. Unmarked lobby natives
+//    are server-side Bot-token endpoints.
 // =====================================================================
 
 // ---- auto-moderation constants ----
@@ -219,6 +223,9 @@ native bool:DCC_CreateLobby(const metadata_json[] = "", const members_json[] = "
 // [Bearer] Create-or-join by secret (max 250 chars) as the calling
 // user. Expect 401 with a bot token.
 native bool:DCC_CreateOrJoinLobby(const secret[], const lobby_metadata_json[] = "", const member_metadata_json[] = "", idle_timeout_seconds = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] Same, authorized with the user's OAuth2 access
+// token (sdk.social_layer) instead of the bot token.
+native bool:DCC_CreateOrJoinLobbyEx(const secret[], const bearer_token[], const lobby_metadata_json[] = "", const member_metadata_json[] = "", idle_timeout_seconds = -1, const callback[] = "", const format[] = "", {Float, _}:...);
 native bool:DCC_FetchLobby(const lobby_id[], const callback[] = "", const format[] = "", {Float, _}:...);
 // Modify a lobby (Bot token). members_json REPLACES the member
 // list (members not listed are removed).
@@ -230,6 +237,7 @@ native bool:DCC_DeleteLobby(const lobby_id[], const callback[] = "", const forma
 // DCC_LOBBY_MEMBER_FLAG_CAN_LINK_LOBBY. Expect 401 with a bot
 // token; set the flag server-side with DCC_AddLobbyMember first.
 native bool:DCC_LinkLobbyChannel(const lobby_id[], const channel_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_LinkLobbyChannelEx(const lobby_id[], const bearer_token[], const channel_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
 // Add a member or update their fields (Bot token). flags -1 =
 // unchanged, otherwise DCC_LOBBY_MEMBER_FLAG_* bits.
 // additional_name "" = unchanged, "-" clears, else 1-80 chars.
@@ -240,10 +248,14 @@ native bool:DCC_RemoveLobbyMember(const lobby_id[], const user_id[], const callb
 // [Bearer] The calling user leaves the lobby. Expect 401 with a
 // bot token; use DCC_RemoveLobbyMember server-side instead.
 native bool:DCC_LeaveLobby(const lobby_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_LeaveLobbyEx(const lobby_id[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
 // Single-use one-hour invite to the lobby's linked channel; body
 // is {"code":"..."}. With a user_id this is the Bot-token variant
 // (on behalf of the application); user_id="" is [Bearer] @me.
 native bool:DCC_CreateLobbyInvite(const lobby_id[], const user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] user_id "" (@me, the token's user) is the
+// documented form.
+native bool:DCC_CreateLobbyInviteEx(const lobby_id[], const bearer_token[], const user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
 // Bulk add/update/remove up to 25 members (Bot token). Entries
 // with "remove_member":true are removed, the rest upserted. Body
 // is an array of the upserted member objects.
@@ -251,9 +263,11 @@ native bool:DCC_BulkUpdateLobbyMembers(const lobby_id[], const members_json[], c
 // [Bearer] Most recent lobby messages, limit 1-200. The calling
 // user must be a lobby member. Expect 401 with a bot token.
 native bool:DCC_FetchLobbyMessages(const lobby_id[], limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchLobbyMessagesEx(const lobby_id[], const bearer_token[], limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
 // [Bearer] Send a message to the lobby as the calling user.
 // flags -1 omits the field. Expect 401 with a bot token.
 native bool:DCC_SendLobbyMessage(const lobby_id[], const content[], const metadata_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_SendLobbyMessageEx(const lobby_id[], const content[], const bearer_token[], const metadata_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
 // Set moderation metadata on a lobby message (Bot token, 204).
 // metadata_json is a flat string object: max 5 keys, key max 1024
 // chars, value max 2000 chars.

@@ -26,15 +26,28 @@
 //    guild_id "" means the global scope. The existing pawn-object
 //    natives (DCC_CreateCommand, DCC_DeleteCommand,
 //    DCC_SendInteractionMessage/Embed/Modal) are unchanged.
-//  * Interactions are addressed by pawn DCC_Interaction id, valid
-//    only while the forward that delivered it (command callback,
-//    DCC_OnInteraction, DCC_OnAutocomplete) is running -- queue
-//    response/followup calls synchronously inside that forward.
-//    The interaction token never reaches Pawn and is never logged.
+//  * Interactions are addressed by pawn DCC_Interaction id. The
+//    id stays valid for 15 minutes after the delivering forward
+//    (command callback, DCC_OnInteraction, DCC_OnAutocomplete),
+//    matching the Discord token lifetime, so response/followup
+//    natives also work later from a timer or a REST callback
+//    (pass the id through the callback format, e.g. "d"). After
+//    15 minutes -- or if the registry cap (512 retained) evicted
+//    it under interaction spam -- the id is invalid and natives
+//    return false. The interaction token never reaches Pawn and
+//    is never logged.
 //  * Application commands are auto-deferred (callback type 5)
 //    before their Pawn callback runs, so initial-response natives
 //    refuse for them; answer with
 //    DCC_EditOriginalInteractionResponse / followups instead.
+//    Disable the auto-defer with server.cfg
+//    "discord_auto_defer_commands 0" or DCC_SetAutoDeferCommands
+//    to choose the initial response yourself (ephemeral reply,
+//    modal, ...). The script then owns Discord's 3-second
+//    initial-response deadline: answer inside the command
+//    callback or Discord shows "The application did not
+//    respond" and the token can only be used for followups.
+//    Default (config absent) is auto-defer on, as before.
 // =====================================================================
 
 // Interaction types (additive: DCC_INTERACTION_COMMAND = 2,
@@ -138,7 +151,9 @@ native bool:DCC_BulkEditGuildCommandPermissions(const guild_id[], const permissi
 // the automatic defer for application commands).
 native bool:DCC_CreateInteractionResponse(DCC_Interaction:interaction, response_type, const data_json[] = "", bool:with_response = false, const callback[] = "", const format[] = "", {Float, _}:...);
 // Type 5: "bot is thinking..." placeholder (component/modal
-// interactions; commands are already deferred). Complete it with
+// interactions; commands too when auto-defer is disabled, where
+// ephemeral=true gives an ephemeral placeholder the automatic
+// defer cannot). Complete it with
 // DCC_EditOriginalInteractionResponse.
 native bool:DCC_DeferInteractionResponse(DCC_Interaction:interaction, bool:ephemeral = false, const callback[] = "", const format[] = "", {Float, _}:...);
 // Type 6: acknowledge a component interaction, message unchanged.
@@ -168,9 +183,9 @@ native bool:DCC_DeleteOriginalInteractionResponse(DCC_Interaction:interaction, c
 // ---- followup messages ----
 // POST a followup message object JSON; "flags":64 makes it
 // ephemeral. wait=true returns the created message (with its id)
-// in the callback body, otherwise 204/empty. Queue inside the
-// delivering forward (the pawn id dies with it) even though the
-// token itself stays valid for 15 minutes.
+// in the callback body, otherwise 204/empty. Callable any time
+// within the interaction's 15-minute lifetime, including from
+// the REST callback of an earlier response.
 native bool:DCC_CreateInteractionFollowup(DCC_Interaction:interaction, const data_json[], bool:wait = false, const callback[] = "", const format[] = "", {Float, _}:...);
 // GET / PATCH / DELETE one followup message by snowflake.
 native bool:DCC_GetInteractionFollowup(DCC_Interaction:interaction, const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
@@ -187,6 +202,73 @@ native bool:DCC_GetInteractionId(DCC_Interaction:interaction, dest[], max_size =
 // False when nothing is focused. Every option (focused or not) is
 // also readable via DCC_GetInteractionOption.
 native bool:DCC_GetInteractionFocusedOption(DCC_Interaction:interaction, path[], value[], &DCC_CommandOptionType:type, path_size = sizeof path, value_size = sizeof value);
+// Invoking user's selected language (e.g. "id", "en-US") and the
+// guild's preferred locale ("" in DMs). True when the interaction
+// id is valid; either string may be "" if Discord sent none.
+native bool:DCC_GetInteractionLocale(DCC_Interaction:interaction, locale[], guild_locale[], locale_size = sizeof locale, guild_locale_size = sizeof guild_locale);
+// One object from the interaction's resolved data as JSON text
+// (read it with DCC_Json*). kind is "user", "member", "role",
+// "channel", "message" or "attachment"; id is the snowflake the
+// option referenced. Resolved members are partial (no "user"
+// field; pair with kind "user" on the same id). False when the
+// kind/id is absent or dest is too small (never truncated).
+native bool:DCC_GetInteractionResolved(DCC_Interaction:interaction, const kind[], const id[], dest[], max_size = sizeof dest);
+// Entitlements array as JSON text ("[]" when none).
+native bool:DCC_GetInteractionEntitlements(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// authorizing_integration_owners as JSON text: object mapping
+// integration type ("0" guild install, "1" user install) to the
+// owning guild/user snowflake ("{}" when absent).
+native bool:DCC_GetInteractionAuthorizingOwners(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+
+// ---- auto-defer toggle ----
+// Runtime override of server.cfg discord_auto_defer_commands;
+// returns the previous setting. With auto-defer off the command
+// callback must send the initial response within 3 seconds.
+native bool:DCC_SetAutoDeferCommands(bool:enabled);
+native bool:DCC_GetAutoDeferCommands();
+
+// ---- gateway: request guild members (opcode 8) ----
+// With user_ids_csv non-empty (comma-separated snowflakes, max
+// 100) exactly those members are requested and query/limit are
+// ignored; otherwise query ("" = everyone) + limit (0 = all
+// matching) select members. presences=true includes presence
+// objects in the answer (needs the GUILD_PRESENCES intent).
+// nonce (max 32 bytes) is echoed in DCC_OnGuildMembersChunk so
+// answers can be correlated. False on invalid arguments; true
+// only means queued -- a request while the gateway is not Ready
+// is dropped (logged), not replayed. Discord rate-limits this
+// opcode hard; throttling surfaces as DCC_OnRateLimited (8).
+native bool:DCC_RequestGuildMembers(const guild_id[], const query[] = "", limit = 0, bool:presences = false, const nonce[] = "", const user_ids_csv[] = "");
+
+// ---- gateway: presence (opcode 3) ----
+// Activity types for DCC_SetBotActivityEx.
+#define DCC_ACTIVITY_PLAYING (0)
+#define DCC_ACTIVITY_STREAMING (1)
+#define DCC_ACTIVITY_LISTENING (2)
+#define DCC_ACTIVITY_WATCHING (3)
+#define DCC_ACTIVITY_CUSTOM (4)
+#define DCC_ACTIVITY_COMPETING (5)
+// Full bot activity. Streaming (1) takes an http(s) url; custom
+// (4) shows state as the status text (name may be ""); empty
+// name+state clears the activity. start_ts/end_ts are unix
+// seconds (0 = unset; e.g. an elapsed/remaining timer).
+// status is a DCC_BotPresenceStatus value or -1 to keep the
+// current status; activity+status change in one update. False
+// on invalid input (type outside 0..5, missing name/state, url
+// on a non-streaming type, bad emoji_id, end before start,
+// overlong fields); the previous presence is kept. Stored and
+// replayed after READY/RESUMED like DCC_SetBotActivity.
+native bool:DCC_SetBotActivityEx(type, const name[], const state[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, status = -1);
+
+// Gateway server.cfg (read at load; no native):
+//   discord_shard_id / discord_shard_count
+//     Identify shard [id, count]. One process serves one shard;
+//     a sharded bot runs one server process per shard id, all
+//     with the same count. Default [0, 1] = unsharded. Invalid
+//     combinations log an error and fall back to [0, 1].
+//   discord_gateway_compress
+//     NOT implemented (no zlib in this build): setting it logs
+//     a warning and the connection stays uncompressed.
 
 // ---- Components V2 builders ----
 // Each writes one component object as JSON text into dest (false
@@ -225,3 +307,21 @@ forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user, const com
 // permissions_json is the new overwrite array:
 //   [{"id":"<snowflake>","type":1,"permission":true}, ...]
 forward DCC_OnApplicationCommandPermissionsUpdate(const command_id[], const guild_id[], const permissions_json[]);
+// Gateway session established (fresh identify; also after a
+// non-resumable reconnect). application_id is "" only if Discord
+// omitted it. Fires once per READY dispatch, after the internal
+// cache handlers have been queued.
+forward DCC_OnReady(const session_id[], const resume_gateway_url[], const application_id[]);
+// Gateway session resumed after a reconnect; no state was lost.
+forward DCC_OnResumed();
+// Discord throttled one of our gateway send opcodes (e.g. 8 =
+// Request Guild Members, 3 = presence, 4 = voice state). Wait
+// retry_after seconds before sending that opcode again.
+// guild_id is set only for opcode 8, "" otherwise.
+forward DCC_OnRateLimited(opcode, Float:retry_after, const guild_id[]);
+// One chunk of a guild-members answer (opcode 8, including the
+// plugin's internal full sync, whose nonce is ""). member_count
+// members were in this chunk and are in the member cache;
+// chunk_index is 0-based, the answer is complete when
+// chunk_index + 1 == chunk_count.
+forward DCC_OnGuildMembersChunk(const guild_id[], chunk_index, chunk_count, const nonce[], member_count);

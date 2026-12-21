@@ -73,6 +73,15 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetMessageAttachmentCount);
 	AMX_DECLARE_NATIVE(DCC_GetMessageEmbedCount);
 	AMX_DECLARE_NATIVE(DCC_HasMessagePoll);
+
+	// Wave C2: full create/edit (options_json + multi-attachment
+	// multipart), full guild message search, widget PNG fetch.
+	// Search/widget sit in this domain because natives_guild.cpp
+	// was outside the wave's edit scope; see natives_message.cpp.
+	AMX_DECLARE_NATIVE(DCC_SendMessageFull);
+	AMX_DECLARE_NATIVE(DCC_EditMessageFull);
+	AMX_DECLARE_NATIVE(DCC_SearchGuildMessagesEx);
+	AMX_DECLARE_NATIVE(DCC_FetchGuildWidgetPng);
 }
 
 // Null-terminated {name, function} table for the natives above,

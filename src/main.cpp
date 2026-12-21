@@ -8,6 +8,7 @@
 #include "natives_webhook.hpp"
 #include "natives_interaction.hpp"
 #include "natives_automod.hpp"
+#include "natives_application.hpp"
 #include "Callback.hpp"
 #include "PawnDispatcher.hpp"
 #include "Network.hpp"
@@ -764,6 +765,8 @@ PLUGIN_EXPORT int PLUGIN_CALL AmxLoad(AMX *amx)
 		result = amx_Register(amx, interaction_native_list, -1);
 	if (result == AMX_ERR_NONE)
 		result = amx_Register(amx, automod_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, application_native_list, -1);
 	return result;
 }
 

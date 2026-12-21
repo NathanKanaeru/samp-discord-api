@@ -113,6 +113,23 @@ public OnGameModeInit()
 	//     "user-oauth-token", "{\"nick\":\"Farhan\"}", "invite",
 	//     "OnMemberFetched", "i", 0);
 
+	// CDN URLs are built locally, no request. format "" = auto
+	// (an "a_" hash is animated and yields .gif), size must be a
+	// power of two between 16 and 4096 (0 = default size). An
+	// empty avatar hash yields the default avatar URL.
+	new url[192];
+	if (DCC_GetUserAvatarCdnUrl(EXAMPLE_USER_ID,
+			"a_0123456789abcdef0123456789abcdef", "", "", 256, url))
+		printf("[cdn] avatar: %s", url);
+	if (DCC_GetDefaultAvatarCdnUrl(EXAMPLE_USER_ID, "", url))
+		printf("[cdn] default avatar: %s", url);
+	if (DCC_GetMemberAvatarCdnUrl(EXAMPLE_GUILD_ID, EXAMPLE_USER_ID,
+			"0123456789abcdef0123456789abcdef", "webp", 128, url))
+		printf("[cdn] member avatar: %s", url);
+	if (DCC_GetRoleIconCdnUrl(EXAMPLE_ROLE_ID,
+			"0123456789abcdef0123456789abcdef", "", 64, url))
+		printf("[cdn] role icon: %s", url);
+
 	// Voice state of the bot / of one member.
 	DCC_GetGuildVoiceState(EXAMPLE_GUILD_ID, "", "OnVoiceState");
 	// DCC_ModifyGuildVoiceState(EXAMPLE_GUILD_ID, "",
@@ -156,6 +173,24 @@ public OnMemberFetched(status, const body[], tag)
 		DCC_GetUserAvatar(user, avatar);
 		printf("[member] cached global_name=%s avatar=%s",
 			global_name, avatar);
+		// Cached CDN URL (falls back to the default avatar) and
+		// per-guild member fields.
+		new url[192], joined_at[64];
+		new DCC_Guild:guild = DCC_FindGuildById(EXAMPLE_GUILD_ID);
+		if (DCC_GetCachedUserAvatarUrl(user, "", 128, url))
+			printf("[member] avatar url=%s", url);
+		if (guild != DCC_INVALID_GUILD
+			&& DCC_GetGuildMemberJoinedAt(guild, user, joined_at))
+		{
+			new flags_lo, flags_hi;
+			DCC_GetGuildMemberFlags(guild, user, flags_lo, flags_hi);
+			if (!DCC_GetCachedMemberAvatarUrl(guild, user, "", 128,
+					url))
+				url = "(none)";
+			printf("[member] joined_at=%s flags=%d guest=%d "
+				"member_avatar=%s", joined_at, flags_lo,
+				!!(flags_lo & DCC_MEMBER_FLAG_IS_GUEST), url);
+		}
 	}
 	return 1;
 }
