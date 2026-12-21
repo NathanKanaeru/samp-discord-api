@@ -40,6 +40,7 @@ namespace
 	const int kMaxOptionDepth = 8;
 }
 
+const std::size_t CommandInteraction::kMaxDataJsonBytes;
 const std::chrono::minutes CommandInteractionManager::kRetention(15);
 
 bool CommandInteraction::IsExpired(

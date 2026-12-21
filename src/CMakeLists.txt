@@ -178,7 +178,10 @@ if(UNIX)
 	# Windows); statically linked OpenSSL/fmt symbols stay local, which
 	# shrinks the dynamic symbol table and avoids symbol interposition.
 	target_link_options(discord-connector PRIVATE
-		"LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+		"LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map"
+		# Fail the link on undefined symbols instead of shipping a
+		# .so the server cannot load (odr-used static constants).
+		"LINKER:--no-undefined")
 	set_property(TARGET discord-connector APPEND PROPERTY
 		LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 endif()

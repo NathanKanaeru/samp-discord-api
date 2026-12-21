@@ -2743,7 +2743,7 @@ native bool:DCC_RequestGuildMembers(const guild_id[], const query[] = "", limit 
 // on a non-streaming type, bad emoji_id, end before start,
 // overlong fields); the previous presence is kept. Stored and
 // replayed after READY/RESUMED like DCC_SetBotActivity.
-native bool:DCC_SetBotActivityEx(type, const name[], const state[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, status = -1);
+native bool:DCC_SetBotActivityEx(type, const name[], const state_text[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, status = -1);
 // Gateway session established (fresh identify; also after a
 // non-resumable reconnect). application_id is "" only if Discord
 // omitted it. Fires once per READY dispatch, after the internal
@@ -2984,7 +2984,7 @@ native bool:DCC_SetBotPresenceJson(const presence_json[]);
 // asset keys). start_ts/end_ts are unix seconds. Empty
 // name+state with everything else empty clears the
 // activity. status is a DCC_BotPresenceStatus or -1 = keep.
-native bool:DCC_SetBotActivityFull(type, const name[], const state[] = "", const details[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, const large_image[] = "", const large_text[] = "", const small_image[] = "", const small_text[] = "", const party_id[] = "", party_current = -1, party_max = -1, const secret_join[] = "", const secret_spectate[] = "", const secret_match[] = "", const button1_label[] = "", const button1_url[] = "", const button2_label[] = "", const button2_url[] = "", flags = 0, bool:instance = false, const application_id[] = "", status = -1);
+native bool:DCC_SetBotActivityFull(type, const name[], const state_text[] = "", const details[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, const large_image[] = "", const large_text[] = "", const small_image[] = "", const small_text[] = "", const party_id[] = "", party_current = -1, party_max = -1, const secret_join[] = "", const secret_spectate[] = "", const secret_match[] = "", const button1_label[] = "", const button1_url[] = "", const button2_label[] = "", const button2_url[] = "", flags = 0, bool:instance = false, const application_id[] = "", status = -1);
 // Last known member presence, from GUILD_MEMBERS_CHUNK
 // presences (ask for them with DCC_RequestGuildMembers
 // presences=true; needs the GUILD_PRESENCES intent) and

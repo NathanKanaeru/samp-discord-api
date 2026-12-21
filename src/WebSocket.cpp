@@ -24,6 +24,11 @@
 
 extern logprintf_t logprintf;
 
+// Out-of-line definitions: these constants are odr-used (passed by
+// reference to the logger), so without definitions the .so fails to
+// load with "undefined symbol" even though it links.
+const std::size_t WebSocket::MAX_QUEUED_WRITES;
+const std::size_t WebSocket::MAX_READ_MESSAGE_BYTES;
 const double WebSocket::TOKEN_BUCKET_CAPACITY = 120.0;
 const double WebSocket::TOKEN_BUCKET_REFILL_PER_SEC = 2.0;
 
