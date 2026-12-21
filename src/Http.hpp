@@ -50,6 +50,15 @@ public:
 	{
 		std::string audit_reason;
 		std::vector<std::pair<std::string, std::string>> headers;
+		// Webhook-token routes (/webhooks/{id}/{token}/...) must not
+		// carry the bot Authorization header: Discord rejects bot
+		// auth there, and the token in the path is the credential.
+		// Additive, default false = bot auth as before. (Explicit
+		// constructor instead of a default member initializer:
+		// C++14 rejects an NSDMI here because RequestOptions()
+		// is used as a default argument inside class Http.)
+		bool skip_auth;
+		RequestOptions() : skip_auth(false) { }
 	};
 
 	// One multipart/form-data part. name is used as-is (callers pick e.g.

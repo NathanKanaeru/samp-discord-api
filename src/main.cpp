@@ -4,6 +4,10 @@
 #include "natives_guild.hpp"
 #include "natives_channel.hpp"
 #include "natives_member.hpp"
+#include "natives_emoji.hpp"
+#include "natives_webhook.hpp"
+#include "natives_interaction.hpp"
+#include "natives_automod.hpp"
 #include "Callback.hpp"
 #include "PawnDispatcher.hpp"
 #include "Network.hpp"
@@ -191,6 +195,8 @@ namespace
 			logprintf(" >> discord-connector: raw gateway events enabled "
 				"(DCC_OnRawGatewayEvent)");
 		}
+		EmojiManager::Get()->Initialize(); // before Guild: emoji cache current inside guild forwards
+		InitializeAutomodHandlers();
 		GuildManager::Get()->Initialize();
 		UserManager::Get()->Initialize();
 		ChannelManager::Get()->Initialize();
@@ -750,6 +756,14 @@ PLUGIN_EXPORT int PLUGIN_CALL AmxLoad(AMX *amx)
 		result = amx_Register(amx, channel_native_list, -1);
 	if (result == AMX_ERR_NONE)
 		result = amx_Register(amx, member_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, emoji_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, webhook_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, interaction_native_list, -1);
+	if (result == AMX_ERR_NONE)
+		result = amx_Register(amx, automod_native_list, -1);
 	return result;
 }
 

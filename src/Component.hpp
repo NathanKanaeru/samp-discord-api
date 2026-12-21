@@ -20,7 +20,19 @@ enum class ComponentType
 	ROLE_SELECT        = 6,
 	MENTIONABLE_SELECT = 7,
 	CHANNEL_SELECT     = 8,
-	// Components V2 - used inside modals to wrap selects / file uploads
+	// Components V2 (message layout; additive, existing values kept).
+	// These have no pawn-id Component objects: they are built as JSON
+	// through the ComponentV2 builders below / DCC_Build* natives and
+	// sent inside a components array with the IS_COMPONENTS_V2 flag
+	// (1<<15) on the message / interaction response data.
+	SECTION            = 9,
+	TEXT_DISPLAY       = 10,
+	THUMBNAIL          = 11,
+	MEDIA_GALLERY      = 12,
+	FILE               = 13,
+	SEPARATOR          = 14,
+	CONTAINER          = 17,
+	// Used inside modals to wrap selects / file uploads
 	LABEL              = 18,
 	FILE_UPLOAD        = 19
 };
@@ -218,3 +230,45 @@ private:
 	ComponentId_t m_NextComponentID = 1;
 	ActionRowId_t m_NextActionRowID = 1;
 };
+
+// Components V2 JSON builders (phase 2). Each validates its inputs
+// against the documented Discord limits and, on success, fills `out`
+// with the component object; on failure returns false and sets
+// `error` to a human-readable reason (no logging here, the caller
+// logs). Nested components are passed as already-built JSON (from
+// these builders or hand-written), so composition is string/JSON
+// based rather than pawn-id based. Discord still validates the
+// whole tree on send; these checks only catch the common mistakes
+// locally (wrong type ids, oversize text, too many children).
+namespace ComponentV2
+{
+	// {"type":10,"content":...} -- content 1..4000 chars.
+	bool BuildTextDisplay(std::string const &content,
+		nlohmann::json &out, std::string &error);
+	// {"type":14,"divider":bool,"spacing":1|2}
+	bool BuildSeparator(bool divider, int spacing,
+		nlohmann::json &out, std::string &error);
+	// {"type":11,"media":{"url":...}} -- accessory of a section.
+	bool BuildThumbnail(std::string const &url,
+		std::string const &description, bool spoiler,
+		nlohmann::json &out, std::string &error);
+	// {"type":12,"items":[...]} -- items_json is a JSON array of
+	// 1..10 {"media":{"url":...},"description"?,"spoiler"?}.
+	bool BuildMediaGallery(std::string const &items_json,
+		nlohmann::json &out, std::string &error);
+	// {"type":13,"file":{"url":"attachment://..."}} -- the file
+	// itself must be uploaded with the message (multipart); this
+	// only builds the component referencing it.
+	bool BuildFile(std::string const &url, bool spoiler,
+		nlohmann::json &out, std::string &error);
+	// {"type":9,"components":[1..3 text displays],
+	//  "accessory":{thumbnail or button}}
+	bool BuildSection(std::string const &components_json,
+		std::string const &accessory_json,
+		nlohmann::json &out, std::string &error);
+	// {"type":17,"components":[...]} -- accent_color -1 = none,
+	// otherwise 0x000000..0xFFFFFF.
+	bool BuildContainer(std::string const &components_json,
+		int accent_color, bool spoiler,
+		nlohmann::json &out, std::string &error);
+}

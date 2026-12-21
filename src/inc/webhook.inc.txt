@@ -1,0 +1,151 @@
+// =====================================================================
+// Webhook + invite domain (phase 2): typed webhook CRUD/execute/
+// message natives and invite get/delete/target-users natives.
+// Fragment for discord-connector.inc.in -- the coordinator pastes
+// this into the include; it is not a standalone include.
+// Channel invite create/list (DCC_CreateChannelInvite /
+// DCC_GetChannelInvites) and guild invite list
+// (DCC_FetchGuildInvites) already exist in their domains.
+//
+// Conventions for the REST natives below:
+//  * Objects are addressed by snowflake id string, not pawn id.
+//  * The callback runs on the main thread as
+//        public MyCallback(status, const body[], <format arguments...>)
+//    status is the HTTP status (0 = request never sent / network
+//    failure / local file error), body is the raw response
+//    truncated to 64 KiB (JSON, except DCC_GetInviteTargetUsers
+//    whose body is CSV text). Read JSON fields with the DCC_Json*
+//    helpers. An empty callback name is fire-and-forget: failures
+//    are only logged.
+//  * The native returns false on invalid arguments (nothing is
+//    sent, no callback). Once it returns true, a given callback is
+//    called exactly once, including on HTTP/local failure --
+//    unless the script unloads first or the dispatcher queue is
+//    full/stopped.
+//  * `format` follows the usual callback specifiers (d, i, f, b, s,
+//    a+size); "r" (reference) is not supported.
+//  * audit_reason is sent as X-Audit-Log-Reason ("" for none, max
+//    512 chars).
+//  * SECURITY: a webhook token is a credential -- anyone holding
+//    webhook_id + token can post as the webhook. Keep tokens out
+//    of public gamemode source and logs; the plugin never logs
+//    them. Webhook objects returned by create/list/get include
+//    the token in the callback body. Invite codes are likewise
+//    join credentials. Token routes are sent without the bot
+//    Authorization header, as Discord requires.
+// =====================================================================
+
+// Message flag for Components V2 layouts (DCC_ExecuteWebhook /
+// DCC_ExecuteWebhookWithFile / DCC_EditWebhookMessage flags).
+// SUPPRESS_EMBEDS (4) and SUPPRESS_NOTIFICATIONS (4096) are
+// defined with the message domain.
+#define DCC_MESSAGE_FLAG_IS_COMPONENTS_V2 (32768)
+
+// DCC_GetInviteTargetUsersJobStatus status values.
+#define DCC_INVITE_TARGET_JOB_UNSPECIFIED (0)
+#define DCC_INVITE_TARGET_JOB_PROCESSING  (1)
+#define DCC_INVITE_TARGET_JOB_COMPLETED   (2)
+#define DCC_INVITE_TARGET_JOB_FAILED      (3)
+
+// ---- webhook CRUD (bot auth) ----
+// POST /channels/{id}/webhooks; body is the webhook object
+// (including token). name 1-80 chars, must not contain "clyde" or
+// "discord". avatar_data is a data:image/png|jpeg|gif;base64,...
+// URI, "" for the default avatar.
+native bool:DCC_CreateChannelWebhook(const channel_id[], const name[], const avatar_data[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /channels/{id}/webhooks (JSON array).
+native bool:DCC_GetChannelWebhooks(const channel_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /guilds/{id}/webhooks (JSON array).
+native bool:DCC_GetGuildWebhooks(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /webhooks/{id} with bot auth.
+native bool:DCC_GetWebhook(const webhook_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /webhooks/{id} with bot auth. "" = unchanged;
+// avatar_data "-" clears the avatar; channel_id moves the
+// webhook. At least one field is required.
+native bool:DCC_ModifyWebhook(const webhook_id[], const name[] = "", const avatar_data[] = "", const channel_id[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /webhooks/{id} with bot auth (204 on success).
+native bool:DCC_DeleteWebhook(const webhook_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- webhook CRUD (token auth, no bot Authorization) ----
+// GET /webhooks/{id}/{token}.
+native bool:DCC_GetWebhookWithToken(const webhook_id[], const token[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /webhooks/{id}/{token}. "" = unchanged; avatar_data "-"
+// clears the avatar. Channel move/audit reason need
+// DCC_ModifyWebhook.
+native bool:DCC_ModifyWebhookWithToken(const webhook_id[], const token[], const name[] = "", const avatar_data[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /webhooks/{id}/{token} (204 on success).
+native bool:DCC_DeleteWebhookWithToken(const webhook_id[], const token[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- execute (token auth) ----
+// POST /webhooks/{id}/{token}. At least one of content /
+// embeds_json / components_json is required. embeds_json is a
+// JSON array of up to 10 embed objects, components_json a JSON
+// array of up to 40 component objects (sent with
+// ?with_components=true; non-application webhooks may only send
+// non-interactive components such as link buttons unless the
+// IS_COMPONENTS_V2 flag layout rules apply). username/avatar_url
+// override the webhook identity for this message. thread_id
+// posts into an existing thread; thread_name + applied_tags
+// (comma-separated forum tag ids, max 5) create a forum/media
+// post -- never both. wait=true returns the created message
+// object in the callback body, otherwise 204/empty. flags:
+// DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS / _SUPPRESS_NOTIFICATIONS /
+// _IS_COMPONENTS_V2 (V2 requires components and forbids
+// content/embeds). allowed_mentions_json follows the message
+// domain shape.
+native bool:DCC_ExecuteWebhook(const webhook_id[], const token[], const content[] = "", const embeds_json[] = "", const components_json[] = "", const username[] = "", const avatar_url[] = "", bool:tts = false, const thread_id[] = "", bool:wait = false, const allowed_mentions_json[] = "", flags = 0, const thread_name[] = "", const applied_tags[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Multipart form of DCC_ExecuteWebhook with one file attachment
+// (server-side file_path, 25 MiB cap; filename/content_type
+// default from the path). Content may be empty.
+native bool:DCC_ExecuteWebhookWithFile(const webhook_id[], const token[], const content[], const file_path[], const filename[] = "", const content_type[] = "", const username[] = "", const avatar_url[] = "", bool:tts = false, const thread_id[] = "", bool:wait = false, const embeds_json[] = "", const components_json[] = "", const allowed_mentions_json[] = "", flags = 0, const thread_name[] = "", const applied_tags[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /webhooks/{id}/{token}/slack with a Slack incoming-webhook
+// JSON payload ({"text":"...","attachments":[...]} etc.).
+native bool:DCC_ExecuteSlackWebhook(const webhook_id[], const token[], const body_json[], bool:wait = false, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /webhooks/{id}/{token}/github with a GitHub webhook event
+// JSON payload. Note: real GitHub deliveries also carry an
+// X-GitHub-Event header, which this native does not send; event
+// types that need it may be rejected/ignored by Discord.
+native bool:DCC_ExecuteGitHubWebhook(const webhook_id[], const token[], const body_json[], bool:wait = false, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- webhook messages (token auth) ----
+// GET /webhooks/{id}/{token}/messages/{message_id}; only messages
+// sent by this webhook. thread_id for thread/forum posts.
+native bool:DCC_GetWebhookMessage(const webhook_id[], const token[], const message_id[], const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH the same route. "" = unchanged (embeds/components "[]"
+// clears them); clear_content sends content "" explicitly.
+// flags -1 = unchanged, otherwise SUPPRESS_EMBEDS /
+// IS_COMPONENTS_V2 only. At least one change is required.
+native bool:DCC_EditWebhookMessage(const webhook_id[], const token[], const message_id[], const content[] = "", bool:clear_content = false, const embeds_json[] = "", const components_json[] = "", const allowed_mentions_json[] = "", flags = -1, const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE the same route (204 on success).
+native bool:DCC_DeleteWebhookMessage(const webhook_id[], const token[], const message_id[], const thread_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- invite (bot auth) ----
+// GET /invites/{code}. with_counts adds approximate member
+// counts; scheduled_event_id embeds that guild scheduled event.
+// with_expiration is sent when requested (current Discord docs
+// no longer list it; expires_at is always in the object).
+native bool:DCC_GetInvite(const code[], bool:with_counts = false, bool:with_expiration = false, const scheduled_event_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /invites/{code}; body is the deleted invite object.
+native bool:DCC_DeleteInvite(const code[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /invites/{code}/target-users. The callback body is CSV
+// text ("user_id" header, one id per line), NOT JSON. Requires
+// the bot to be the inviter or hold MANAGE_GUILD/VIEW_AUDIT_LOG.
+native bool:DCC_GetInviteTargetUsers(const code[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /invites/{code}/target-users: REPLACES the whole target
+// list from comma-separated user_ids ("" clears it, max 10000),
+// uploaded as the target_users_file CSV and processed
+// asynchronously -- poll DCC_GetInviteTargetUsersJobStatus.
+native bool:DCC_UpdateInviteTargetUsers(const code[], const user_ids[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT /invites/{code}/target-users/{user_id} (204, in place).
+native bool:DCC_AddInviteTargetUser(const code[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE /invites/{code}/target-users/{user_id} (204, in place).
+native bool:DCC_RemoveInviteTargetUser(const code[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /invites/{code}/target-users/bulk-add with
+// comma-separated user_ids, 1-1000 ids (204, in place).
+native bool:DCC_BulkAddInviteTargetUsers(const code[], const user_ids[], const callback[] = "", const format[] = "", {Float, _}:...);
+// POST /invites/{code}/target-users/bulk-delete, same shape.
+native bool:DCC_BulkDeleteInviteTargetUsers(const code[], const user_ids[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET /invites/{code}/target-users/job-status; body is
+// {status,total_users,processed_users,error_message?} with the
+// DCC_INVITE_TARGET_JOB_* status values.
+native bool:DCC_GetInviteTargetUsersJobStatus(const code[], const callback[] = "", const format[] = "", {Float, _}:...);

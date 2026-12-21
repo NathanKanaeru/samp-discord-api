@@ -1,0 +1,307 @@
+// =====================================================================
+// Automod / scheduled-event / application domain (phase 2): typed
+// auto-moderation, guild scheduled event, application, SKU /
+// entitlement / subscription and lobby natives and forwards.
+// Fragment for discord-connector.inc.in -- the coordinator pastes
+// this into the include; it is not a standalone include (it relies
+// on DCC_ID_SIZE from the main include).
+//
+// Conventions for the REST natives below (same as the message
+// domain):
+//  * Objects are addressed by snowflake id string, not pawn id.
+//  * The callback runs on the main thread as
+//        public MyCallback(status, const body[], <format arguments...>)
+//    exactly like DCC_SendRestRequest: status is the HTTP status
+//    (0 = request never sent / network failure / application id
+//    not known yet), body is the raw JSON response truncated to
+//    64 KiB (consider `#pragma dynamic` for large bodies). Read
+//    fields with the DCC_Json* helpers. An empty callback name is
+//    fire-and-forget: failures are only logged.
+//  * The native returns false on invalid arguments (nothing is
+//    sent, no callback). Once it returns true, a given callback is
+//    called exactly once, including on HTTP/local failure --
+//    unless the script unloads first or the dispatcher queue is
+//    full.
+//  * `format` follows the usual callback specifiers (d, i, f, b, s,
+//    a+size); "r" (reference) is not supported.
+//  * audit_reason is sent as X-Audit-Log-Reason ("" for none, max
+//    512 chars).
+//  * Modify natives: "" / -1 leaves a field unchanged; "-" (or the
+//    JSON literal "null" for JSON fields) clears a nullable field.
+//    At least one field must be given.
+//  * application_id parameters accept "" for this bot's
+//    application (known after READY; before that the callback
+//    fires once with status 0).
+//  * LOBBY AUTH: natives marked [Bearer] are documented by Discord
+//    as user-OAuth2 (sdk.social_layer) endpoints. This plugin only
+//    has a bot token, so they are expected to answer 401; they are
+//    declared typed anyway so the surface is complete and the
+//    failure is visible in the callback status. Unmarked lobby
+//    natives are server-side Bot-token endpoints.
+// =====================================================================
+
+// ---- auto-moderation constants ----
+// event_type
+#define DCC_AUTOMOD_EVENT_MESSAGE_SEND (1)
+#define DCC_AUTOMOD_EVENT_MEMBER_UPDATE (2)
+// trigger_type (2 was a deprecated ML spam trigger)
+#define DCC_AUTOMOD_TRIGGER_KEYWORD (1)
+#define DCC_AUTOMOD_TRIGGER_SPAM (3)
+#define DCC_AUTOMOD_TRIGGER_KEYWORD_PRESET (4)
+#define DCC_AUTOMOD_TRIGGER_MENTION_SPAM (5)
+#define DCC_AUTOMOD_TRIGGER_MEMBER_PROFILE (6)
+// trigger_metadata.presets entries
+#define DCC_AUTOMOD_PRESET_PROFANITY (1)
+#define DCC_AUTOMOD_PRESET_SEXUAL_CONTENT (2)
+#define DCC_AUTOMOD_PRESET_SLURS (3)
+// actions[].type
+#define DCC_AUTOMOD_ACTION_BLOCK_MESSAGE (1)
+#define DCC_AUTOMOD_ACTION_SEND_ALERT_MESSAGE (2)
+#define DCC_AUTOMOD_ACTION_TIMEOUT (3)
+#define DCC_AUTOMOD_ACTION_BLOCK_MEMBER_INTERACTION (4)
+
+// ---- scheduled event constants ----
+// entity_type
+#define DCC_SCHEDULED_EVENT_ENTITY_STAGE_INSTANCE (1)
+#define DCC_SCHEDULED_EVENT_ENTITY_VOICE (2)
+#define DCC_SCHEDULED_EVENT_ENTITY_EXTERNAL (3)
+// status
+#define DCC_SCHEDULED_EVENT_STATUS_SCHEDULED (1)
+#define DCC_SCHEDULED_EVENT_STATUS_ACTIVE (2)
+#define DCC_SCHEDULED_EVENT_STATUS_COMPLETED (3)
+#define DCC_SCHEDULED_EVENT_STATUS_CANCELED (4)
+// privacy_level (only value Discord defines)
+#define DCC_SCHEDULED_EVENT_PRIVACY_GUILD_ONLY (2)
+
+// ---- monetization constants ----
+// DCC_CreateTestEntitlement owner_type
+#define DCC_ENTITLEMENT_OWNER_GUILD (1)
+#define DCC_ENTITLEMENT_OWNER_USER (2)
+// entitlement type (forwards / response bodies)
+#define DCC_ENTITLEMENT_TYPE_PURCHASE (1)
+#define DCC_ENTITLEMENT_TYPE_PREMIUM_SUBSCRIPTION (2)
+#define DCC_ENTITLEMENT_TYPE_DEVELOPER_GIFT (3)
+#define DCC_ENTITLEMENT_TYPE_TEST_MODE_PURCHASE (4)
+#define DCC_ENTITLEMENT_TYPE_FREE_PURCHASE (5)
+#define DCC_ENTITLEMENT_TYPE_USER_GIFT (6)
+#define DCC_ENTITLEMENT_TYPE_PREMIUM_PURCHASE (7)
+#define DCC_ENTITLEMENT_TYPE_APPLICATION_SUBSCRIPTION (8)
+// subscription status (forwards / response bodies)
+#define DCC_SUBSCRIPTION_STATUS_ACTIVE (0)
+#define DCC_SUBSCRIPTION_STATUS_ENDING (1)
+#define DCC_SUBSCRIPTION_STATUS_INACTIVE (2)
+// SKU type (response bodies)
+#define DCC_SKU_TYPE_DURABLE (2)
+#define DCC_SKU_TYPE_CONSUMABLE (3)
+#define DCC_SKU_TYPE_SUBSCRIPTION (5)
+#define DCC_SKU_TYPE_SUBSCRIPTION_GROUP (6)
+
+// ---- lobby constants ----
+// lobby member flags
+#define DCC_LOBBY_MEMBER_FLAG_CAN_LINK_LOBBY (1)
+
+// ---- auto-moderation rules ----
+// All rule endpoints need MANAGE_GUILD (plus MODERATE_MEMBERS for
+// a TIMEOUT action). Bodies are rule objects (list = JSON array).
+native bool:DCC_FetchAutoModRules(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchAutoModRule(const guild_id[], const rule_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Create a rule. name max 100 chars. MEMBER_PROFILE rules need
+// event_type MEMBER_UPDATE, all other triggers MESSAGE_SEND.
+// trigger_metadata_json per trigger_type ("" only for SPAM):
+//   KEYWORD / MEMBER_PROFILE:
+//     {"keyword_filter":["cat*","*dog*"],"regex_patterns":["..."],
+//      "allow_list":["cathedral"]}
+//     keyword_filter max 1000 entries of max 60 chars (* wildcards),
+//     regex_patterns max 10 of max 260, allow_list max 100; at
+//     least one of keyword_filter/regex_patterns non-empty.
+//   KEYWORD_PRESET: {"presets":[1,3],"allow_list":[...]}
+//     allow_list max 1000 here.
+//   MENTION_SPAM: {"mention_total_limit":5,
+//     "mention_raid_protection_enabled":true} (limit 1-50)
+//   SPAM: "" or "{}"
+// actions_json is an array of 1-4 actions, each type at most once:
+//   {"type":1,"metadata":{"custom_message":"max 150 chars"}}
+//   {"type":2,"metadata":{"channel_id":"123..."}}  (alert channel)
+//   {"type":3,"metadata":{"duration_seconds":600}} (1-2419200;
+//     KEYWORD/MENTION_SPAM only)
+//   {"type":4}  (MEMBER_PROFILE only; BLOCK_MESSAGE is not valid
+//     for MEMBER_PROFILE)
+// exempt_roles / exempt_channels are comma-separated snowflakes
+// (max 20 / 50). enabled defaults to false, like Discord.
+native bool:DCC_CreateAutoModRule(const guild_id[], const name[], event_type, trigger_type, const trigger_metadata_json[], const actions_json[], bool:enabled = false, const exempt_roles[] = "", const exempt_channels[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Modify a rule. The trigger type cannot be changed (delete +
+// recreate). trigger_metadata_json, when given, replaces the whole
+// metadata object -- send the complete object for the rule's
+// trigger. exempt_* "-" clears the list. enabled -1 = unchanged,
+// 0/1 = set.
+native bool:DCC_ModifyAutoModRule(const guild_id[], const rule_id[], const name[] = "", event_type = -1, const trigger_metadata_json[] = "", const actions_json[] = "", enabled = -1, const exempt_roles[] = "", const exempt_channels[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteAutoModRule(const guild_id[], const rule_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- guild scheduled events ----
+// Bodies are scheduled event objects (list/users = JSON arrays).
+// Creating needs CREATE_EVENTS, modifying/deleting MANAGE_EVENTS.
+native bool:DCC_FetchGuildScheduledEvents(const guild_id[], bool:with_user_count = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// Create an event. name 1-100 chars, description max 1000 (""
+// omits it), times are ISO8601 ("2026-12-25T20:00:00Z").
+// STAGE_INSTANCE/VOICE need channel_id and no entity_metadata;
+// EXTERNAL needs channel_id="", an end time and
+// entity_metadata_json {"location":"..."} (1-100 chars).
+// privacy_level must be DCC_SCHEDULED_EVENT_PRIVACY_GUILD_ONLY.
+// image is a data:image/png|jpeg|gif|webp;base64,... URI or "".
+// recurrence_rule_json example ("" for none):
+//   {"start":"2026-12-25T20:00:00Z","frequency":2,"interval":1,
+//    "by_weekday":[4]}
+native bool:DCC_CreateGuildScheduledEvent(const guild_id[], const channel_id[], const name[], const description[], const scheduled_start_time[], const scheduled_end_time[], privacy_level, entity_type, const entity_metadata_json[] = "", const image[] = "", const recurrence_rule_json[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchGuildScheduledEvent(const guild_id[], const event_id[], bool:with_user_count = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// Modify an event. "-" clears channel_id (to null), description,
+// scheduled_end_time and image; entity_metadata_json /
+// recurrence_rule_json "null" clears them. status transitions:
+// SCHEDULED->ACTIVE->COMPLETED and SCHEDULED->CANCELED (Discord
+// enforces). Switching to entity_type EXTERNAL requires
+// channel_id="-", an end time and a location in the same call.
+native bool:DCC_ModifyGuildScheduledEvent(const guild_id[], const event_id[], const channel_id[] = "", const name[] = "", const description[] = "", const scheduled_start_time[] = "", const scheduled_end_time[] = "", privacy_level = -1, entity_type = -1, const entity_metadata_json[] = "", status = -1, const image[] = "", const recurrence_rule_json[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteGuildScheduledEvent(const guild_id[], const event_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Users subscribed to an event: [{guild_scheduled_event_id, user,
+// member?}]. limit 1-100; before/after_user_id paginate by user id.
+native bool:DCC_FetchGuildScheduledEventUsers(const guild_id[], const event_id[], limit = 100, bool:with_member = false, const before_user_id[] = "", const after_user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- application ----
+// GET /applications/@me; body is the application object.
+native bool:DCC_FetchCurrentApplication(const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH /applications/@me. description max 400 chars ("-" clears
+// to ""); icon/cover_image are data URIs ("-" clears to null);
+// the three URLs must be https:// ("-" clears to null); tags is
+// '|' separated, max 5 tags of max 20 chars ("-" clears);
+// install_params_json {"scopes":["bot","applications.commands"],
+// "permissions":"8"} ("null" clears); integration_types_config_json
+// {"0":{"oauth2_install_params":{...}},"1":{...}} (0 GUILD_INSTALL,
+// 1 USER_INSTALL); flags is the raw application flags bitfield
+// (Discord only accepts the editable subset).
+native bool:DCC_ModifyCurrentApplication(const description[] = "", const icon[] = "", const cover_image[] = "", const interactions_endpoint_url[] = "", const role_connections_verification_url[] = "", const custom_install_url[] = "", const tags[] = "", const install_params_json[] = "", const integration_types_config_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// Embedded Activity instance by id; body is the activity instance
+// object (participants, location, ...).
+native bool:DCC_FetchApplicationActivityInstance(const instance_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- SKU / entitlement / subscription ----
+// Body is a JSON array of SKU objects.
+native bool:DCC_FetchApplicationSkus(const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// List entitlements; body is a JSON array. sku_ids is
+// comma-separated; before/after_id paginate by entitlement id;
+// limit 1-100; exclude_ended/exclude_deleted -1 = Discord default
+// (ended included, deleted excluded), 0/1 = explicit.
+native bool:DCC_FetchApplicationEntitlements(const application_id[] = "", const user_id[] = "", const sku_ids[] = "", const before_id[] = "", const after_id[] = "", limit = 100, const guild_id[] = "", exclude_ended = -1, exclude_deleted = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchApplicationEntitlement(const entitlement_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Test entitlement for development: Discord acts as if the guild
+// (owner_type 1) or user (owner_type 2) owns the SKU. Body is a
+// partial entitlement object (test entitlements do not expire).
+native bool:DCC_CreateTestEntitlement(const sku_id[], const owner_id[], owner_type, const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Delete a test entitlement (only test entitlements; 204).
+native bool:DCC_DeleteTestEntitlement(const entitlement_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Mark a consumable SKU entitlement as consumed (204).
+native bool:DCC_ConsumeEntitlement(const entitlement_id[], const application_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Subscriptions of one SKU; body is a JSON array. limit 1-100.
+native bool:DCC_FetchSkuSubscriptions(const sku_id[], const before_id[] = "", const after_id[] = "", limit = 100, const user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchSkuSubscription(const sku_id[], const subscription_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- lobby ----
+// metadata_json values are flat string objects
+// ({"key":"value"}), max total key+value length 1000; "null"
+// clears where clearing is meaningful. members_json is an array
+// of up to 25 member objects:
+//   [{"id":"123...","metadata":{"role":"host"},"flags":1,
+//     "additional_name":"InGameName"}]
+// idle_timeout_seconds -1 = Discord default, otherwise 5-604800.
+// Note the development rate limits Discord documents for lobbies
+// (e.g. 100 creates per 2 hours per application without increased
+// limits); 429s surface in the callback status/body as usual.
+// Create a lobby (Bot token). Body is the lobby object.
+native bool:DCC_CreateLobby(const metadata_json[] = "", const members_json[] = "", idle_timeout_seconds = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] Create-or-join by secret (max 250 chars) as the calling
+// user. Expect 401 with a bot token.
+native bool:DCC_CreateOrJoinLobby(const secret[], const lobby_metadata_json[] = "", const member_metadata_json[] = "", idle_timeout_seconds = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchLobby(const lobby_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Modify a lobby (Bot token). members_json REPLACES the member
+// list (members not listed are removed).
+native bool:DCC_ModifyLobby(const lobby_id[], const metadata_json[] = "", const members_json[] = "", idle_timeout_seconds = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// Delete a lobby (Bot token, 204; safe if already deleted).
+native bool:DCC_DeleteLobby(const lobby_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] Link a guild text channel to the lobby ("" unlinks).
+// The calling user must be a lobby member with
+// DCC_LOBBY_MEMBER_FLAG_CAN_LINK_LOBBY. Expect 401 with a bot
+// token; set the flag server-side with DCC_AddLobbyMember first.
+native bool:DCC_LinkLobbyChannel(const lobby_id[], const channel_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Add a member or update their fields (Bot token). flags -1 =
+// unchanged, otherwise DCC_LOBBY_MEMBER_FLAG_* bits.
+// additional_name "" = unchanged, "-" clears, else 1-80 chars.
+// Body is the lobby member object.
+native bool:DCC_AddLobbyMember(const lobby_id[], const user_id[], const metadata_json[] = "", flags = -1, const additional_name[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Remove a member server-side (Bot token, 204).
+native bool:DCC_RemoveLobbyMember(const lobby_id[], const user_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] The calling user leaves the lobby. Expect 401 with a
+// bot token; use DCC_RemoveLobbyMember server-side instead.
+native bool:DCC_LeaveLobby(const lobby_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Single-use one-hour invite to the lobby's linked channel; body
+// is {"code":"..."}. With a user_id this is the Bot-token variant
+// (on behalf of the application); user_id="" is [Bearer] @me.
+native bool:DCC_CreateLobbyInvite(const lobby_id[], const user_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// Bulk add/update/remove up to 25 members (Bot token). Entries
+// with "remove_member":true are removed, the rest upserted. Body
+// is an array of the upserted member objects.
+native bool:DCC_BulkUpdateLobbyMembers(const lobby_id[], const members_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] Most recent lobby messages, limit 1-200. The calling
+// user must be a lobby member. Expect 401 with a bot token.
+native bool:DCC_FetchLobbyMessages(const lobby_id[], limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] Send a message to the lobby as the calling user.
+// flags -1 omits the field. Expect 401 with a bot token.
+native bool:DCC_SendLobbyMessage(const lobby_id[], const content[], const metadata_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+// Set moderation metadata on a lobby message (Bot token, 204).
+// metadata_json is a flat string object: max 5 keys, key max 1024
+// chars, value max 2000 chars.
+native bool:DCC_SetLobbyMessageModerationMetadata(const lobby_id[], const message_id[], const metadata_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- forwards ----
+// Snowflake strings are always passed ("" for ids Discord omits);
+// there is no cache for these domains, so fetch the full object
+// with the natives above when more fields are needed. Rule
+// forwards need the AUTO_MODERATION_CONFIGURATION intent, action
+// execution AUTO_MODERATION_EXECUTION, scheduled events
+// GUILD_SCHEDULED_EVENTS (all three are in DCC_INTENT_ALL, the
+// default mask). Entitlement/subscription forwards need no
+// special intent.
+
+// An auto-moderation rule was created/updated/deleted.
+forward DCC_OnAutoModerationRuleCreate(const guild_id[], const rule_id[], const name[], event_type, trigger_type, bool:enabled, const creator_id[]);
+forward DCC_OnAutoModerationRuleUpdate(const guild_id[], const rule_id[], const name[], event_type, trigger_type, bool:enabled, const creator_id[]);
+forward DCC_OnAutoModerationRuleDelete(const guild_id[], const rule_id[], const name[], event_type, trigger_type, bool:enabled, const creator_id[]);
+// A rule triggered and an action executed. channel_id/message_id
+// are "" for member-profile triggers (and message_id is "" when
+// the message was blocked before posting); alert_system_message_id
+// is set for SEND_ALERT_MESSAGE. content is the triggering text;
+// matched_keyword/matched_content may be "" (e.g. SPAM/PRESET).
+forward DCC_OnAutoModerationActionExecution(const guild_id[], const rule_id[], rule_trigger_type, const user_id[], const channel_id[], const message_id[], const alert_system_message_id[], const content[], const matched_keyword[], const matched_content[], action_type);
+
+// A guild scheduled event was created/updated/deleted.
+// channel_id is "" for EXTERNAL events, creator_id may be "" for
+// very old events, scheduled_end_time "" when unset, user_count
+// -1 when Discord did not include it.
+forward DCC_OnGuildScheduledEventCreate(const guild_id[], const event_id[], const channel_id[], const creator_id[], const name[], entity_type, status, const scheduled_start_time[], const scheduled_end_time[], user_count);
+forward DCC_OnGuildScheduledEventUpdate(const guild_id[], const event_id[], const channel_id[], const creator_id[], const name[], entity_type, status, const scheduled_start_time[], const scheduled_end_time[], user_count);
+forward DCC_OnGuildScheduledEventDelete(const guild_id[], const event_id[], const channel_id[], const creator_id[], const name[], entity_type, status, const scheduled_start_time[], const scheduled_end_time[], user_count);
+// A user subscribed/unsubscribed ("interested") to an event.
+forward DCC_OnGuildScheduledEventUserAdd(const guild_id[], const event_id[], const user_id[]);
+forward DCC_OnGuildScheduledEventUserRemove(const guild_id[], const event_id[], const user_id[]);
+
+// An entitlement was created/updated/deleted (purchase, gift,
+// test entitlement, subscription change, ...). user_id/guild_id
+// is "" when the other owns it; starts_at/ends_at are ISO8601 or
+// "" (test entitlements have neither).
+forward DCC_OnEntitlementCreate(const entitlement_id[], const sku_id[], const application_id[], const user_id[], const guild_id[], type, bool:deleted, bool:consumed, const starts_at[], const ends_at[]);
+forward DCC_OnEntitlementUpdate(const entitlement_id[], const sku_id[], const application_id[], const user_id[], const guild_id[], type, bool:deleted, bool:consumed, const starts_at[], const ends_at[]);
+forward DCC_OnEntitlementDelete(const entitlement_id[], const sku_id[], const application_id[], const user_id[], const guild_id[], type, bool:deleted, bool:consumed, const starts_at[], const ends_at[]);
+
+// A subscription was created/updated/deleted. sku_ids and
+// entitlement_ids are comma-separated snowflakes ("" when empty);
+// canceled_at is ISO8601 or "".
+forward DCC_OnSubscriptionCreate(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
+forward DCC_OnSubscriptionUpdate(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
+forward DCC_OnSubscriptionDelete(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);

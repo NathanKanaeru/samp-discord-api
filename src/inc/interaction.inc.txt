@@ -1,0 +1,227 @@
+// =====================================================================
+// Interaction / command domain (phase 2): typed application-command
+// and permission REST, interaction callback / original response /
+// followup, autocomplete, and Components V2 JSON builders.
+// Fragment for discord-connector.inc.in -- the coordinator pastes
+// this into the include; it is not a standalone include (it relies
+// on the DCC_Interaction / DCC_User / DCC_InteractionType /
+// DCC_CommandOptionType tags from the main include).
+//
+// Conventions for the REST natives below:
+//  * The callback runs on the main thread as
+//        public MyCallback(status, const body[], <format arguments...>)
+//    exactly like DCC_SendRestRequest: status is the HTTP status
+//    (0 = request never sent / network failure), body is the raw
+//    JSON response truncated to 64 KiB (consider `#pragma dynamic`
+//    for large bodies). Read fields with the DCC_Json* helpers. An
+//    empty callback name is fire-and-forget: failures are only
+//    logged.
+//  * The native returns false on invalid arguments (nothing is
+//    sent, no callback). Once it returns true, a given callback is
+//    called exactly once, including on HTTP failure -- unless the
+//    script unloads first or the dispatcher queue is full.
+//  * `format` follows the usual callback specifiers (d, i, f, b, s,
+//    a+size); "r" (reference) is not supported.
+//  * Application commands are addressed by snowflake id string;
+//    guild_id "" means the global scope. The existing pawn-object
+//    natives (DCC_CreateCommand, DCC_DeleteCommand,
+//    DCC_SendInteractionMessage/Embed/Modal) are unchanged.
+//  * Interactions are addressed by pawn DCC_Interaction id, valid
+//    only while the forward that delivered it (command callback,
+//    DCC_OnInteraction, DCC_OnAutocomplete) is running -- queue
+//    response/followup calls synchronously inside that forward.
+//    The interaction token never reaches Pawn and is never logged.
+//  * Application commands are auto-deferred (callback type 5)
+//    before their Pawn callback runs, so initial-response natives
+//    refuse for them; answer with
+//    DCC_EditOriginalInteractionResponse / followups instead.
+// =====================================================================
+
+// Interaction types (additive: DCC_INTERACTION_COMMAND = 2,
+// DCC_INTERACTION_COMPONENT = 3 and DCC_INTERACTION_MODAL_SUBMIT = 5
+// already exist in the DCC_InteractionType enum; the coordinator
+// adds these two values to that enum).
+#define DCC_INTERACTION_PING (1)
+#define DCC_INTERACTION_AUTOCOMPLETE (4)
+
+// Interaction callback (initial response) types for
+// DCC_CreateInteractionResponse.
+#define DCC_CALLBACK_PONG (1)
+#define DCC_CALLBACK_CHANNEL_MESSAGE (4)
+#define DCC_CALLBACK_DEFERRED_MESSAGE (5)
+#define DCC_CALLBACK_DEFERRED_UPDATE (6)
+#define DCC_CALLBACK_UPDATE_MESSAGE (7)
+#define DCC_CALLBACK_AUTOCOMPLETE_RESULT (8)
+#define DCC_CALLBACK_MODAL (9)
+#define DCC_CALLBACK_LAUNCH_ACTIVITY (12)
+
+// Application command types (the "type" field of command_json).
+#define DCC_COMMAND_TYPE_CHAT_INPUT (1)
+#define DCC_COMMAND_TYPE_USER (2)
+#define DCC_COMMAND_TYPE_MESSAGE (3)
+
+// Command permission entry types (the "type" field of a permission
+// overwrite object).
+#define DCC_COMMAND_PERMISSION_ROLE (1)
+#define DCC_COMMAND_PERMISSION_USER (2)
+#define DCC_COMMAND_PERMISSION_CHANNEL (3)
+
+// Message flags usable in interaction data_json. COMPONENTS_V2 is
+// required when "components" contains Components V2 layout
+// (container/section/text display/...); content and embeds cannot
+// be combined with it.
+#define DCC_MESSAGE_FLAG_EPHEMERAL (64)
+#define DCC_MESSAGE_FLAG_COMPONENTS_V2 (32768)
+
+// Components V2 types (additive to DCC_ComponentType; the
+// coordinator adds these values to that enum).
+#define DCC_COMPONENT_SECTION (9)
+#define DCC_COMPONENT_TEXT_DISPLAY (10)
+#define DCC_COMPONENT_THUMBNAIL (11)
+#define DCC_COMPONENT_MEDIA_GALLERY (12)
+#define DCC_COMPONENT_FILE (13)
+#define DCC_COMPONENT_SEPARATOR (14)
+#define DCC_COMPONENT_CONTAINER (17)
+
+// Separator spacing for DCC_BuildSeparatorComponent.
+#define DCC_SEPARATOR_SPACING_SMALL (1)
+#define DCC_SEPARATOR_SPACING_LARGE (2)
+
+// ---- application commands (guild_id "" = global) ----
+// GET the scope's commands; body is a JSON array of command
+// objects. with_localizations includes name/description
+// localization dictionaries.
+native bool:DCC_FetchApplicationCommands(const guild_id[] = "", bool:with_localizations = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a command from a full command object JSON, e.g.
+//   "{\"name\":\"ping\",\"description\":\"Ping!\",\"type\":1}"
+//   "{\"name\":\"Inspect user\",\"type\":2}"
+// Options may carry choices/autocomplete/channel_types/min-max;
+// contexts, integration_types, default_member_permissions, nsfw
+// and localizations pass through. Body is the created command.
+// NOTE: this does not bind a Pawn callback or a cached DCC_Command;
+// DCC_CreateCommand remains the way to register a handled command.
+native bool:DCC_CreateApplicationCommand(const command_json[], const guild_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one command by snowflake; body is the command object.
+native bool:DCC_FetchApplicationCommand(const command_id[], const guild_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH one command; only fields present in command_json change.
+native bool:DCC_EditApplicationCommand(const command_id[], const command_json[], const guild_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE one command by snowflake (cached or not). 204 on success.
+native bool:DCC_DeleteApplicationCommand(const command_id[], const guild_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT a JSON array of command objects, replacing the ENTIRE scope:
+// commands missing from the array are deleted on Discord ("[]"
+// deletes all of them). Body is the resulting array. The plugin's
+// cached DCC_Command list is not refreshed by this call.
+native bool:DCC_BulkOverwriteApplicationCommands(const commands_json[], const guild_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- application command permissions (guild scope) ----
+// GET every command's permission overwrites in the guild; body is
+// an array of {id, application_id, guild_id, permissions}.
+native bool:DCC_FetchGuildCommandPermissions(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one command's permission overwrites in the guild.
+native bool:DCC_FetchApplicationCommandPermissions(const guild_id[], const command_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT the full replacement overwrite array for one command:
+//   "[{\"id\":\"<role snowflake>\",\"type\":1,\"permission\":true}]"
+// "[]" clears all overwrites. Discord requires the
+// applications.commands.permissions.update OAuth2 scope for these
+// edits; with a plain bot token it may answer 403 (the status and
+// body still reach the callback).
+native bool:DCC_EditApplicationCommandPermissions(const guild_id[], const command_id[], const permissions_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PUT overwrites for several commands at once:
+//   "[{\"id\":\"<command snowflake>\",\"permissions\":[...]}, ...]"
+native bool:DCC_BulkEditGuildCommandPermissions(const guild_id[], const permissions_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- interaction initial response ----
+// POST the initial response. data_json is the callback data object
+// ("" = no data). with_response=true returns the created resource
+// in the callback body; otherwise Discord answers 204/empty.
+// Refused when an initial response is already queued (including
+// the automatic defer for application commands).
+native bool:DCC_CreateInteractionResponse(DCC_Interaction:interaction, response_type, const data_json[] = "", bool:with_response = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// Type 5: "bot is thinking..." placeholder (component/modal
+// interactions; commands are already deferred). Complete it with
+// DCC_EditOriginalInteractionResponse.
+native bool:DCC_DeferInteractionResponse(DCC_Interaction:interaction, bool:ephemeral = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// Type 6: acknowledge a component interaction, message unchanged.
+native bool:DCC_DeferInteractionUpdate(DCC_Interaction:interaction, const callback[] = "", const format[] = "", {Float, _}:...);
+// Type 7: replace the message the component sits on.
+// data_json example: "{\"content\":\"done\",\"components\":[]}"
+native bool:DCC_UpdateInteractionMessage(DCC_Interaction:interaction, const data_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Type 8: answer DCC_OnAutocomplete. choices_json is an array of
+// at most 25 {"name","value"} objects, e.g.
+//   "[{\"name\":\"Los Santos\",\"value\":\"ls\"}]"
+native bool:DCC_SendInteractionAutocomplete(DCC_Interaction:interaction, const choices_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Type 9: modal from raw JSON {"title","custom_id","components"}
+// (DCC_SendInteractionModal remains the pawn-object variant).
+native bool:DCC_SendInteractionModalJson(DCC_Interaction:interaction, const modal_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- original response ----
+// GET the original response message object.
+native bool:DCC_GetOriginalInteractionResponse(DCC_Interaction:interaction, const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH the original response with a message object JSON
+// (content/embeds/components/flags/allowed_mentions/...). This is
+// how an auto-deferred command sends its real answer with full
+// payload control.
+native bool:DCC_EditOriginalInteractionResponse(DCC_Interaction:interaction, const data_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE the original response. 204 on success.
+native bool:DCC_DeleteOriginalInteractionResponse(DCC_Interaction:interaction, const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- followup messages ----
+// POST a followup message object JSON; "flags":64 makes it
+// ephemeral. wait=true returns the created message (with its id)
+// in the callback body, otherwise 204/empty. Queue inside the
+// delivering forward (the pawn id dies with it) even though the
+// token itself stays valid for 15 minutes.
+native bool:DCC_CreateInteractionFollowup(DCC_Interaction:interaction, const data_json[], bool:wait = false, const callback[] = "", const format[] = "", {Float, _}:...);
+// GET / PATCH / DELETE one followup message by snowflake.
+native bool:DCC_GetInteractionFollowup(DCC_Interaction:interaction, const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_EditInteractionFollowup(DCC_Interaction:interaction, const message_id[], const data_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteInteractionFollowup(DCC_Interaction:interaction, const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- interaction getters ----
+// Discord interaction type (1 ping, 2 command, 3 component,
+// 4 autocomplete, 5 modal submit).
+native bool:DCC_GetInteractionType(DCC_Interaction:interaction, &DCC_InteractionType:type);
+// Interaction snowflake id (the token stays internal).
+native bool:DCC_GetInteractionId(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// Autocomplete: the focused option's dotted path + partial value.
+// False when nothing is focused. Every option (focused or not) is
+// also readable via DCC_GetInteractionOption.
+native bool:DCC_GetInteractionFocusedOption(DCC_Interaction:interaction, path[], value[], &DCC_CommandOptionType:type, path_size = sizeof path, value_size = sizeof value);
+
+// ---- Components V2 builders ----
+// Each writes one component object as JSON text into dest (false
+// on invalid input or a too-small buffer). Compose arrays by
+// string splicing, then send them as "components" in a message /
+// interaction data_json together with
+// DCC_MESSAGE_FLAG_COMPONENTS_V2. There are no pawn-id objects for
+// V2 layout components; Discord validates the whole tree on send
+// (40 components per message, text displays share a 4000-char
+// budget, ...). File components only reference an
+// attachment:// upload -- the bytes need a multipart send
+// (DCC_UploadRestFile), these JSON natives cannot upload.
+native bool:DCC_BuildTextDisplayComponent(const content[], dest[], max_size = sizeof dest);
+native bool:DCC_BuildSeparatorComponent(bool:divider = true, spacing = DCC_SEPARATOR_SPACING_SMALL, dest[], max_size = sizeof dest);
+native bool:DCC_BuildThumbnailComponent(const url[], const description[] = "", bool:spoiler = false, dest[], max_size = sizeof dest);
+// items_json: [{"media":{"url":"https://..."},"description":"...",
+//               "spoiler":false}, ...] with 1..10 items.
+native bool:DCC_BuildMediaGalleryComponent(const items_json[], dest[], max_size = sizeof dest);
+// url must be attachment://<filename> of an uploaded file.
+native bool:DCC_BuildFileComponent(const url[], bool:spoiler = false, dest[], max_size = sizeof dest);
+// components_json: array of 1..3 text display objects;
+// accessory_json: one thumbnail or button object.
+native bool:DCC_BuildSectionComponent(const components_json[], const accessory_json[], dest[], max_size = sizeof dest);
+// components_json: array of component objects (containers cannot
+// nest); accent_color -1 = none, otherwise 0xRRGGBB.
+native bool:DCC_BuildContainerComponent(const components_json[], accent_color = -1, bool:spoiler = false, dest[], max_size = sizeof dest);
+
+// ---- forwards ----
+// Autocomplete request for an application command option marked
+// "autocomplete":true. Answer inside this forward with
+// DCC_SendInteractionAutocomplete (Discord's window is 3 seconds);
+// DCC_GetInteractionFocusedOption gives the partial input. No
+// automatic defer is sent for autocomplete.
+forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user, const command_name[]);
+// A guild's permission overwrites for one command changed.
+// permissions_json is the new overwrite array:
+//   [{"id":"<snowflake>","type":1,"permission":true}, ...]
+forward DCC_OnApplicationCommandPermissionsUpdate(const command_id[], const guild_id[], const permissions_json[]);

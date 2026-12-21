@@ -464,6 +464,53 @@ void CommandManager::Initialize()
 					"interaction dispatch dropped (dispatcher full/stopped)");
 			}
 		}
+		else if (type == 4 /*autocomplete*/)
+		{
+			json data_obj;
+			std::string command_name;
+			json user_json;
+			if (!utils::TryGetJsonObject(data, "data", data_obj)
+				|| !utils::TryGetJsonString(data_obj, "name", command_name)
+				|| !ExtractInteractionUser(data, user_json))
+			{
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"ignoring autocomplete interaction with "
+					"missing data.name/user");
+				return;
+			}
+
+			// No automatic ack (unlike type 2): the script must
+			// answer inside the forward with
+			// DCC_SendInteractionAutocomplete, within Discord's
+			// 3-second window.
+			if (!PawnDispatcher::Get()->Dispatch([data, user_json, command_name]()
+			{
+				UserId_t const userid = UserManager::Get()->AddUser(user_json);
+				CommandInteractionId_t const interactionid =
+					CommandInteractionManager::Get()->AddCommandInteraction(userid, data);
+				CommandInteraction_t const &interaction =
+					CommandInteractionManager::Get()->FindCommandInteraction(interactionid);
+				if (!interaction || !interaction->IsValid() || userid == INVALID_USER_ID)
+				{
+					if (interaction)
+						CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+					return;
+				}
+
+				// forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user, const command_name[]);
+				{
+					CurrentInteractionSlot slot(interaction->GetPawnId());
+					pawn_cb::Error error;
+					pawn_cb::Callback::CallFirst(error, "DCC_OnAutocomplete",
+						interaction->GetPawnId(), userid, command_name.c_str());
+				}
+				CommandInteractionManager::Get()->DeleteCommandInteraction(interactionid);
+			}))
+			{
+				Logger::Get()->Log(samplog_LogLevel::WARNING,
+					"autocomplete dispatch dropped (dispatcher full/stopped)");
+			}
+		}
 		else if (type == 3 /*message component*/ || type == 5 /*modal submit*/)
 		{
 			json data_obj;
@@ -513,8 +560,56 @@ void CommandManager::Initialize()
 					"interaction dispatch dropped (dispatcher full/stopped)");
 			}
 		}
-		// Other interaction types (1 ping, 4 autocomplete, ...) are
-		// not surfaced to Pawn, as before.
+		// Other interaction types (1 ping, ...) are not surfaced
+		// to Pawn: ping only arrives over HTTP interactions, which
+		// this plugin does not serve.
+	});
+
+	Network::Get()->WebSocket().RegisterEvent(
+		WebSocket::Event::APPLICATION_COMMAND_PERMISSIONS_UPDATE,
+		[](json const &data)
+	{
+		// Payload: {id (command id), application_id, guild_id,
+		// permissions: [{id, type, permission}, ...]}.
+		Snowflake_t command_id;
+		Snowflake_t guild_id;
+		json permissions;
+		if (!utils::TryGetJsonString(data, "id", command_id)
+			|| !utils::IsValidSnowflake(command_id)
+			|| !utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::IsValidSnowflake(guild_id)
+			|| !utils::TryGetJsonArray(data, "permissions", permissions))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"ignoring APPLICATION_COMMAND_PERMISSIONS_UPDATE "
+				"with missing/invalid id, guild_id or permissions");
+			return;
+		}
+		std::string permissions_json;
+		if (!utils::TryDumpJson(permissions, permissions_json)
+			|| permissions_json.size() > 64 * 1024)
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"ignoring APPLICATION_COMMAND_PERMISSIONS_UPDATE "
+				"with unserialisable/oversize permissions");
+			return;
+		}
+
+		if (!PawnDispatcher::Get()->Dispatch(
+			[command_id, guild_id, permissions_json]()
+		{
+			// forward DCC_OnApplicationCommandPermissionsUpdate(const command_id[], const guild_id[], const permissions_json[]);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnApplicationCommandPermissionsUpdate",
+				command_id.c_str(), guild_id.c_str(),
+				permissions_json.c_str());
+		}))
+		{
+			Logger::Get()->Log(samplog_LogLevel::WARNING,
+				"command permissions update dispatch dropped "
+				"(dispatcher full/stopped)");
+		}
 	});
 }
 

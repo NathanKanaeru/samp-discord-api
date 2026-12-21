@@ -56,6 +56,11 @@ CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user,
 	}
 	m_Valid = true;
 	int const type = static_cast<int>(type_value);
+	m_Type = type;
+	utils::TryGetJsonString(interaction_json, "application_id",
+		m_ApplicationId);
+	if (!utils::IsValidSnowflake(m_ApplicationId))
+		m_ApplicationId.clear();
 
 	// guild_id lives at the top level of the interaction object
 	// (older code looked inside "data", where Discord does not put
@@ -73,6 +78,15 @@ CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user,
 		Guild_t const &guild = GuildManager::Get()->FindGuildById(guild_str);
 		if (guild)
 			m_Guild = guild->GetPawnId();
+	}
+
+	if (type == 4 /*autocomplete*/)
+	{
+		// No automatic ack: the script answers with
+		// DCC_SendInteractionAutocomplete (callback type 8) inside
+		// DCC_OnAutocomplete. Options carry the partial value and
+		// the focused flag.
+		ParseOptions(interaction_json, guild_str);
 	}
 
 	if (type == 2 /*application command*/)
@@ -164,6 +178,10 @@ void CommandInteraction::ParseOptionDepth(nlohmann::json const& option_json, std
 	json const *value = utils::FindJsonValue(option_json, "value");
 	if (value != nullptr)
 		tmpoption.m_Value = GetInteractionOptionValue(*value);
+
+	bool focused = false;
+	if (utils::TryGetJsonBool(option_json, "focused", focused))
+		tmpoption.m_Focused = focused;
 
 	if (tmpoption.m_Type == COMMAND_OPTION_TYPE::OPTION_STRING && !tmpoption.m_Value.empty() && !guildid.empty())
 	{

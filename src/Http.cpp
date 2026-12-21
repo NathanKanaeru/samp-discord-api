@@ -401,6 +401,14 @@ namespace
 			{
 				info.RouteKey += "{id}";
 			}
+			else if (prev == "invites"
+				|| (i >= 2 && (segments[i - 2] == "webhooks"
+					|| segments[i - 2] == "interactions")))
+			{
+				// Invite code / webhook or interaction token segment:
+				// never key or log its value, however short.
+				info.RouteKey += "{token}";
+			}
 			else if (segment.size() > 32
 				&& segment.find_first_not_of(
 					"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -1079,7 +1087,8 @@ Http::SharedRequest_t Http::PrepareRequest(beast::http::verb const method,
 		req->insert(beast::http::field::content_type, content_type);
 	else if (!content.empty())
 		req->insert(beast::http::field::content_type, "application/json");
-	req->insert(beast::http::field::authorization, "Bot " + m_Token);
+	if (!options.skip_auth)
+		req->insert(beast::http::field::authorization, "Bot " + m_Token);
 	if (!options.audit_reason.empty())
 		req->insert("X-Audit-Log-Reason", UrlEncode(options.audit_reason));
 	// Validated in SendRequest: no CRLF, and none of these can shadow

@@ -76,6 +76,14 @@ sampcmake_add_samp_plugin(discord-connector
 	natives_channel.hpp
 	natives_member.cpp
 	natives_member.hpp
+	natives_emoji.cpp
+	natives_emoji.hpp
+	natives_webhook.cpp
+	natives_webhook.hpp
+	natives_interaction.cpp
+	natives_interaction.hpp
+	natives_automod.cpp
+	natives_automod.hpp
 	sdk.hpp
 	types.hpp
 	utils.hpp

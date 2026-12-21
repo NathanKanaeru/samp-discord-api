@@ -1,0 +1,227 @@
+// =====================================================================
+// Emoji / sticker / soundboard domain (phase 2): typed guild emoji,
+// sticker, sticker-pack and soundboard natives, the op 31 / op 4 /
+// op 43 gateway sends, cache getters and forwards. Fragment for
+// discord-connector.inc.in -- the coordinator pastes this into the
+// include; it is not a standalone include (it relies on DCC_ID_SIZE
+// and the DCC_Emoji tag from the main include).
+//
+// Conventions for the REST natives below:
+//  * Objects are addressed by snowflake id string, not pawn id, so
+//    uncached guilds/emoji/stickers/sounds work. The older local
+//    emoji natives (DCC_CreateEmoji, DCC_DeleteEmoji,
+//    DCC_GetEmojiName) are unchanged, except that DCC_DeleteEmoji
+//    now refuses guild-cached emoji (see cache getters below).
+//  * The callback runs on the main thread as
+//        public MyCallback(status, const body[], <format arguments...>)
+//    exactly like DCC_SendRestRequest: status is the HTTP status
+//    (0 = request never sent / network failure / local file error),
+//    body is the raw JSON response truncated to 64 KiB (consider
+//    `#pragma dynamic` for large bodies). Read fields with the
+//    DCC_Json* helpers. An empty callback name is fire-and-forget:
+//    failures are only logged.
+//  * The native returns false on invalid arguments (nothing is
+//    sent, no callback). Once it returns true, a given callback is
+//    called exactly once, including on HTTP/local failure -- unless
+//    the script unloads first or the dispatcher queue is full.
+//    A local file problem (unreadable, oversize, wrong type) is
+//    reported through the callback as status 0; without a callback
+//    the native returns false instead.
+//  * `format` follows the usual callback specifiers (d, i, f, b, s,
+//    a+size); "r" (reference) is not supported.
+//  * audit_reason is sent as X-Audit-Log-Reason ("" for none, max
+//    512 chars).
+//  * Successful (2xx) responses refresh the emoji/sticker/sound
+//    caches before the callback runs, so the DCC_GetCached*
+//    getters already see the new state inside the callback. The
+//    caches are also filled from GUILD_CREATE and kept current by
+//    GUILD_EMOJIS_UPDATE / GUILD_STICKERS_UPDATE / the soundboard
+//    dispatches; the DCC_OnGuildEmojisUpdate /
+//    DCC_OnGuildStickersUpdate forwards (guild domain) fire with
+//    the cache already updated.
+// =====================================================================
+
+#define DCC_INVALID_EMOJI DCC_Emoji:0
+
+// Sticker format_type values ("format_type" in sticker objects).
+enum DCC_StickerFormat
+{
+	DCC_STICKER_FORMAT_PNG = 1,
+	DCC_STICKER_FORMAT_APNG = 2,
+	DCC_STICKER_FORMAT_LOTTIE = 3,
+	DCC_STICKER_FORMAT_GIF = 4
+};
+
+// Sticker type values ("type" in sticker objects).
+enum DCC_StickerType
+{
+	DCC_STICKER_TYPE_STANDARD = 1, // Nitro sticker pack
+	DCC_STICKER_TYPE_GUILD = 2
+};
+
+// ---- guild emoji ----
+// GET all guild emoji; body is a JSON array of emoji objects.
+// The guild emoji cache is replaced from it.
+native bool:DCC_FetchGuildEmojis(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a new guild emoji. name is 2-32 chars (letters, digits,
+// underscores). Give exactly one image source: image_file is a
+// PNG/JPEG/GIF/WebP file on the server disk (max 256 KiB, type
+// sniffed from the file content), image_data_uri is a ready
+// "data:image/png;base64,..." string. roles is a comma-separated
+// list of role ids allowed to use the emoji ("" = everyone).
+// Needs CREATE_GUILD_EXPRESSIONS. Body is the created emoji.
+native bool:DCC_CreateGuildEmoji(const guild_id[], const name[], const image_file[] = "", const image_data_uri[] = "", const roles[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one guild emoji; body is the emoji object.
+native bool:DCC_FetchGuildEmoji(const guild_id[], const emoji_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH a guild emoji. name "" leaves the name unchanged; roles
+// are only sent when set_roles is true (roles "" then clears the
+// role restriction). Needs MANAGE_GUILD_EXPRESSIONS (or
+// CREATE_GUILD_EXPRESSIONS for emoji the bot created).
+native bool:DCC_ModifyGuildEmoji(const guild_id[], const emoji_id[], const name[] = "", const roles[] = "", bool:set_roles = false, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE a guild emoji (204, empty body). The cached copy is
+// evicted on success.
+native bool:DCC_DeleteGuildEmoji(const guild_id[], const emoji_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- stickers ----
+// GET all guild stickers; body is a JSON array of sticker
+// objects. The guild sticker cache is replaced from it.
+native bool:DCC_FetchGuildStickers(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a new guild sticker (multipart upload). name 2-30 chars,
+// description "" or 2-100 chars, tags is the related unicode
+// emoji or custom emoji name (max 200 chars), file_path is a
+// .png/.apng/.gif/.json (Lottie) file on the server disk (max
+// 512 KiB). Needs CREATE_GUILD_EXPRESSIONS. Body is the created
+// sticker object.
+native bool:DCC_CreateGuildSticker(const guild_id[], const name[], const description[], const tags[], const file_path[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one guild sticker; body is the sticker object.
+native bool:DCC_FetchGuildSticker(const guild_id[], const sticker_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH a guild sticker. name/tags "" leave them unchanged; the
+// description is only sent when set_description is true (""
+// then clears it). Needs MANAGE_GUILD_EXPRESSIONS (or
+// CREATE_GUILD_EXPRESSIONS for stickers the bot created).
+native bool:DCC_ModifyGuildSticker(const guild_id[], const sticker_id[], const name[] = "", const description[] = "", bool:set_description = false, const tags[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE a guild sticker (204, empty body). The cached copy is
+// evicted on success.
+native bool:DCC_DeleteGuildSticker(const guild_id[], const sticker_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET any sticker (guild or standard) by id; body is the
+// sticker object, which is also cached.
+native bool:DCC_FetchSticker(const sticker_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// GET the Nitro sticker packs. Body:
+// {"sticker_packs":[{"id":...,"name":...,"stickers":[...]}]}
+// Every sticker in the packs is cached.
+native bool:DCC_FetchStickerPacks(const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one sticker pack; body is the pack object, its stickers
+// are cached.
+native bool:DCC_FetchStickerPack(const pack_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- soundboard ----
+// GET the default soundboard sounds; body is a JSON array of
+// sound objects. Cached under guild_id "" in the getters.
+native bool:DCC_FetchSoundboardDefaultSounds(const callback[] = "", const format[] = "", {Float, _}:...);
+// GET a guild's soundboard sounds; body is a JSON array of
+// sound objects. The guild sound cache is replaced from it.
+native bool:DCC_FetchGuildSoundboardSounds(const guild_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// POST a new guild sound. name 2-32 chars. Give exactly one
+// sound source: sound_file is an MP3/Ogg file on the server
+// disk (max 512 KiB, type sniffed; Discord also caps duration
+// at 5 seconds), sound_data_uri is a ready
+// "data:audio/mpeg;base64,..." string. volume -1.0 leaves
+// Discord's default (1.0), otherwise 0.0-1.0. Give at most one
+// of emoji_id (custom emoji) and emoji_name (unicode emoji).
+// Needs CREATE_GUILD_EXPRESSIONS. Body is the created sound.
+native bool:DCC_CreateGuildSoundboardSound(const guild_id[], const name[], const sound_file[] = "", const sound_data_uri[] = "", Float:volume = -1.0, const emoji_id[] = "", const emoji_name[] = "", const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// GET one guild sound; body is the sound object.
+native bool:DCC_FetchGuildSoundboardSound(const guild_id[], const sound_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+// PATCH a guild sound. name "" / volume -1.0 leave them
+// unchanged. The emoji is set from emoji_id or emoji_name, or
+// removed with clear_emoji. Needs MANAGE_GUILD_EXPRESSIONS (or
+// CREATE_GUILD_EXPRESSIONS for sounds the bot created).
+native bool:DCC_ModifyGuildSoundboardSound(const guild_id[], const sound_id[], const name[] = "", Float:volume = -1.0, const emoji_id[] = "", const emoji_name[] = "", bool:clear_emoji = false, const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// DELETE a guild sound (204, empty body). The cached copy is
+// evicted on success.
+native bool:DCC_DeleteGuildSoundboardSound(const guild_id[], const sound_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+// POST play a soundboard sound in a voice channel the bot is
+// connected to (join first with DCC_UpdateVoiceState; needs
+// SPEAK + USE_SOUNDBOARD). source_guild_id is required for
+// sounds from another guild, "" for the channel's own guild and
+// default sounds. 204, empty body.
+native bool:DCC_SendSoundboardSound(const channel_id[], const sound_id[], const source_guild_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+
+// ---- gateway sends (no callback) ----
+// These return false on invalid arguments or when the payload
+// could not be queued, true once queued. True does not mean
+// Discord accepted it: answers arrive as forwards, and a
+// disconnected or rate-limited gateway drops the request.
+
+// Op 31 Request Soundboard Sounds: guild_ids is a
+// comma-separated list of 1-100 guild ids. Each guild is
+// answered by its own DCC_OnSoundboardSounds forward, with the
+// guild sound cache replaced before it fires. Chunk larger
+// lists in Pawn.
+native bool:DCC_RequestSoundboardSounds(const guild_ids[]);
+// Op 4 Update Voice State: join/move to a voice or stage
+// channel, or leave voice with channel_id "". This only signals
+// the voice state -- there is no voice transport (the bot
+// cannot send or receive audio), but joining is what
+// DCC_SendSoundboardSound requires. Discord rate-limits voice
+// state updates far below other gateway traffic: do not spam.
+native bool:DCC_UpdateVoiceState(const guild_id[], const channel_id[] = "", bool:self_mute = false, bool:self_deaf = false);
+// Op 43 Request Channel Info: fields is a comma-separated
+// subset of "status,voice_start_time" ("" = both). The answer
+// arrives as DCC_OnChannelInfo.
+native bool:DCC_RequestChannelInfo(const guild_id[], const fields[] = "");
+
+// ---- cache getters (no request is sent) ----
+// Counts read 0 for a guild with nothing cached (not an error).
+// Cached guild emoji have stable DCC_Emoji handles while the
+// guild keeps the emoji, so DCC_GetEmojiName / DCC_GetEmojiId /
+// DCC_CreateReaction work on them; DCC_DeleteEmoji refuses them
+// (the gateway owns the cache), which also means a cached emoji
+// passed to DCC_CreateReaction is not consumed.
+
+native bool:DCC_GetCachedGuildEmojiCount(const guild_id[], &count);
+// The offset-th cached guild emoji (ordered by snowflake), or
+// DCC_INVALID_EMOJI when out of range.
+native DCC_Emoji:DCC_GetCachedGuildEmoji(const guild_id[], offset);
+// Snowflake of a custom emoji; "" for a unicode emoji.
+// Destination needs DCC_ID_SIZE cells.
+native bool:DCC_GetEmojiId(DCC_Emoji:emoji, dest[], max_size = sizeof dest);
+// Animated flag: the real value for cached guild emoji, false
+// for locally created emoji (unknown).
+native bool:DCC_IsEmojiAnimated(DCC_Emoji:emoji, &bool:is_animated);
+
+native bool:DCC_GetCachedGuildStickerCount(const guild_id[], &count);
+// The offset-th cached guild sticker (ordered by snowflake).
+// False when out of range. id_dest needs DCC_ID_SIZE cells,
+// name_dest 64 cells is plenty.
+native bool:DCC_GetCachedGuildSticker(const guild_id[], offset, id_dest[], name_dest[], max_id_size = sizeof id_dest, max_name_size = sizeof name_dest);
+
+// guild_id "" reads the cached default sounds.
+native bool:DCC_GetCachedGuildSoundCount(const guild_id[], &count);
+native bool:DCC_GetCachedGuildSound(const guild_id[], offset, id_dest[], name_dest[], max_id_size = sizeof id_dest, max_name_size = sizeof name_dest);
+
+// ---- forwards ----
+// The cache is updated before every forward below fires, so the
+// DCC_GetCached* getters already see the new state inside them.
+// (DCC_OnGuildEmojisUpdate / DCC_OnGuildStickersUpdate are
+// declared with the guild domain and likewise see a current
+// cache.)
+
+// A guild soundboard sound was created / updated. name is the
+// sound's current name.
+forward DCC_OnGuildSoundboardSoundCreate(const guild_id[], const sound_id[], const name[]);
+forward DCC_OnGuildSoundboardSoundUpdate(const guild_id[], const sound_id[], const name[]);
+// A guild soundboard sound was deleted (already evicted from
+// the cache when this fires).
+forward DCC_OnGuildSoundboardSoundDelete(const guild_id[], const sound_id[]);
+// Discord pushed a guild's full sound set; the cache was
+// replaced and now holds sound_count sounds.
+forward DCC_OnGuildSoundboardSoundsUpdate(const guild_id[], sound_count);
+// Answer to DCC_RequestSoundboardSounds for one guild; the
+// cache was replaced and now holds sound_count sounds.
+forward DCC_OnSoundboardSounds(const guild_id[], sound_count);
+// Answer to DCC_RequestChannelInfo. channels_json is a JSON
+// array like [{"id":"...","status":"...","voice_start_time":123}]
+// (fields depend on what was requested); parse it with the
+// DCC_Json* helpers. Truncated to 64 KiB.
+forward DCC_OnChannelInfo(const guild_id[], const channels_json[]);

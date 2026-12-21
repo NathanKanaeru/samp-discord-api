@@ -585,3 +585,234 @@ ActionRow_t const& ComponentManager::FindActionRow(ActionRowId_t id)
 		return invalid;
 	return it->second;
 }
+
+// ---------------------- Components V2 builders ----------------------
+// JSON-string based on purpose: V2 trees are nested layout, and a
+// pawn-id object per node would need a whole second component
+// manager. Builders validate shape/limits and return the object;
+// the DCC_Build* natives serialise it into a Pawn string that the
+// script splices into a components array (with flag 1<<15).
+namespace
+{
+	bool V2Fail(std::string &error, const char *message)
+	{
+		error = message;
+		return false;
+	}
+
+	bool V2HasControlChars(std::string const &text)
+	{
+		for (unsigned char const c : text)
+		{
+			// Text display content may contain newlines/tabs.
+			if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7F)
+				return true;
+		}
+		return false;
+	}
+
+	bool V2ParseArray(std::string const &text, std::size_t max_items,
+		const char *what, json &out, std::string &error)
+	{
+		if (text.empty() || text.size() > 64 * 1024)
+			return V2Fail(error, "JSON array is empty or too long (max 64 KiB)");
+		out = json::parse(text, nullptr, false);
+		if (out.is_discarded() || !out.is_array())
+		{
+			error = std::string(what) + " must be a JSON array";
+			return false;
+		}
+		if (out.empty() || out.size() > max_items)
+		{
+			error = std::string(what) + " must contain 1.."
+				+ std::to_string(max_items) + " entries";
+			return false;
+		}
+		return true;
+	}
+
+	bool V2ComponentType(json const &component, int &type)
+	{
+		if (!component.is_object())
+			return false;
+		auto const it = component.find("type");
+		if (it == component.end() || !it->is_number_integer())
+			return false;
+		type = it->get<int>();
+		return true;
+	}
+
+	// Media/file urls: https://, http:// or attachment:// only, no
+	// spaces or controls (Discord fetches https urls itself).
+	bool V2ValidMediaUrl(std::string const &url)
+	{
+		if (url.empty() || url.size() > 2048)
+			return false;
+		for (unsigned char const c : url)
+		{
+			if (c <= 0x20 || c == 0x7F || c == '"' || c == '\\')
+				return false;
+		}
+		return url.compare(0, 8, "https://") == 0
+			|| url.compare(0, 7, "http://") == 0
+			|| url.compare(0, 13, "attachment://") == 0;
+	}
+}
+
+bool ComponentV2::BuildTextDisplay(std::string const &content,
+	json &out, std::string &error)
+{
+	if (content.empty() || content.size() > 4000
+		|| V2HasControlChars(content))
+		return V2Fail(error,
+			"text display content must be 1..4000 characters "
+			"without control characters");
+	out = {{"type", static_cast<int>(ComponentType::TEXT_DISPLAY)},
+		{"content", content}};
+	return true;
+}
+
+bool ComponentV2::BuildSeparator(bool divider, int spacing,
+	json &out, std::string &error)
+{
+	if (spacing != 1 && spacing != 2)
+		return V2Fail(error, "separator spacing must be 1 (small) or 2 (large)");
+	out = {{"type", static_cast<int>(ComponentType::SEPARATOR)},
+		{"divider", divider}, {"spacing", spacing}};
+	return true;
+}
+
+bool ComponentV2::BuildThumbnail(std::string const &url,
+	std::string const &description, bool spoiler,
+	json &out, std::string &error)
+{
+	if (!V2ValidMediaUrl(url))
+		return V2Fail(error,
+			"thumbnail url must be an https://, http:// or "
+			"attachment:// url without spaces");
+	if (description.size() > 1024 || V2HasControlChars(description))
+		return V2Fail(error, "thumbnail description must be at most 1024 characters");
+	out = {{"type", static_cast<int>(ComponentType::THUMBNAIL)},
+		{"media", {{"url", url}}}};
+	if (!description.empty())
+		out["description"] = description;
+	if (spoiler)
+		out["spoiler"] = true;
+	return true;
+}
+
+bool ComponentV2::BuildMediaGallery(std::string const &items_json,
+	json &out, std::string &error)
+{
+	json items;
+	if (!V2ParseArray(items_json, 10, "media gallery items", items, error))
+		return false;
+	for (auto const &item : items)
+	{
+		if (!item.is_object())
+			return V2Fail(error, "media gallery items must be objects");
+		auto const media = item.find("media");
+		if (media == item.end() || !media->is_object())
+			return V2Fail(error,
+				"media gallery item needs a \"media\" object");
+		auto const url = media->find("url");
+		if (url == media->end() || !url->is_string()
+			|| !V2ValidMediaUrl(url->get<std::string>()))
+			return V2Fail(error,
+				"media gallery item media.url must be an https://, "
+				"http:// or attachment:// url");
+		auto const description = item.find("description");
+		if (description != item.end()
+			&& (!description->is_string()
+				|| description->get<std::string>().size() > 1024))
+			return V2Fail(error,
+				"media gallery item description must be a string "
+				"of at most 1024 characters");
+		auto const spoiler = item.find("spoiler");
+		if (spoiler != item.end() && !spoiler->is_boolean())
+			return V2Fail(error, "media gallery item spoiler must be a boolean");
+	}
+	out = {{"type", static_cast<int>(ComponentType::MEDIA_GALLERY)},
+		{"items", items}};
+	return true;
+}
+
+bool ComponentV2::BuildFile(std::string const &url, bool spoiler,
+	json &out, std::string &error)
+{
+	// Discord only accepts attachment:// references here; the bytes
+	// travel as a multipart file part of the same message.
+	if (url.compare(0, 13, "attachment://") != 0
+		|| !V2ValidMediaUrl(url) || url.size() <= 13)
+		return V2Fail(error,
+			"file component url must be attachment://<filename> "
+			"referencing an uploaded file");
+	out = {{"type", static_cast<int>(ComponentType::FILE)},
+		{"file", {{"url", url}}}};
+	if (spoiler)
+		out["spoiler"] = true;
+	return true;
+}
+
+bool ComponentV2::BuildSection(std::string const &components_json,
+	std::string const &accessory_json, json &out, std::string &error)
+{
+	json components;
+	if (!V2ParseArray(components_json, 3, "section components",
+			components, error))
+		return false;
+	for (auto const &component : components)
+	{
+		int type = 0;
+		if (!V2ComponentType(component, type)
+			|| type != static_cast<int>(ComponentType::TEXT_DISPLAY))
+			return V2Fail(error,
+				"section components must be text display (type 10) "
+				"objects, e.g. from DCC_BuildTextDisplayComponent");
+	}
+	if (accessory_json.empty() || accessory_json.size() > 16 * 1024)
+		return V2Fail(error, "section accessory JSON is empty or too long");
+	json const accessory = json::parse(accessory_json, nullptr, false);
+	int accessory_type = 0;
+	if (accessory.is_discarded()
+		|| !V2ComponentType(accessory, accessory_type)
+		|| (accessory_type != static_cast<int>(ComponentType::THUMBNAIL)
+			&& accessory_type != static_cast<int>(ComponentType::BUTTON)))
+		return V2Fail(error,
+			"section accessory must be a thumbnail (type 11) or "
+			"button (type 2) object");
+	out = {{"type", static_cast<int>(ComponentType::SECTION)},
+		{"components", components}, {"accessory", accessory}};
+	return true;
+}
+
+bool ComponentV2::BuildContainer(std::string const &components_json,
+	int accent_color, bool spoiler, json &out, std::string &error)
+{
+	json components;
+	// Discord caps a message at 40 components total; a single
+	// container holding more than that can never be sent.
+	if (!V2ParseArray(components_json, 40, "container components",
+			components, error))
+		return false;
+	for (auto const &component : components)
+	{
+		int type = 0;
+		if (!V2ComponentType(component, type) || type < 1 || type > 19)
+			return V2Fail(error,
+				"container components must be component objects "
+				"with a numeric \"type\"");
+		if (type == static_cast<int>(ComponentType::CONTAINER))
+			return V2Fail(error, "containers cannot be nested");
+	}
+	if (accent_color < -1 || accent_color > 0xFFFFFF)
+		return V2Fail(error,
+			"accent_color must be -1 (none) or 0x000000..0xFFFFFF");
+	out = {{"type", static_cast<int>(ComponentType::CONTAINER)},
+		{"components", components}};
+	if (accent_color >= 0)
+		out["accent_color"] = accent_color;
+	if (spoiler)
+		out["spoiler"] = true;
+	return true;
+}
