@@ -2850,7 +2850,9 @@ AMX_DEFINE_NATIVE_IMPL(DCC_CreateReaction, 2)
 	}
 
 	message->AddReaction(emoji);
-	EmojiManager::Get()->DeleteEmoji(emojid);
+	// The emoji handle stays owned by the caller (until
+	// DCC_DeleteEmoji), matching the wiki example that reuses
+	// the same handle for DCC_DeleteMessageReaction.
 	Logger::Get()->LogNative(samplog_LogLevel::DEBUG, "return value: '1'");
 	return 1;
 }

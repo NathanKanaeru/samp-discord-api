@@ -544,3 +544,23 @@ Entri awal di bawah sudah terbukti sebelum matriks ini dibuat (saat menyiapkan g
 ### Run 1 — 22 Des 2026 (open.mp 1.6.7 qemu-i386, guild testing)
 
 Gamemode uji 8 domain (message, channel, guild, emoji, interaction, automod, user, error): **429 PASS / 20 FAIL / 90 SKIP** dari uji yang terekseskusi. Domain interaction hang sesudah uji builder lokal (diinvestigasi), automod terlewat akibat bug watchdog gamemode uji (bukan plugin), keduanya diulang di run berikutnya. 20 FAIL ditriase per domain; status item matriks diperbarui sesudah uji ulang, bukan dari run ini saja. Catatan lingkungan: bucket PATCH channel Discord (2 edit/10 menit) dan widget.json membuat antrean REST plugin menunggu retry 429 sampai 120 detik per percobaan — perilaku retry benar, tetapi memblokir antrean di belakangnya.
+
+### Bug 4 — edit pesan legacy mengirim field `embed` singular
+
+- **Gejala:** `DCC_EditMessage` dengan embed: PATCH sukses untuk content, embed tidak pernah terpasang karena plugin mengirim `embed` (singular) yang diabaikan API v10.
+- **Perbaikan:** satu serializer `Embed::ToJson()` (field kosong diomit) dipakai edit pesan, kirim embed channel, dan embed interaction; ketiganya kini mengirim `embeds` array.
+
+### Bug 5 — `DCC_CreateReaction` menghapus handle emoji pemanggil
+
+- **Gejala:** handle emoji yang sama tidak valid lagi untuk `DCC_DeleteMessageReaction`/`DCC_DeleteEmoji` sesudah `DCC_CreateReaction`, bertentangan dengan contoh wiki repo sendiri.
+- **Perbaikan:** handle emoji tetap milik pemanggil sampai `DCC_DeleteEmoji`.
+
+### Bug 6 — RoleManager tidak dibuat sebelum gateway connect
+
+- **Gejala:** `roles[]` dari GUILD_CREATE dibuang, role count 0, `@everyone` tidak ter-cache sampai ada fetch role REST.
+- **Perbaikan:** `RoleManager::Get()` dibuat di inisialisasi sebelum `GuildManager`.
+
+### Bug 7 — cache soundboard guild tidak terisi + retry 429 terpotong 120 detik
+
+- **Gejala:** `GET /guilds/{id}/soundboard-sounds` berbentuk `{"items":[...]}` tetapi hook cache hanya menerima array root; `retry_after` 429 di-clamp 120 detik padahal bucket edit channel ±600 detik, sehingga retry prematur membakar kuota retry.
+- **Perbaikan:** hook menerima kedua bentuk; clamp retry_after dinaikkan ke 900 detik.

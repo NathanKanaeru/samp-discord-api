@@ -125,6 +125,34 @@ public:
 	{
 		return _fields;
 	}
+
+	// API v10 embed object; empty fields are omitted (Discord
+	// rejects "" urls/timestamps and {} thumbnail/image).
+	json ToJson()
+	{
+		json obj = json::object();
+		if (!_title.empty()) obj["title"] = _title;
+		if (!_description.empty()) obj["description"] = _description;
+		if (!_url.empty()) obj["url"] = _url;
+		if (!_timestamp.empty()) obj["timestamp"] = _timestamp;
+		obj["color"] = _color;
+		if (!_footer_text.empty() || !_footer_icon_url.empty())
+		{
+			obj["footer"] = json::object();
+			if (!_footer_text.empty()) obj["footer"]["text"] = _footer_text;
+			if (!_footer_icon_url.empty()) obj["footer"]["icon_url"] = _footer_icon_url;
+		}
+		if (!_thumbnail_url.empty()) obj["thumbnail"] = {{"url", _thumbnail_url}};
+		if (!_image_url.empty()) obj["image"] = {{"url", _image_url}};
+		if (!_fields.empty())
+		{
+			json arr = json::array();
+			for (auto const &f : _fields)
+				arr.push_back({{"name", f._name}, {"value", f._value}, {"inline", f._inline_}});
+			obj["fields"] = arr;
+		}
+		return obj;
+	}
 private:
 	std::string _title, _description, _url, _timestamp, _footer_text, _footer_icon_url, _thumbnail_url, _image_url;
 	int _color = 0;

@@ -312,39 +312,7 @@ void CommandInteraction::SendEmbed(EmbedId_t embedid, const std::string message,
 	if (!message.empty())
 		data["content"] = message;
 
-	data["embeds"][0] = json::object({
-			{ "title", embed->GetTitle() },
-			{ "description", embed->GetDescription() },
-			{ "url", embed->GetUrl() },
-			{ "timestamp", embed->GetTimestamp() },
-			{ "color", embed->GetColor() },
-			{ "footer", {
-				{"text", embed->GetFooterText()},
-				{"icon_url", embed->GetFooterIconUrl()},
-			} },
-			{ "thumbnail", json::object() },
-			{ "image", json::object() }
-		});
-
-	if (!embed->GetThumbnailUrl().empty())
-		data["embeds"][0]["thumbnail"]["url"] = embed->GetThumbnailUrl();
-
-	if (!embed->GetImageUrl().empty())
-		data["embeds"][0]["image"]["url"] = embed->GetImageUrl();
-
-	if (embed->GetFields().size())
-	{
-		json field_array = json::array();
-		for (const auto& i : embed->GetFields())
-		{
-			field_array.push_back({
-				{"name", i._name},
-				{"value", i._value},
-				{"inline", i._inline_}
-			});
-		}
-		data["embeds"][0]["fields"] = field_array;
-	}
+	data["embeds"][0] = embed->ToJson();
 
 	if (!rows.empty())
 	{

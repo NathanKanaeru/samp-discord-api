@@ -855,12 +855,12 @@ void Http::NetworkThreadFunc()
 						delay = std::chrono::milliseconds(
 							static_cast<long long>(std::llround(
 								std::max(0.0, std::min(
-									retry_after_seconds, 120.0))
+									retry_after_seconds, 900.0))
 								* 1000.0)));
 					}
 					else if (HeaderValue(response, "Retry-After", header))
 					{
-						ParseSecondsClamped(header, 120.0, delay);
+						ParseSecondsClamped(header, 900.0, delay);
 					}
 
 					TimePoint_t const until =

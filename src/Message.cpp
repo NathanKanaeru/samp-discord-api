@@ -365,53 +365,7 @@ bool Message::EditMessage(const std::string& msg, const EmbedId_t embedid)
 			return false;
 		}
 
-		data["embed"] =
-		{
-			{ "title", embed->GetTitle() },
-			{ "description", embed->GetDescription() },
-			{ "url", embed->GetUrl() },
-			{ "timestamp", embed->GetTimestamp() },
-			{ "color", embed->GetColor() },
-			{ "footer", {
-				{"text", embed->GetFooterText()},
-				//{"icon_url", embed->GetFooterIconUrl()},
-			}},
-			{"thumbnail", {
-				//{"url", embed->GetThumbnailUrl()}
-			}},
-			{"image", {
-				//{"url", embed->GetImageUrl()}
-			}}
-		};
-
-		if (!embed->GetThumbnailUrl().empty())
-		{
-			data["embed"]["thumbnail"] += {"url", embed->GetThumbnailUrl()};
-		}
-
-		if (!embed->GetFooterIconUrl().empty())
-		{
-			data["embed"]["footer"] += {"icon_url", embed->GetFooterIconUrl()};
-		}
-
-		if (!embed->GetImageUrl().empty())
-		{
-			data["embed"]["image"] += {"url", embed->GetImageUrl()};
-		}
-
-		if (embed->GetFields().size())
-		{
-			json field_array = json::array();
-			for (const auto& i : embed->GetFields())
-			{
-				field_array.push_back({
-					{"name", i._name},
-					{"value", i._value},
-					{"inline", i._inline_}
-					});
-			}
-			data["embed"]["fields"] = field_array;
-		}
+		data["embeds"] = json::array({embed->ToJson()});
 		EmbedManager::Get()->DeleteEmbed(embedid);
 	}
 

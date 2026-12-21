@@ -198,6 +198,9 @@ namespace
 		}
 		EmojiManager::Get()->Initialize(); // before Guild: emoji cache current inside guild forwards
 		InitializeAutomodHandlers();
+		// RoleManager must exist before GUILD_CREATE is processed,
+		// otherwise Guild::Update drops the whole roles[] array.
+		(void)RoleManager::Get();
 		GuildManager::Get()->Initialize();
 		UserManager::Get()->Initialize();
 		ChannelManager::Get()->Initialize();

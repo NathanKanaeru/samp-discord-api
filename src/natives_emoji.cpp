@@ -526,8 +526,12 @@ namespace
 	{
 		return [guild_id](unsigned int status, std::string const &body) {
 			json const data = ParseHookBody(status, body);
-			if (data.is_array() && EmojiManager::Peek() != nullptr)
-				EmojiManager::Peek()->ReplaceGuildSounds(guild_id, data);
+			// Guild sounds come as {"items":[...]}; default sounds
+			// are a bare array. Accept both shapes.
+			json const &sounds = data.is_object() && data.find("items") != data.end()
+				? data["items"] : data;
+			if (sounds.is_array() && EmojiManager::Peek() != nullptr)
+				EmojiManager::Peek()->ReplaceGuildSounds(guild_id, sounds);
 		};
 	}
 
@@ -1779,7 +1783,7 @@ AMX_DEFINE_NATIVE_IMPL(DCC_FetchSoundboardDefaultSounds, 2)
 
 // native bool:DCC_FetchGuildSoundboardSounds(const guild_id[],
 //     const callback[] = "", const format[] = "", {Float, _}:...);
-// Body is a JSON array of sound objects; the guild sound cache
+// Body is {"items":[sound objects]}; the guild sound cache
 // is replaced from it before the callback.
 AMX_DEFINE_NATIVE_IMPL(DCC_FetchGuildSoundboardSounds, 3)
 {
