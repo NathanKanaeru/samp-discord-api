@@ -1,6 +1,6 @@
 # Testing
 
-Status per master `c1a1fc3`. Dokumen ini jujur soal batasnya: yang
+Status per master `6ced01f` (gelombang C: 562 native / 81 forward). Dokumen ini jujur soal batasnya: yang
 terbukti otomatis hari ini hanya helper header-only dan mock gateway
 itu sendiri. Perilaku plugin terhadap gateway (zombie, op 9, close
 code, resume) **belum teruji runtime** — tidak ada token bot live yang
@@ -40,6 +40,19 @@ number_integer)` akan menolak field integer positif Discord. Pakai
 Yang **tidak** dicakup test otomatis: `Logger` (butuh fmt), semua
 `.cpp` (Bot/Http/WebSocket/natives), threading/dispatcher, REST,
 dan perilaku gateway. Hijau di sini bukan bukti plugin jalan.
+Khusus gelombang A–C: native domain bertipe (message/guild/channel/
+member/emoji/webhook/interaction/automod/application), REST generik +
+helper JSON, native bearer-token lobby, builder CDN, forward baru, dan
+config `discord_raw_gateway_events` / `discord_auto_defer_commands` /
+`discord_shard_id`+`discord_shard_count` /
+`discord_expose_voice_token` / `discord_gateway_compress` **belum
+teruji runtime sama sekali** — tidak ada uji bot live, tidak ada
+`pawncc` di VM dev sehingga `examples/*.pwn` hanya diperiksa visual
+terhadap signature di `discord-connector.inc.in`, dan mock di bawah
+tetap belum bisa dipakai plugin (usulan `discord_gateway_url` di
+bawah masih berlaku, belum diimplementasikan). Angka cakupan API ada
+di `docs/API-COVERAGE.md` (ledger, di-recount per gelombang) dan
+tidak diubah oleh dokumen ini.
 
 ## Mock gateway
 
@@ -141,5 +154,9 @@ ikut jalan di `tests/run-tests.sh`.
   alur dasar + close + zombie di sisi server.
 - **Belum terbukti:** seluruh perilaku plugin terhadap gateway
   (termasuk semua baris tabel skenario), REST/rate-limit, threading,
+  native/forward/config gelombang A–C, contoh Pawn (tanpa `pawncc`),
   dan apa pun yang butuh token bot live atau server game berjalan.
   Klaim di `docs/API-COVERAGE.md` tidak berubah oleh test ini.
+  Langkah berikutnya yang membuka bukti runtime tetap usulan
+  `discord_gateway_url` di atas, lalu uji bot live di server
+  SA-MP/open.mp sungguhan.

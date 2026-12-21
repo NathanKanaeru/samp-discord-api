@@ -20,10 +20,11 @@ This fork is under a stability + full-coverage upgrade. Coverage is tracked
 honestly in [docs/API-COVERAGE.md](docs/API-COVERAGE.md): every Discord API
 v10 REST endpoint, gateway event, and intent is enumerated and marked
 present / partial / missing. Current status (21 Dec 2026, after the
-emoji/sticker/soundboard, webhook/invite, interaction/command, and
-auto-moderation/scheduled-event/application/monetization/lobby domain
-wave): **88.4%** of 350 target
-items (291 present, 37 partial, 22 missing; partial counts half). The goal
+wave C full-field message/channel, interaction lifetime,
+application/Bearer, and voice dispatch + CDN/flags wave): **99.1%** of 349
+target items (343 present, 6 partial, 0 missing; partial counts half).
+Voice audio transport is tracked outside that ledger — see
+[docs/API-COVERAGE.md](docs/API-COVERAGE.md). The goal
 is 100% — the number only moves when an item is implemented and the build is
 green. Build instructions and the verified Linux recipe live in
 [docs/BUILDING.md](docs/BUILDING.md).

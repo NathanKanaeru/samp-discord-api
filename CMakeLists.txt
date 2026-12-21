@@ -136,6 +136,14 @@ else()
 	set(USING_OPENSSL_NO_CONAN FALSE)
 endif()
 
+# zlib for gateway zlib-stream transport compression (static, x86).
+# Conan OpenSSL already defines CONAN_PKG::zlib as a dependency;
+# only fetch it ourselves when that target does not exist yet
+# (system-OpenSSL builds).
+if(NOT TARGET CONAN_PKG::zlib)
+	add_conan_lib(CONAN_PKG::zlib zlib/1.3.1)
+endif()
+
 add_subdirectory(libs/log-core)
 add_subdirectory(src)
 

@@ -198,3 +198,7 @@ enum DCC_CommandOptionType
 ```
 
 Used by `DCC_AddCommandOption` and the `&type` out-parameter of `DCC_GetInteractionOption`. See [[Slash Commands]].
+
+## Extended (typed REST) natives
+
+The typed domains add their own constant groups in the `.inc` (message flags, reaction types, poll layout, guild verification/MFA/premium levels, audit-log action types, onboarding mode, role-connection metadata types, event-webhooks status, lobby member flags, intent bits `DCC_INTENT_*`). The shipped `discord-connector.inc` is the authoritative list; domain overview: [[Extended API]].

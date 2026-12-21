@@ -1,6 +1,6 @@
 # Callbacks
 
-Every event the connector forwards to your gamemode is listed here. Add the corresponding `public` function to start receiving it. The plugin uses `amx_FindPublic` so the callback is recognised automatically as long as the signature matches.
+Every event the connector forwards to your gamemode is listed here (**81 forwards** as of wave C; the grouped signature list at the end is complete). Add the corresponding `public` function to start receiving it. The plugin uses `amx_FindPublic` so the callback is recognised automatically as long as the signature matches.
 
 * [Format-string spec](#format-string-spec) — for variadic callback arguments.
 * [Channel events](#channel-events)
@@ -182,3 +182,129 @@ forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
 Fires once per slash command, button click, select-menu pick, or modal submission. The interaction handle is valid until the callback returns; use one of the responder natives (see [[Interactions]]) before then.
 
 For slash commands the dedicated callback you specified in `DCC_CreateCommand` is also invoked, alongside the generic `DCC_OnInteraction`. Use whichever fits your code structure better.
+
+---
+
+## All 81 forwards, grouped by domain
+Signatures exactly as declared in `discord-connector.inc`. `DCC_OnRawGatewayEvent` only fires with `discord_raw_gateway_events 1` in `server.cfg`, and the `token` in `DCC_OnVoiceServerUpdate` is `""` unless `discord_expose_voice_token 1` is set (see [[Extended API]]). Note the message forward is `DCC_OnMessageCreate`.
+
+### Core / handle-based (19)
+
+```pawn
+forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_InteractionType:type, const custom_id[]);
+forward DCC_OnRawGatewayEvent(const event[], const payload[]);
+forward DCC_OnChannelCreate(DCC_Channel:channel);
+forward DCC_OnChannelUpdate(DCC_Channel:channel);
+forward DCC_OnChannelDelete(DCC_Channel:channel);
+forward DCC_OnMessageCreate(DCC_Message:message);
+forward DCC_OnMessageDelete(DCC_Message:message);
+forward DCC_OnMessageReaction(DCC_Message:message, DCC_User:reaction_user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type);
+forward DCC_OnUserUpdate(DCC_User:user);
+forward DCC_OnGuildCreate(DCC_Guild:guild);
+forward DCC_OnGuildUpdate(DCC_Guild:guild);
+forward DCC_OnGuildDelete(DCC_Guild:guild);
+forward DCC_OnGuildMemberAdd(DCC_Guild:guild, DCC_User:user);
+forward DCC_OnGuildMemberUpdate(DCC_Guild:guild, DCC_User:user);
+forward DCC_OnGuildMemberVoiceUpdate(DCC_Guild:guild, DCC_User:user, DCC_Channel:channel);
+forward DCC_OnGuildMemberRemove(DCC_Guild:guild, DCC_User:user);
+forward DCC_OnGuildRoleCreate(DCC_Guild:guild, DCC_Role:role);
+forward DCC_OnGuildRoleUpdate(DCC_Guild:guild, DCC_Role:role);
+forward DCC_OnGuildRoleDelete(DCC_Guild:guild, DCC_Role:role);
+```
+
+### Message (8)
+
+```pawn
+forward DCC_OnMessageUpdate(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+forward DCC_OnMessageDeleteBulk(DCC_Channel:channel, DCC_Guild:guild, const channel_id[], const guild_id[], const message_ids[][DCC_ID_SIZE], count);
+forward DCC_OnChannelPinsUpdate(DCC_Channel:channel, DCC_Guild:guild, const channel_id[], const guild_id[], const last_pin_timestamp[]);
+forward DCC_OnMessagePollVoteAdd(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
+forward DCC_OnMessagePollVoteRemove(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
+forward DCC_OnTypingStart(DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const channel_id[], const guild_id[], const user_id[], timestamp);
+forward DCC_OnMessageDeleteEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+forward DCC_OnMessageReactionEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type, const message_id[], const channel_id[], const guild_id[], const user_id[], const emoji_id[], const emoji_name[], bool:burst, reaction_kind);
+```
+
+### Guild (16)
+
+```pawn
+forward DCC_OnGuildBanAdd(const guild_id[], const user_id[], const username[]);
+forward DCC_OnGuildBanRemove(const guild_id[], const user_id[], const username[]);
+forward DCC_OnGuildIntegrationsUpdate(const guild_id[]);
+forward DCC_OnIntegrationCreate(const guild_id[], const integration_id[], const name[], const type[]);
+forward DCC_OnIntegrationUpdate(const guild_id[], const integration_id[], const name[], const type[]);
+forward DCC_OnIntegrationDelete(const guild_id[], const integration_id[], const application_id[]);
+forward DCC_OnWebhooksUpdate(const guild_id[], const channel_id[]);
+forward DCC_OnInviteCreate(const guild_id[], const channel_id[], const code[], const inviter_id[], max_age, max_uses, bool:temporary, uses);
+forward DCC_OnInviteDelete(const guild_id[], const channel_id[], const code[]);
+forward DCC_OnGuildAuditLogEntryCreate(const guild_id[], const entry_id[], const user_id[], action_type, const target_id[], const reason[]);
+forward DCC_OnGuildEmojisUpdate(const guild_id[], emoji_count);
+forward DCC_OnGuildStickersUpdate(const guild_id[], sticker_count);
+forward DCC_OnVoiceServerUpdate(const guild_id[], const endpoint[], const token[]);
+forward DCC_OnVoiceChannelEffectSend(const guild_id[], const channel_id[], const user_id[], const emoji_id[], const emoji_name[], bool:emoji_animated, animation_type, animation_id, const sound_id[], Float:sound_volume);
+forward DCC_OnVoiceChannelStatusUpdate(const guild_id[], const channel_id[], const status[]);
+forward DCC_OnVoiceChannelStartTimeUpdate(const guild_id[], const channel_id[], const voice_start_time[]);
+```
+
+### Channel (9)
+
+```pawn
+forward DCC_OnThreadCreate(DCC_Channel:thread);
+forward DCC_OnThreadUpdate(DCC_Channel:thread);
+forward DCC_OnThreadDelete(DCC_Channel:thread);
+forward DCC_OnThreadListSync(DCC_Guild:guild, thread_count, member_count);
+forward DCC_OnThreadMemberUpdate(DCC_Channel:thread, const user_id[], flags);
+forward DCC_OnThreadMembersUpdate(DCC_Channel:thread, member_count, added_count, removed_count);
+forward DCC_OnStageInstanceCreate(DCC_Channel:channel, const topic[], privacy_level);
+forward DCC_OnStageInstanceUpdate(DCC_Channel:channel, const topic[], privacy_level);
+forward DCC_OnStageInstanceDelete(DCC_Channel:channel, const topic[], privacy_level);
+```
+
+### Member / user / role (2)
+
+```pawn
+forward DCC_OnVoiceStateUpdate(DCC_Guild:guild, DCC_User:user, DCC_Channel:channel, const guild_id[], const user_id[], const channel_id[], bool:mute, bool:deaf, bool:self_mute, bool:self_deaf, bool:self_stream, bool:self_video, bool:suppress, const request_to_speak_timestamp[], const session_id[]);
+forward DCC_OnPresenceUpdate(DCC_Guild:guild, DCC_User:user, const guild_id[], const user_id[], const status[], const activities_json[], const client_status_json[]);
+```
+
+### Emoji / sticker / soundboard (6)
+
+```pawn
+forward DCC_OnGuildSoundboardSoundCreate(const guild_id[], const sound_id[], const name[]);
+forward DCC_OnGuildSoundboardSoundUpdate(const guild_id[], const sound_id[], const name[]);
+forward DCC_OnGuildSoundboardSoundDelete(const guild_id[], const sound_id[]);
+forward DCC_OnGuildSoundboardSoundsUpdate(const guild_id[], sound_count);
+forward DCC_OnSoundboardSounds(const guild_id[], sound_count);
+forward DCC_OnChannelInfo(const guild_id[], const channels_json[]);
+```
+
+### Interaction / application command (6)
+
+```pawn
+forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user, const command_name[]);
+forward DCC_OnApplicationCommandPermissionsUpdate(const command_id[], const guild_id[], const permissions_json[]);
+forward DCC_OnReady(const session_id[], const resume_gateway_url[], const application_id[]);
+forward DCC_OnResumed();
+forward DCC_OnRateLimited(opcode, Float:retry_after, const guild_id[]);
+forward DCC_OnGuildMembersChunk(const guild_id[], chunk_index, chunk_count, const nonce[], member_count);
+```
+
+### AutoMod / scheduled events / application & lobby (15)
+
+```pawn
+forward DCC_OnAutoModerationRuleCreate(const guild_id[], const rule_id[], const name[], event_type, trigger_type, bool:enabled, const creator_id[]);
+forward DCC_OnAutoModerationRuleUpdate(const guild_id[], const rule_id[], const name[], event_type, trigger_type, bool:enabled, const creator_id[]);
+forward DCC_OnAutoModerationRuleDelete(const guild_id[], const rule_id[], const name[], event_type, trigger_type, bool:enabled, const creator_id[]);
+forward DCC_OnAutoModerationActionExecution(const guild_id[], const rule_id[], rule_trigger_type, const user_id[], const channel_id[], const message_id[], const alert_system_message_id[], const content[], const matched_keyword[], const matched_content[], action_type);
+forward DCC_OnGuildScheduledEventCreate(const guild_id[], const event_id[], const channel_id[], const creator_id[], const name[], entity_type, status, const scheduled_start_time[], const scheduled_end_time[], user_count);
+forward DCC_OnGuildScheduledEventUpdate(const guild_id[], const event_id[], const channel_id[], const creator_id[], const name[], entity_type, status, const scheduled_start_time[], const scheduled_end_time[], user_count);
+forward DCC_OnGuildScheduledEventDelete(const guild_id[], const event_id[], const channel_id[], const creator_id[], const name[], entity_type, status, const scheduled_start_time[], const scheduled_end_time[], user_count);
+forward DCC_OnGuildScheduledEventUserAdd(const guild_id[], const event_id[], const user_id[]);
+forward DCC_OnGuildScheduledEventUserRemove(const guild_id[], const event_id[], const user_id[]);
+forward DCC_OnEntitlementCreate(const entitlement_id[], const sku_id[], const application_id[], const user_id[], const guild_id[], type, bool:deleted, bool:consumed, const starts_at[], const ends_at[]);
+forward DCC_OnEntitlementUpdate(const entitlement_id[], const sku_id[], const application_id[], const user_id[], const guild_id[], type, bool:deleted, bool:consumed, const starts_at[], const ends_at[]);
+forward DCC_OnEntitlementDelete(const entitlement_id[], const sku_id[], const application_id[], const user_id[], const guild_id[], type, bool:deleted, bool:consumed, const starts_at[], const ends_at[]);
+forward DCC_OnSubscriptionCreate(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
+forward DCC_OnSubscriptionUpdate(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
+forward DCC_OnSubscriptionDelete(const subscription_id[], const user_id[], const sku_ids[], const entitlement_ids[], status, const current_period_start[], const current_period_end[], const canceled_at[]);
+```

@@ -32,6 +32,13 @@ public OnGameModeInit()
     // format arguments (here one integer tag).
     DCC_SendRestRequest("GET", "/users/@me", "", "OnRestBotInfo", "i", 42);
 
+    // Typed application-domain native (wave C): GET /gateway/bot.
+    // Informational only -- sharding itself is configured with
+    // discord_shard_id / discord_shard_count in server.cfg.
+    DCC_FetchGatewayBot("OnGatewayBotInfo");
+    printf("[DCC-Test] Auto-defer commands: %d (discord_auto_defer_commands)",
+        _:DCC_GetAutoDeferCommands());
+
     // Upload example (disabled: needs a real file on the server disk):
     // DCC_UploadRestFile("POST", "/channels/123456789012345678/messages",
     //     "{\"content\":\"see attachment\"}", "scriptfiles/report.txt",
@@ -49,6 +56,23 @@ public OnRestBotInfo(status, const body[], tag)
     DCC_JsonGetString(body, "username", username);
     printf("[DCC-Test] REST tag=%d status=%d id=%s username=%s bot=%d",
         tag, status, id, username, _:DCC_JsonGetBool(body, "bot"));
+    return 1;
+}
+
+forward OnGatewayBotInfo(status, const body[]);
+public OnGatewayBotInfo(status, const body[])
+{
+    printf("[DCC-Test] gateway/bot status=%d recommended shards=%d",
+        status, DCC_JsonGetInt(body, "shards"));
+    return 1;
+}
+
+// New forward (wave C). session_id / resume_gateway_url are not
+// printed: treat them as connection state, not log material.
+public DCC_OnReady(const session_id[], const resume_gateway_url[], const application_id[])
+{
+    #pragma unused session_id, resume_gateway_url
+    printf("[DCC-Test] Ready, application id=%s", application_id);
     return 1;
 }
 
@@ -162,8 +186,8 @@ public DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user, DCC_Interac
     return 1;
 }
 
-forward DCC_OnChannelMessage(DCC_Message:message);
-public DCC_OnChannelMessage(DCC_Message:message)
+// The plugin forward is DCC_OnMessageCreate (declared in the .inc).
+public DCC_OnMessageCreate(DCC_Message:message)
 {
     new DCC_User:author;
     DCC_GetMessageAuthor(message, author);
@@ -176,11 +200,29 @@ public DCC_OnChannelMessage(DCC_Message:message)
     new content[256];
     DCC_GetMessageContent(message, content);
 
+    new DCC_Channel:ch;
+    DCC_GetMessageChannel(message, ch);
+
     if (!strcmp(content, "!test-ping"))
     {
-        new DCC_Channel:ch;
-        DCC_GetMessageChannel(message, ch);
         DCC_SendChannelMessage(ch, "Pong! The connector is listening to standard chat messages as well.");
+    }
+    else if (!strcmp(content, "!test-poll"))
+    {
+        // Typed message-domain native: answers are '|' separated.
+        new channel_id[DCC_ID_SIZE];
+        DCC_GetChannelId(ch, channel_id);
+        DCC_CreatePollMessage(channel_id, "Tabs or spaces?", "Tabs|Spaces",
+            "", 24, false);
+    }
+    else if (!strcmp(content, "!test-avatar"))
+    {
+        // CDN URL builder: pure string building, no network.
+        new author_id[DCC_ID_SIZE], avatar_hash[64], url[256];
+        DCC_GetUserId(author, author_id);
+        DCC_GetUserAvatar(author, avatar_hash);
+        if (DCC_GetUserAvatarCdnUrl(author_id, avatar_hash, "", "", 128, url))
+            DCC_SendChannelMessage(ch, url);
     }
     return 1;
 }

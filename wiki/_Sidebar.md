@@ -1,6 +1,7 @@
 **Getting started**
 * [[Home]]
 * [[Getting Started]]
+* [[Extended API]]
 * [[Constants]]
 * [[Troubleshooting]]
 

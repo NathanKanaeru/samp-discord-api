@@ -187,3 +187,7 @@ DCC_CacheChannelMessage      (const channel_id[DCC_ID_SIZE],
                               const callback[] = "",
                               const format[]   = "", {Float,_}:...);
 ```
+
+## Extended (typed REST) natives
+
+Typed REST message natives (snowflake-id addressed): `DCC_FetchMessage`, `DCC_FetchChannelMessages`, `DCC_SendMessageEx`, `DCC_SendMessageWithAttachment`, `DCC_CreatePollMessage`, `DCC_EditMessageById`, `DCC_DeleteMessageById`, `DCC_BulkDeleteMessages`, `DCC_CrosspostMessage`, pin/unpin + `DCC_FetchChannelPins`, reaction add/remove/fetch, poll voters/end, and cached-field getters (`DCC_GetMessageType`, `DCC_IsMessagePinned`, timestamps, flags, attachment/embed counts, `DCC_HasMessagePoll`). New forwards include `DCC_OnMessageUpdate`, `DCC_OnMessageDeleteBulk`, `DCC_OnChannelPinsUpdate`, poll-vote and typing events. Conventions: [[Extended API]].

@@ -194,3 +194,7 @@ DCC_SetChannelNsfw          (DCC_Channel:ch, bool:is_nsfw);
 DCC_SetChannelParentCategory(DCC_Channel:ch, DCC_Channel:parent_category);
 DCC_DeleteChannel           (DCC_Channel:ch);
 ```
+
+## Extended (typed REST) natives
+
+Typed REST channel natives: `DCC_FetchChannel`, `DCC_ModifyChannel`/`DCC_ModifyThread`/`DCC_ModifyForumChannel`, `DCC_DeleteChannelEx`, permission overwrites, channel invites, `DCC_FollowAnnouncementChannel`, threads (create/join/leave/members/archived lists), stage instances, and cached-field getters (bitrate, user limit, slowmode, flags, archived/locked, owner/parent id). Forwards: thread + stage-instance create/update/delete and member sync events. Conventions: [[Extended API]].

@@ -30,7 +30,7 @@ That is enough to load the plugin. Everything that follows is reactive: callback
 ## 3. Reading a message
 
 ```pawn
-public DCC_OnChannelMessage(DCC_Message:message)
+public DCC_OnMessageCreate(DCC_Message:message)
 {
     new DCC_User:author;
     DCC_GetMessageAuthor(message, author);
@@ -225,5 +225,6 @@ For modals with select menus and file uploads, see [[Modals]].
 * [[Slash Commands]] — sub-commands, option types, mention parsing.
 * [[Message Components]] / [[Modals]] — interactive UIs.
 * [[Interactions]] — every way to read submission data.
+* [[Extended API]] — typed REST domains (562 natives / 81 forwards), generic REST/JSON, CDN builders, extra `server.cfg` keys.
 * [[Callbacks]] — every event you can listen to.
 * [[Troubleshooting]] — when something does not behave as expected.

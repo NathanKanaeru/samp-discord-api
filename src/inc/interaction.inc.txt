@@ -137,11 +137,23 @@ native bool:DCC_FetchApplicationCommandPermissions(const guild_id[], const comma
 // "[]" clears all overwrites. Discord requires the
 // applications.commands.permissions.update OAuth2 scope for these
 // edits; with a plain bot token it may answer 403 (the status and
-// body still reach the callback).
+// body still reach the callback) -- use the *Ex bearer twins
+// below with a user OAuth2 token for the documented form.
 native bool:DCC_EditApplicationCommandPermissions(const guild_id[], const command_id[], const permissions_json[], const callback[] = "", const format[] = "", {Float, _}:...);
 // PUT overwrites for several commands at once:
 //   "[{\"id\":\"<command snowflake>\",\"permissions\":[...]}, ...]"
 native bool:DCC_BulkEditGuildCommandPermissions(const guild_id[], const permissions_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// [Bearer] Wave D1 twins of the two PUTs above, authorized
+// with the user's OAuth2 access token (scope
+// applications.commands.permissions.update) instead of the bot
+// token -- the form Discord documents for these endpoints; the
+// bot-token natives above may answer 403. bearer_token is
+// required (1-512 chars, OAuth2 charset), is never logged, and
+// is not stored by the plugin: obtaining/refreshing user
+// tokens (and storing them safely) is the gamemode's job. The
+// plugin does not run the OAuth2 flow.
+native bool:DCC_ModifyApplicationCommandPermissionsEx(const guild_id[], const command_id[], const permissions_json[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_ModifyGuildApplicationCommandPermissionsEx(const guild_id[], const permissions_json[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
 
 // ---- interaction initial response ----
 // POST the initial response. data_json is the callback data object
@@ -165,6 +177,15 @@ native bool:DCC_UpdateInteractionMessage(DCC_Interaction:interaction, const data
 // at most 25 {"name","value"} objects, e.g.
 //   "[{\"name\":\"Los Santos\",\"value\":\"ls\"}]"
 native bool:DCC_SendInteractionAutocomplete(DCC_Interaction:interaction, const choices_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+// Typed choice builders: each writes one {"name","value"}
+// choice object as JSON text into dest (name 1-100 chars;
+// string value up to 100 chars). Compose the choices array by
+// splicing ("[" + a + "," + b + "]", at most 25) and pass it
+// to DCC_SendInteractionAutocomplete -- no hand-escaping.
+// name_localizations are not covered; use raw choices_json
+// for those.
+native bool:DCC_BuildAutocompleteChoice(const name[], const value[], dest[], max_size = sizeof dest);
+native bool:DCC_BuildAutocompleteChoiceInt(const name[], value, dest[], max_size = sizeof dest);
 // Type 9: modal from raw JSON {"title","custom_id","components"}
 // (DCC_SendInteractionModal remains the pawn-object variant).
 native bool:DCC_SendInteractionModalJson(DCC_Interaction:interaction, const modal_json[], const callback[] = "", const format[] = "", {Float, _}:...);
@@ -219,6 +240,32 @@ native bool:DCC_GetInteractionEntitlements(DCC_Interaction:interaction, dest[], 
 // integration type ("0" guild install, "1" user install) to the
 // owning guild/user snowflake ("{}" when absent).
 native bool:DCC_GetInteractionAuthorizingOwners(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// Raw interaction "data" object as JSON text, cached at
+// delivery and retained for the interaction's 15-minute
+// lifetime: commands/autocomplete carry {id, name, type,
+// options, resolved, target_id?}, components/modal submits
+// {custom_id, component_type, values, components, resolved}.
+// Read fields with the DCC_Json* helpers. The interaction
+// token is a top-level field and never part of this text.
+// False when the id is invalid, the payload had no data
+// object, the data exceeded the 64 KiB cache cap, or dest is
+// too small (never truncated; the log states the needed size
+// -- size dest generously, e.g. 8192, when resolved data is
+// expected).
+native bool:DCC_GetInteractionDataJson(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// Same, restricted to application-command (type 2) and
+// autocomplete (type 4) interactions: read the raw
+// options/resolved tree (nested sub-command options, focused
+// flag, resolved user/member/role/channel/message/attachment
+// maps) exactly as Discord sent it.
+native bool:DCC_GetInteractionCommandJson(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// application.flags from the READY dispatch (refreshed every
+// READY; also filled by the application fetch), e.g.
+// DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT (constants in
+// the guild fragment). False before the first READY (flags
+// unknown, distinct from a genuine 0). Low 32 bits only --
+// every defined application flag lives there.
+native bool:DCC_GetBotApplicationFlags(&flags);
 
 // ---- auto-defer toggle ----
 // Runtime override of server.cfg discord_auto_defer_commands;

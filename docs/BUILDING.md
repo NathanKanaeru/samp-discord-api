@@ -41,7 +41,11 @@ export CONAN_CACERT_PATH="$HOME/tools/dcc-ca-bundle.pem"
 ./setup-build.sh --build --force-conan-openssl
 ```
 
-Hasil: exit 0, 40/40 target, `discord-connector.so` ELF 32-bit 11 MB
-(belum di-strip), `.inc` tergenerate dengan 145 native + 18 forward.
+Hasil saat itu: exit 0, 40/40 target, `discord-connector.so` ELF
+32-bit 11 MB (belum di-strip), `.inc` tergenerate dengan 145 native +
+18 forward. Catatan gelombang D3: permukaan sekarang 562 native + 81
+forward (`discord-connector.inc.in` per `6ced01f`); resep di atas
+tidak dijalankan ulang untuk gelombang dokumentasi ini, jadi angka
+artefak di atas adalah hasil build lama, bukan klaim build terbaru.
 Build pertama ±12 menit (compile OpenSSL+fmt dari Conan); build berikutnya
 inkremental jauh lebih cepat karena cache Conan di `~/.conan`.

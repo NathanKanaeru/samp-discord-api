@@ -304,3 +304,60 @@ public DCC_OnPresenceUpdate(DCC_Guild:guild, DCC_User:user,
 	#pragma unused guild, user
 	return 1;
 }
+
+// ---- wave D2: full presence, member presence, shard ----
+// Call from OnGameModeInit (or anywhere); the last presence
+// set through any presence native is replayed after
+// reconnect, so set it once.
+stock ExampleFullPresence()
+{
+	// Rich presence with assets/party/buttons. Asset keys
+	// belong to application_id; replace both with your
+	// Discord application's id and uploaded asset names.
+	DCC_SetBotActivityFull(DCC_ACTIVITY_PLAYING, "Los Santos",
+		"In a session", "Ranked match", "", "", "", 0, 0,
+		"map_los_santos", "Los Santos", "logo", "Djava",
+		"party-1", 3, 8, "", "", "",
+		"Join server", "https://example.com/join",
+		"Website", "https://example.com",
+		DCC_ACTIVITY_FLAG_INSTANCE, true,
+		"111111111111111111", _:ONLINE);
+
+	// Same thing as JSON (patch semantics: this only
+	// changes the status, the activity above stays).
+	DCC_SetBotPresenceJson("{\"status\":\"idle\"}");
+	// Full JSON form; timestamps are unix milliseconds.
+	// DCC_SetBotPresenceJson("{\"status\":\"online\",\"afk\":false,"
+	//     "\"activities\":[{\"name\":\"Los Santos\",\"type\":0,"
+	//     "\"details\":\"Ranked match\","
+	//     "\"assets\":{\"large_image\":\"map_los_santos\"},"
+	//     "\"party\":{\"id\":\"party-1\",\"size\":[3,8]},"
+	//     "\"buttons\":[{\"label\":\"Join server\","
+	//     "\"url\":\"https://example.com/join\"}]}]}");
+	// Clear the activity again:
+	// DCC_SetBotPresenceJson("{\"activities\":[]}");
+
+	new shard_id, shard_count;
+	if (DCC_GetShardInfo(shard_id, shard_count))
+		printf("[gateway] shard %d of %d", shard_id, shard_count);
+	return 1;
+}
+
+// Fires after DCC_OnGuildMembersChunk for the same chunk;
+// the presence cache is already filled, so the getters
+// answer here. Ask for presences with
+// DCC_RequestGuildMembers(guild_id, "", 0, true, "nonce").
+public DCC_OnGuildMembersChunkEx(const guild_id[],
+	chunk_index, chunk_count, const nonce[], member_count,
+	presence_count, not_found_count)
+{
+	printf("[chunk] guild=%s %d/%d nonce=%s members=%d "
+		"presences=%d not_found=%d", guild_id, chunk_index,
+		chunk_count, nonce, member_count, presence_count,
+		not_found_count);
+	new status[16];
+	if (DCC_GetMemberPresenceStatus(guild_id, EXAMPLE_USER_ID,
+			status))
+		printf("[chunk] example user presence: %s", status);
+	return 1;
+}

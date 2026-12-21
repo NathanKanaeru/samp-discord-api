@@ -109,3 +109,7 @@ DCC_Channel:DCC_GetCreatedPrivateChannel();
 // misc
 DCC_EscapeMarkdown(const src[], dest[], max_size = sizeof dest);
 ```
+
+## Extended (typed REST) natives
+
+Application/gateway natives: `DCC_FetchCurrentApplication`, `DCC_ModifyCurrentApplication`, `DCC_FetchOAuth2CurrentApplication`, event-webhooks fields, application identities, role-connection metadata schema, SKUs/entitlements/subscriptions, lobbies (bearer-token `*Ex` variants), and `DCC_FetchGateway` / `DCC_FetchGatewayBot`. `DCC_SetBotActivityEx` sets a typed activity. See [[Extended API]].

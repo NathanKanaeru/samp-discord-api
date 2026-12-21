@@ -220,3 +220,7 @@ DCC_SendInteractionModal  (DCC_Interaction:i, DCC_Modal:modal);
 forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
                           DCC_InteractionType:type, const custom_id[]);
 ```
+
+## Extended (typed REST) natives
+
+Typed interaction natives: application-command CRUD + bulk overwrite, guild/application command permissions, interaction responses (create/defer/update/autocomplete/modal-JSON), original-response and followup fetch/edit/delete, Components-V2 JSON builders (`DCC_BuildTextDisplayComponent` … `DCC_BuildContainerComponent`), and field getters (type, id, focused option, locale, resolved data, entitlements, authorizing owners). Auto-defer is controlled by `discord_auto_defer_commands` / `DCC_SetAutoDeferCommands`. Forwards: `DCC_OnAutocomplete`, `DCC_OnApplicationCommandPermissionsUpdate`. See [[Extended API]].

@@ -118,3 +118,7 @@ DCC_DeleteMessageReaction(DCC_Message:message, DCC_Emoji:reaction_emoji = DCC_Em
 forward DCC_OnMessageReaction(DCC_Message:message, DCC_User:reaction_user,
                               DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type);
 ```
+
+## Extended (typed REST) natives
+
+Typed REST emoji/sticker/soundboard natives: guild emoji + sticker CRUD, sticker packs, soundboard default/guild sounds (create/modify/delete/send/request), application emoji CRUD, cached getters, and `DCC_GetEmojiCdnUrl` / `DCC_GetStickerCdnUrl`. Reaction REST natives (`DCC_AddMessageReaction`, remove own/user/emoji/all, `DCC_FetchMessageReactions`) are in the message domain. See [[Extended API]].

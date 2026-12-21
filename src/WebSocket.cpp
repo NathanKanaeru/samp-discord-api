@@ -3,12 +3,17 @@
 #include "sdk.hpp"
 #include "utils.hpp"
 #include "SampConfigReader.hpp"
+#include "Bot.hpp"
+#include "PawnDispatcher.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <zlib.h>
 
 #include <boost/version.hpp>
 #if BOOST_VERSION >= 107300
@@ -131,6 +136,31 @@ bool ParseConfigBoolValue(std::string const &value)
 	return v == "1" || v == "true" || v == "yes" || v == "on";
 }
 
+// Presence status strings Discord sends in presences[] /
+// PRESENCE_UPDATE (wave D2 member presence cache).
+bool IsPresenceStatusString(std::string const &status)
+{
+	return status == "online" || status == "idle"
+		|| status == "dnd" || status == "invisible"
+		|| status == "offline";
+}
+
+// Compact JSON for one presence sub-object, capped at 8 KiB
+// like DCC_OnPresenceUpdate (a capped value is a JSON
+// prefix, not valid JSON). fallback when absent/mistyped.
+std::string DumpPresencePart(json const &data, const char *key,
+	const char *fallback)
+{
+	std::string text = fallback;
+	json const *value = utils::FindJsonValue(data, key);
+	if (value != nullptr
+		&& (value->is_array() || value->is_object()))
+		utils::TryDumpJson(*value, text);
+	if (text.size() > 8192)
+		text.resize(8192);
+	return text;
+}
+
 } // anonymous namespace
 
 WebSocket::WebSocket() :
@@ -246,11 +276,11 @@ void WebSocket::Initialize(std::string token, std::string gateway_url, int inten
 				&& shard_id < shard_count;
 			if (ok)
 			{
-				_shardId = shard_id;
-				_shardCount = shard_count;
+				_shardId.store(shard_id);
+				_shardCount.store(shard_count);
 				Logger::Get()->Log(samplog_LogLevel::INFO,
 					"gateway shard [{}, {}] (one shard per "
-					"process)", _shardId, _shardCount);
+					"process)", _shardId.load(), _shardCount.load());
 			}
 			else
 			{
@@ -263,25 +293,152 @@ void WebSocket::Initialize(std::string token, std::string gateway_url, int inten
 		}
 	}
 
-	// zlib-stream transport compression is NOT implemented:
-	// this build links no zlib (boost:zlib=False) and a
-	// hand-rolled shared-context inflater that is wrong would
-	// corrupt every dispatch after the first, which is worse
-	// than no compression. The identify therefore always
-	// sends "compress": false; warn loudly if the operator
-	// asked for it so the setting is not silently ignored.
+	// zlib-stream transport compression (opt-in):
+	// server.cfg discord_gateway_compress 1 appends
+	// &compress=zlib-stream to the gateway URL and binary
+	// frames are inflated in OnRead with one shared-context
+	// z_stream per connection. Default off (uncompressed),
+	// matching discord.js' default. The identify payload's
+	// own "compress" field stays false: that flag is the
+	// legacy per-payload compression, separate from the
+	// transport compression selected by the URL parameter.
 	{
 		std::string compress_str;
-		if (SampConfigReader::Get()->GetVar(
+		_compress = SampConfigReader::Get()->GetVar(
 				"discord_gateway_compress", compress_str)
-			&& ParseConfigBoolValue(compress_str))
+			&& ParseConfigBoolValue(compress_str);
+		if (_compress)
+			Logger::Get()->Log(samplog_LogLevel::INFO,
+				"discord_gateway_compress is on: connecting with "
+				"zlib-stream transport compression");
+	}
+
+	// Member presence cache + chunk forward (wave D2). The
+	// GUILD_MEMBERS_CHUNK cache fill lives in Guild.cpp and
+	// the DCC_OnGuildMembersChunk forward in Command.cpp;
+	// neither surfaces the chunk's "presences" array. The
+	// event map is a multimap, so this third handler runs
+	// alongside them (registered last, in Initialize, so its
+	// PawnDispatcher item is queued after the member-cache
+	// fill and the older forward): it stores each presence
+	// in ThisBot's cache BEFORE firing
+	// DCC_OnGuildMembersChunkEx, so
+	// DCC_GetMemberPresenceStatus already answers inside
+	// that forward. A second PRESENCE_UPDATE handler (cache
+	// only, no forward) keeps entries fresh between chunks;
+	// Guild/User handlers keep firing their forwards as
+	// before. Extraction/validation runs on the network
+	// thread; cache mutation + forward on the main thread.
+	RegisterEvent(Event::GUILD_MEMBERS_CHUNK,
+		[](json const &data)
+	{
+		Snowflake_t guild_id;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::IsValidSnowflake(guild_id))
+			return; // Guild/Command handlers log this already
+		std::int64_t chunk_index = 0;
+		std::int64_t chunk_count = 0;
+		utils::TryGetJsonInt(data, "chunk_index", chunk_index);
+		utils::TryGetJsonInt(data, "chunk_count", chunk_count);
+		std::string nonce;
+		utils::TryGetJsonString(data, "nonce", nonce);
+		int member_count = 0;
+		int presence_count = 0;
+		int not_found_count = 0;
+		json members;
+		if (utils::TryGetJsonArray(data, "members", members))
+			member_count = static_cast<int>(members.size());
+		json not_found;
+		if (utils::TryGetJsonArray(data, "not_found", not_found))
+			not_found_count = static_cast<int>(not_found.size());
+
+		struct Entry
+		{
+			std::string member_id;
+			ThisBot::MemberPresence presence;
+		};
+		std::vector<Entry> entries;
+		json presences;
+		if (utils::TryGetJsonArray(data, "presences", presences))
+		{
+			presence_count = static_cast<int>(presences.size());
+			entries.reserve(presences.size());
+			for (auto const &p : presences)
+			{
+				Entry entry;
+				if (!p.is_object()
+					|| !utils::TryGetJsonValue(p,
+						entry.member_id, "user", "id")
+					|| !utils::IsValidSnowflake(entry.member_id)
+					|| !utils::TryGetJsonString(p, "status",
+						entry.presence.status)
+					|| !IsPresenceStatusString(
+						entry.presence.status))
+					continue; // counted, but not cached
+				entry.presence.activities_json =
+					DumpPresencePart(p, "activities", "[]");
+				entry.presence.client_status_json =
+					DumpPresencePart(p, "client_status", "{}");
+				entries.push_back(std::move(entry));
+			}
+		}
+
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher == nullptr
+			|| !dispatcher->Dispatch(
+				[guild_id, chunk_index, chunk_count, nonce,
+					member_count, presence_count,
+					not_found_count, entries]()
+		{
+			for (auto const &entry : entries)
+				ThisBot::Get()->NoteMemberPresence(guild_id,
+					entry.member_id, entry.presence);
+			// forward DCC_OnGuildMembersChunkEx(
+			//     const guild_id[], chunk_index, chunk_count,
+			//     const nonce[], member_count,
+			//     presence_count, not_found_count);
+			pawn_cb::Error error;
+			pawn_cb::Callback::CallFirst(error,
+				"DCC_OnGuildMembersChunkEx", guild_id.c_str(),
+				static_cast<int>(chunk_index),
+				static_cast<int>(chunk_count), nonce.c_str(),
+				member_count, presence_count, not_found_count);
+		}))
 		{
 			Logger::Get()->Log(samplog_LogLevel::WARNING,
-				"discord_gateway_compress is set but zlib-stream "
-				"compression is not implemented in this build; "
-				"connecting uncompressed");
+				"DCC_OnGuildMembersChunkEx dispatch dropped "
+				"(dispatcher full/stopped)");
 		}
-	}
+	});
+
+	RegisterEvent(Event::PRESENCE_UPDATE,
+		[](json const &data)
+	{
+		Snowflake_t guild_id;
+		Snowflake_t user_id;
+		std::string status;
+		if (!utils::TryGetJsonString(data, "guild_id", guild_id)
+			|| !utils::IsValidSnowflake(guild_id)
+			|| !utils::TryGetJsonValue(data, user_id, "user", "id")
+			|| !utils::IsValidSnowflake(user_id)
+			|| !utils::TryGetJsonString(data, "status", status)
+			|| !IsPresenceStatusString(status))
+			return; // DM presence or malformed; others log it
+		ThisBot::MemberPresence presence;
+		presence.status = status;
+		presence.activities_json =
+			DumpPresencePart(data, "activities", "[]");
+		presence.client_status_json =
+			DumpPresencePart(data, "client_status", "{}");
+		PawnDispatcher *dispatcher = PawnDispatcher::Peek();
+		if (dispatcher != nullptr)
+			dispatcher->Dispatch(
+				[guild_id, user_id, presence]()
+		{
+			ThisBot::Get()->NoteMemberPresence(guild_id,
+				user_id, presence);
+		});
+	});
 
 	// Queued behind any RegisterEvent posts made before Initialize(), so
 	// handlers are in place before the first payload can arrive.
@@ -359,6 +516,19 @@ void WebSocket::StartConnect()
 	else if (_gatewayUrl.find("://") != std::string::npos)
 	{
 		ParseGatewayUrl(_gatewayUrl, _currentHost, _currentPort, _currentPath);
+	}
+
+	if (_compress
+		&& _currentPath.find("compress=") == std::string::npos)
+		_currentPath += "&compress=zlib-stream";
+	// Fresh shared-context inflater for this connection; the
+	// previous connection's context must never leak into it.
+	_zlibBuffer.clear();
+	if (_inflateState != nullptr)
+	{
+		inflateEnd(static_cast<z_stream *>(_inflateState));
+		delete static_cast<z_stream *>(_inflateState);
+		_inflateState = nullptr;
 	}
 
 	try
@@ -912,6 +1082,93 @@ void WebSocket::OnRead(std::uint64_t generation,
 	{
 		std::string text = beast::buffers_to_string(buffer->data());
 		buffer->clear();
+
+		if (_compress && stream->got_binary())
+		{
+			// zlib-stream: binary chunks accumulate until the
+			// 0x0000FFFF flush suffix, then inflate with the
+			// connection's shared context (never reset between
+			// messages). A chunk without the suffix is not a
+			// complete message yet: keep buffering, read more.
+			_zlibBuffer += text;
+			if (_zlibBuffer.size() > MAX_READ_MESSAGE_BYTES)
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"Discord gateway compressed buffer exceeded {} "
+					"bytes; reconnecting cleanly",
+					MAX_READ_MESSAGE_BYTES);
+				TerminateConnection(generation, true, 0, false, false);
+				return;
+			}
+			static const char kFlushSuffix[4] =
+				{ 0x00, 0x00, static_cast<char>(0xFF),
+				  static_cast<char>(0xFF) };
+			if (_zlibBuffer.size() < 4
+				|| _zlibBuffer.compare(_zlibBuffer.size() - 4, 4,
+					kFlushSuffix, 4) != 0)
+			{
+				Read(generation, stream, buffer);
+				return;
+			}
+			if (_inflateState == nullptr)
+			{
+				z_stream *zs = new z_stream();
+				std::memset(zs, 0, sizeof(z_stream));
+				if (inflateInit(zs) != Z_OK)
+				{
+					delete zs;
+					Logger::Get()->Log(samplog_LogLevel::ERROR,
+						"zlib inflateInit failed; reconnecting "
+						"cleanly");
+					TerminateConnection(generation, true, 0,
+						false, false);
+					return;
+				}
+				_inflateState = zs;
+			}
+			z_stream *zs = static_cast<z_stream *>(_inflateState);
+			zs->next_in = reinterpret_cast<Bytef *>(
+				const_cast<char *>(_zlibBuffer.data()));
+			zs->avail_in =
+				static_cast<uInt>(_zlibBuffer.size());
+			std::string inflated;
+			char chunk[16384];
+			int zret = Z_OK;
+			while (zret == Z_OK)
+			{
+				zs->next_out =
+					reinterpret_cast<Bytef *>(chunk);
+				zs->avail_out = sizeof(chunk);
+				zret = inflate(zs, Z_SYNC_FLUSH);
+				const std::size_t produced =
+					sizeof(chunk) - zs->avail_out;
+				inflated.append(chunk, produced);
+				if (inflated.size() > MAX_READ_MESSAGE_BYTES)
+				{
+					Logger::Get()->Log(samplog_LogLevel::ERROR,
+						"Discord gateway inflated message "
+						"exceeded {} bytes; reconnecting "
+						"cleanly", MAX_READ_MESSAGE_BYTES);
+					TerminateConnection(generation, true, 0,
+							false, false);
+					return;
+				}
+				if (produced == 0 && zs->avail_in == 0)
+					break;
+			}
+			_zlibBuffer.clear();
+			if (zret != Z_OK && zret != Z_BUF_ERROR
+				&& zret != Z_STREAM_END)
+			{
+				Logger::Get()->Log(samplog_LogLevel::ERROR,
+					"zlib inflate failed ({}); reconnecting "
+					"cleanly", zret);
+				TerminateConnection(generation, true, 0, false,
+					false);
+				return;
+			}
+			text = std::move(inflated);
+		}
 
 		json result = json::parse(text);
 		if (!result.is_object())
@@ -1498,9 +1755,9 @@ void WebSocket::Identify()
 		{ "op", 2 },
 		{ "d",{
 			{ "token", _apiToken },
-			// Always false: zlib-stream is not implemented
-			// (see Initialize); never claim a compression
-			// the read path cannot decode.
+			// Legacy per-payload compression stays off;
+			// transport zlib-stream is selected by the
+			// gateway URL parameter (see Initialize).
 			{ "compress", false },
 			{ "intents", _intents },
 			{ "large_threshold", LARGE_THRESHOLD_NUMBER },
@@ -1509,7 +1766,7 @@ void WebSocket::Identify()
 			// below the 2500-guild threshold). One process
 			// serves one shard; a sharded bot runs one server
 			// process per shard id with the same count.
-			{ "shard", json::array({ _shardId, _shardCount }) },
+			{ "shard", json::array({ _shardId.load(), _shardCount.load() }) },
 			{ "presence", presence },
 			// Modern property names (the $-prefixed forms are
 			// the legacy user-client spelling).
@@ -1823,15 +2080,27 @@ void WebSocket::UpdateStatus(std::string const &status,
 void WebSocket::UpdatePresence(std::string const &status,
 	json const &activities)
 {
+	json presence = {
+		{ "since", nullptr },
+		{ "activities", activities.is_array()
+			? activities : json::array() },
+		{ "status", status },
+		{ "afk", false },
+	};
+	UpdatePresenceFull(presence);
+}
+
+void WebSocket::UpdatePresenceFull(json const &presence)
+{
+	if (!presence.is_object())
+	{
+		Logger::Get()->Log(samplog_LogLevel::ERROR,
+			"UpdatePresenceFull: presence is not an object");
+		return;
+	}
 	json payload = {
 		{ "op", 3 },
-		{ "d", {
-			{ "since", nullptr },
-			{ "activities", activities.is_array()
-				? activities : json::array() },
-			{ "status", status },
-			{ "afk", false },
-		} }
+		{ "d", presence }
 	};
 
 	std::string data;
@@ -1849,7 +2118,8 @@ void WebSocket::UpdatePresence(std::string const &status,
 	asio::post(_strand, [this, data = std::move(data)]() mutable
 	{
 		// Remember it even while disconnected; ReplayPresence() sends it
-		// after the next READY/RESUMED.
+		// after the next READY/RESUMED, and Identify() reuses
+		// its "d" as the initial presence.
 		_lastPresencePayload = data;
 		EnqueueWrite(WriteKind::Presence, std::move(data));
 	});

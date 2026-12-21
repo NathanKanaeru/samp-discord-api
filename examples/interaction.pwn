@@ -88,6 +88,24 @@ public OnGameModeInit()
 		"[{\"id\":\"" EXAMPLE_ROLE_ID "\",\"type\":1,"
 		"\"permission\":true}]",
 		"OnRestDone", "s", "edit permissions");
+	// The documented form of the permission PUTs needs a user
+	// OAuth2 token (scope
+	// applications.commands.permissions.update) instead of the
+	// bot token -- the *Ex twins take it as bearer_token. The
+	// gamemode obtains/stores user tokens itself; never
+	// hardcode one here.
+	// new user_token[128] = "..."; // from your OAuth2 flow
+	// DCC_ModifyApplicationCommandPermissionsEx(EXAMPLE_GUILD_ID,
+	//     EXAMPLE_COMMAND_ID,
+	//     "[{\"id\":\"" EXAMPLE_ROLE_ID "\",\"type\":1,"
+	//     "\"permission\":true}]",
+	//     user_token, "OnRestDone", "s", "edit permissions (bearer)");
+	// DCC_ModifyGuildApplicationCommandPermissionsEx(
+	//     EXAMPLE_GUILD_ID,
+	//     "[{\"id\":\"" EXAMPLE_COMMAND_ID "\",\"permissions\":"
+	//     "[{\"id\":\"" EXAMPLE_ROLE_ID "\",\"type\":1,"
+	//     "\"permission\":true}]}]",
+	//     user_token, "OnRestDone", "s", "bulk permissions (bearer)");
 }
 
 // Autocomplete for the /city name option: answer inside the
@@ -102,11 +120,18 @@ public DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user,
 		return 1;
 
 	// A real gamemode filters its own list by `value` here.
+	// Typed builders produce one choice object each; splice
+	// them into the array (at most 25 choices).
+	new choice_a[128], choice_b[128], choice_c[128];
+	DCC_BuildAutocompleteChoice("Los Santos", "ls",
+		choice_a, sizeof choice_a);
+	DCC_BuildAutocompleteChoice("San Fierro", "sf",
+		choice_b, sizeof choice_b);
+	DCC_BuildAutocompleteChoice("Las Venturas", "lv",
+		choice_c, sizeof choice_c);
 	new choices[512];
-	format(choices, sizeof choices,
-		"[{\"name\":\"Los Santos\",\"value\":\"ls\"},"
-		"{\"name\":\"San Fierro\",\"value\":\"sf\"},"
-		"{\"name\":\"Las Venturas\",\"value\":\"lv\"}]");
+	format(choices, sizeof choices, "[%s,%s,%s]",
+		choice_a, choice_b, choice_c);
 	DCC_SendInteractionAutocomplete(interaction, choices,
 		"OnRestDone", "s", "autocomplete");
 	return 1;
@@ -159,6 +184,13 @@ public OnCityCommand(DCC_Interaction:interaction, DCC_User:user)
 	// new resolved[1024];
 	// DCC_GetInteractionResolved(interaction, "user",
 	//     "123456789012345678", resolved, sizeof resolved);
+	// Or the whole raw command data (options + resolved tree)
+	// as JSON, retained for the interaction's 15 minutes:
+	new command_json[8192];
+	if (DCC_GetInteractionCommandJson(interaction, command_json,
+			sizeof command_json))
+		printf("command data: %d bytes of JSON",
+			strlen(command_json));
 	new text[512], separator[128], gallery[1024], container[2048];
 	DCC_BuildTextDisplayComponent("## Cities\nPick one below.",
 		text, sizeof text);
@@ -237,6 +269,14 @@ public DCC_OnReady(const session_id[], const resume_gateway_url[],
 {
 	#pragma unused session_id, resume_gateway_url
 	printf("ready: application %s", application_id);
+	// READY application flags (privileged-intent bits etc.).
+	new app_flags;
+	if (DCC_GetBotApplicationFlags(app_flags))
+		printf("application flags: %d (message content: %d)",
+			app_flags,
+			(app_flags
+				& DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT)
+				!= 0);
 	// Full activity with status in one update; timestamps are
 	// unix seconds (0 = unset).
 	DCC_SetBotActivityEx(DCC_ACTIVITY_WATCHING, "Los Santos",

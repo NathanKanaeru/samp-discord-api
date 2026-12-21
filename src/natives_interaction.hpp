@@ -62,6 +62,12 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_FetchApplicationCommandPermissions);
 	AMX_DECLARE_NATIVE(DCC_EditApplicationCommandPermissions);
 	AMX_DECLARE_NATIVE(DCC_BulkEditGuildCommandPermissions);
+	// Wave D1 bearer twins of the two PUTs above: Discord
+	// requires an OAuth2 bearer token with the
+	// applications.commands.permissions.update scope here, a
+	// plain bot token may get 403.
+	AMX_DECLARE_NATIVE(DCC_ModifyApplicationCommandPermissionsEx);
+	AMX_DECLARE_NATIVE(DCC_ModifyGuildApplicationCommandPermissionsEx);
 
 	// Interaction response / original response / followup
 	AMX_DECLARE_NATIVE(DCC_CreateInteractionResponse);
@@ -86,6 +92,16 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetInteractionResolved);
 	AMX_DECLARE_NATIVE(DCC_GetInteractionEntitlements);
 	AMX_DECLARE_NATIVE(DCC_GetInteractionAuthorizingOwners);
+	// Wave D1: raw interaction "data" object as JSON text
+	// (options/resolved/...; never the token).
+	AMX_DECLARE_NATIVE(DCC_GetInteractionDataJson);
+	AMX_DECLARE_NATIVE(DCC_GetInteractionCommandJson);
+	// Wave D1: READY application flags (CommandManager cache).
+	AMX_DECLARE_NATIVE(DCC_GetBotApplicationFlags);
+	// Wave D1: typed autocomplete choice builders (the send
+	// native DCC_SendInteractionAutocomplete already existed).
+	AMX_DECLARE_NATIVE(DCC_BuildAutocompleteChoice);
+	AMX_DECLARE_NATIVE(DCC_BuildAutocompleteChoiceInt);
 
 	// Gateway / presence / auto-defer (wave C1)
 	AMX_DECLARE_NATIVE(DCC_SetAutoDeferCommands);

@@ -228,8 +228,19 @@ private: // variables
 	// Initialize). One process serves exactly one shard; a
 	// sharded bot runs one server process per shard id, each
 	// with the same total count. Defaults [0, 1] = unsharded.
-	int _shardId = 0;
-	int _shardCount = 1;
+	// Atomic because DCC_GetShardInfo reads them from the
+	// main thread while Initialize may not have run yet.
+	std::atomic<int> _shardId{ 0 };
+	std::atomic<int> _shardCount{ 1 };
+	// zlib-stream transport compression, opt-in via
+	// server.cfg discord_gateway_compress 1. When on, the
+	// gateway URL gains &compress=zlib-stream and binary
+	// frames are inflated with ONE shared-context z_stream
+	// per connection (opaque pointer; zlib.h stays in the
+	// .cpp). Reset on every new connection attempt.
+	bool _compress = false;
+	std::string _zlibBuffer;
+	void *_inflateState = nullptr;
 
 	// Sequence starts out absent (heartbeat "d": null), not 0.
 	std::uint64_t _sequenceNumber = 0;
@@ -370,6 +381,23 @@ public: // functions
 	// UpdateStatus; the two share the stored payload, so the
 	// last call of either kind wins.
 	void UpdatePresence(std::string const &status, json const &activities);
+	// Op 3 with a complete caller-built presence object
+	// ({since, activities, status, afk}; Bot normalizes and
+	// validates it for DCC_SetBotPresenceJson / Full / Ex).
+	// Same store-and-replay behaviour: the wrapped payload
+	// is kept in _lastPresencePayload, replayed after
+	// READY/RESUMED, and its "d" becomes the identify
+	// presence on reconnect.
+	void UpdatePresenceFull(json const &presence);
+	// Shard this process identifies as (wave D2 getter for
+	// DCC_GetShardInfo). [0, 1] until Initialize reads
+	// discord_shard_id/discord_shard_count, and [0, 1] when
+	// they are absent or invalid (see Initialize).
+	void GetShardInfo(int &shard_id, int &shard_count) const
+	{
+		shard_id = _shardId.load();
+		shard_count = _shardCount.load();
+	}
 
 	// Installs (or, with an empty callback, clears) the raw gateway
 	// hook. Safe from any thread: the assignment is posted to the

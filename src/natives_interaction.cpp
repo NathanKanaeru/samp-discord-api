@@ -398,6 +398,7 @@ namespace
 		std::string method, std::string path, std::string log_label,
 		std::string body, std::string const &cb_name,
 		std::string const &cb_format, cell param_offset,
+		std::string bearer_token = "",
 		std::function<void()> on_queued = nullptr)
 	{
 		IntRestCallback_t cb;
@@ -406,9 +407,16 @@ namespace
 			return 0;
 		if (on_queued)
 			on_queued();
+		Http::RequestOptions options;
+		// Wave D1: empty = bot token (every pre-D1 native).
+		// Non-empty = OAuth2 bearer token instead of bot auth
+		// (command-permission PUT *Ex natives); Http validates
+		// the charset and never logs the token, and neither
+		// does this file (log_label is the route template).
+		options.bearer_token = std::move(bearer_token);
 		Network::Get()->Http().Request(method, path, body,
 			MakeIntResponseCallback(cb, method, log_label),
-			Http::RequestOptions());
+			std::move(options));
 		return 1;
 	}
 
@@ -432,6 +440,36 @@ namespace
 	{
 		return value.empty()
 			|| ValidateSnowflake(value, native_name, what);
+	}
+
+	// Bearer token argument of the wave-D1 *Ex permission
+	// natives: required, opaque OAuth2 credential (scope
+	// applications.commands.permissions.update). Same
+	// charset/length rule Http enforces and natives_automod.cpp
+	// checks for its *Ex lobby natives, verified here so the
+	// native returns false (no callback) instead of queueing a
+	// doomed request. The token is never logged (the
+	// ScopedDebugInfo format censors it with '*' too).
+	bool ValidateBearerToken(std::string const &token,
+		const char *native_name)
+	{
+		bool ok = !token.empty() && token.size() <= 512;
+		for (char const c : token)
+		{
+			ok = ok && ((c >= 'A' && c <= 'Z')
+				|| (c >= 'a' && c <= 'z')
+				|| (c >= '0' && c <= '9') || c == '-' || c == '.'
+				|| c == '_' || c == '~' || c == '+' || c == '/'
+				|| c == '=');
+		}
+		if (!ok)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: invalid bearer_token (expected the user's "
+				"OAuth2 access token, 1-512 characters)",
+				native_name);
+		}
+		return ok;
 	}
 
 
@@ -674,7 +712,7 @@ namespace
 			path += "?with_response=true";
 		return QueueIntRequest(amx, params, native_name, "POST", path,
 			"/interactions/{id}/{token}/callback", DumpJson(payload),
-			cb_name, cb_format, param_offset,
+			cb_name, cb_format, param_offset, "",
 			[interaction_id]() {
 				CommandInteraction_t const &queued =
 					CommandInteractionManager::Get()
@@ -1004,33 +1042,83 @@ AMX_DEFINE_NATIVE_IMPL(DCC_FetchApplicationCommandPermissions, 4)
 // OAuth2 scope / a bearer token for the guild in practice -- with
 // a plain bot token Discord may answer 403; the status/body reach
 // the callback unchanged either way.
+namespace
+{
+	// Shared PUT .../commands/{command_id}/permissions body for
+	// DCC_EditApplicationCommandPermissions (bot token,
+	// bearer_token "") and its wave-D1 bearer twin
+	// DCC_ModifyApplicationCommandPermissionsEx. Arguments are
+	// validated here under the caller's native name.
+	cell QueueEditCommandPermissions(AMX *amx, cell *params,
+		const char *native_name, std::string const &guild_id,
+		std::string const &command_id,
+		std::string const &permissions_text,
+		std::string const &bearer_token,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		json permissions;
+		std::string app_id;
+		if (!ValidateSnowflake(guild_id, native_name, "guild_id")
+			|| !ValidateSnowflake(command_id, native_name,
+				"command_id")
+			|| !ParseJsonPayload(permissions_text, "array",
+				false, native_name, "permissions_json",
+				permissions)
+			|| !ValidatePermissionsArray(permissions,
+				native_name)
+			|| !RequireApplicationId(native_name, app_id))
+			return 0;
+		json const payload = {{"permissions", permissions}};
+		std::string const path =
+			CommandsPath(app_id, guild_id, command_id)
+			+ "/permissions";
+		return QueueIntRequest(amx, params, native_name, "PUT",
+			path, path, DumpJson(payload), cb_name, cb_format,
+			param_offset, bearer_token);
+	}
+} // namespace
+
 AMX_DEFINE_NATIVE_IMPL(DCC_EditApplicationCommandPermissions, 5)
 {
 	ScopedDebugInfo dbg_info(amx,
 		"DCC_EditApplicationCommandPermissions", params, "sssss");
-	std::string const guild_id = amx_GetCppString(amx, params[1]);
-	std::string const command_id = amx_GetCppString(amx, params[2]);
-	json permissions;
-	std::string app_id;
-	if (!ValidateSnowflake(guild_id,
-			"DCC_EditApplicationCommandPermissions", "guild_id")
-		|| !ValidateSnowflake(command_id,
-			"DCC_EditApplicationCommandPermissions", "command_id")
-		|| !ParseJsonPayload(amx_GetCppString(amx, params[3]),
-			"array", false, "DCC_EditApplicationCommandPermissions",
-			"permissions_json", permissions)
-		|| !ValidatePermissionsArray(permissions,
-			"DCC_EditApplicationCommandPermissions")
-		|| !RequireApplicationId(
-			"DCC_EditApplicationCommandPermissions", app_id))
-		return 0;
-	json const payload = {{"permissions", permissions}};
-	std::string const path = CommandsPath(app_id, guild_id, command_id)
-		+ "/permissions";
-	return QueueIntRequest(amx, params,
-		"DCC_EditApplicationCommandPermissions", "PUT", path, path,
-		DumpJson(payload), amx_GetCppString(amx, params[4]),
+	return QueueEditCommandPermissions(amx, params,
+		"DCC_EditApplicationCommandPermissions",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]), "",
+		amx_GetCppString(amx, params[4]),
 		amx_GetCppString(amx, params[5]), 6);
+}
+
+// native bool:DCC_ModifyApplicationCommandPermissionsEx(
+//     const guild_id[], const command_id[],
+//     const permissions_json[], const bearer_token[],
+//     const callback[] = "", const format[] = "", {Float, _}:...);
+// Wave D1 bearer twin of DCC_EditApplicationCommandPermissions:
+// same PUT, but authorized with the user's OAuth2 access token
+// (scope applications.commands.permissions.update) instead of
+// the bot token -- the form Discord documents for this
+// endpoint; the bot-token native may answer 403. The token is
+// validated (1-512 chars, OAuth2 charset), never logged, and
+// not stored: obtaining/refreshing it is the gamemode's job.
+AMX_DEFINE_NATIVE_IMPL(DCC_ModifyApplicationCommandPermissionsEx, 6)
+{
+	ScopedDebugInfo dbg_info(amx,
+		"DCC_ModifyApplicationCommandPermissionsEx", params,
+		"sss*ss");
+	std::string const bearer_token = amx_GetCppString(amx, params[4]);
+	if (!ValidateBearerToken(bearer_token,
+			"DCC_ModifyApplicationCommandPermissionsEx"))
+		return 0;
+	return QueueEditCommandPermissions(amx, params,
+		"DCC_ModifyApplicationCommandPermissionsEx",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]),
+		amx_GetCppString(amx, params[3]), bearer_token,
+		amx_GetCppString(amx, params[5]),
+		amx_GetCppString(amx, params[6]), 7);
 }
 
 // native bool:DCC_BulkEditGuildCommandPermissions(
@@ -1040,54 +1128,101 @@ AMX_DEFINE_NATIVE_IMPL(DCC_EditApplicationCommandPermissions, 5)
 // {"id": command_id, "permissions": [...]} objects, replacing the
 // overwrites of every listed command. Same OAuth2-scope caveat as
 // DCC_EditApplicationCommandPermissions.
+namespace
+{
+	// Shared PUT .../commands/permissions body for
+	// DCC_BulkEditGuildCommandPermissions (bot token) and its
+	// wave-D1 bearer twin
+	// DCC_ModifyGuildApplicationCommandPermissionsEx.
+	cell QueueBulkEditCommandPermissions(AMX *amx, cell *params,
+		const char *native_name, std::string const &guild_id,
+		std::string const &permissions_text,
+		std::string const &bearer_token,
+		std::string const &cb_name, std::string const &cb_format,
+		cell param_offset)
+	{
+		json entries;
+		std::string app_id;
+		if (!ValidateSnowflake(guild_id, native_name, "guild_id")
+			|| !ParseJsonPayload(permissions_text, "array",
+				false, native_name, "permissions_json",
+				entries)
+			|| !RequireApplicationId(native_name, app_id))
+			return 0;
+		if (entries.empty() || entries.size() > 100)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: permissions_json must contain 1..100 "
+				"command entries, got {}",
+				native_name, entries.size());
+			return 0;
+		}
+		for (auto const &entry : entries)
+		{
+			std::string command_id;
+			json permissions;
+			if (!entry.is_object()
+				|| !utils::TryGetJsonString(entry, "id",
+					command_id)
+				|| !utils::IsValidSnowflake(command_id)
+				|| !utils::TryGetJsonArray(entry,
+					"permissions", permissions)
+				|| !ValidatePermissionsArray(permissions,
+					native_name))
+			{
+				Logger::Get()->LogNative(
+					samplog_LogLevel::ERROR,
+					"{}: entries must be "
+					"{{\"id\":\"<command snowflake>\","
+					"\"permissions\":[...]}}",
+					native_name);
+				return 0;
+			}
+		}
+		std::string const path = CommandsPath(app_id, guild_id, "")
+			+ "/permissions";
+		return QueueIntRequest(amx, params, native_name, "PUT",
+			path, path, DumpJson(entries), cb_name, cb_format,
+			param_offset, bearer_token);
+	}
+} // namespace
+
 AMX_DEFINE_NATIVE_IMPL(DCC_BulkEditGuildCommandPermissions, 4)
 {
 	ScopedDebugInfo dbg_info(amx, "DCC_BulkEditGuildCommandPermissions",
 		params, "ssss");
-	std::string const guild_id = amx_GetCppString(amx, params[1]);
-	json entries;
-	std::string app_id;
-	if (!ValidateSnowflake(guild_id,
-			"DCC_BulkEditGuildCommandPermissions", "guild_id")
-		|| !ParseJsonPayload(amx_GetCppString(amx, params[2]),
-			"array", false, "DCC_BulkEditGuildCommandPermissions",
-			"permissions_json", entries)
-		|| !RequireApplicationId("DCC_BulkEditGuildCommandPermissions",
-			app_id))
-		return 0;
-	if (entries.empty() || entries.size() > 100)
-	{
-		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
-			"DCC_BulkEditGuildCommandPermissions: permissions_json "
-			"must contain 1..100 command entries, got {}",
-			entries.size());
-		return 0;
-	}
-	for (auto const &entry : entries)
-	{
-		std::string command_id;
-		json permissions;
-		if (!entry.is_object()
-			|| !utils::TryGetJsonString(entry, "id", command_id)
-			|| !utils::IsValidSnowflake(command_id)
-			|| !utils::TryGetJsonArray(entry, "permissions",
-				permissions)
-			|| !ValidatePermissionsArray(permissions,
-				"DCC_BulkEditGuildCommandPermissions"))
-		{
-			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
-				"DCC_BulkEditGuildCommandPermissions: entries must "
-				"be {{\"id\":\"<command snowflake>\","
-				"\"permissions\":[...]}}");
-			return 0;
-		}
-	}
-	std::string const path = CommandsPath(app_id, guild_id, "")
-		+ "/permissions";
-	return QueueIntRequest(amx, params,
-		"DCC_BulkEditGuildCommandPermissions", "PUT", path, path,
-		DumpJson(entries), amx_GetCppString(amx, params[3]),
+	return QueueBulkEditCommandPermissions(amx, params,
+		"DCC_BulkEditGuildCommandPermissions",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]), "",
+		amx_GetCppString(amx, params[3]),
 		amx_GetCppString(amx, params[4]), 5);
+}
+
+// native bool:DCC_ModifyGuildApplicationCommandPermissionsEx(
+//     const guild_id[], const permissions_json[],
+//     const bearer_token[], const callback[] = "",
+//     const format[] = "", {Float, _}:...);
+// Wave D1 bearer twin of DCC_BulkEditGuildCommandPermissions:
+// same bulk PUT with the user's OAuth2 access token (scope
+// applications.commands.permissions.update) instead of the bot
+// token. Token handling as in
+// DCC_ModifyApplicationCommandPermissionsEx.
+AMX_DEFINE_NATIVE_IMPL(DCC_ModifyGuildApplicationCommandPermissionsEx, 5)
+{
+	ScopedDebugInfo dbg_info(amx,
+		"DCC_ModifyGuildApplicationCommandPermissionsEx", params,
+		"ss*ss");
+	std::string const bearer_token = amx_GetCppString(amx, params[3]);
+	if (!ValidateBearerToken(bearer_token,
+			"DCC_ModifyGuildApplicationCommandPermissionsEx"))
+		return 0;
+	return QueueBulkEditCommandPermissions(amx, params,
+		"DCC_ModifyGuildApplicationCommandPermissionsEx",
+		amx_GetCppString(amx, params[1]),
+		amx_GetCppString(amx, params[2]), bearer_token,
+		amx_GetCppString(amx, params[4]),
+		amx_GetCppString(amx, params[5]), 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,6 +1820,202 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionAuthorizingOwners, 3)
 		"DCC_GetInteractionAuthorizingOwners");
 }
 
+namespace
+{
+	// Write already-serialised JSON text into a Pawn dest
+	// buffer; false (nothing written) when dest is too small,
+	// never a truncated prefix.
+	cell WriteJsonText(AMX *amx, cell dest_param, cell size_param,
+		std::string const &text, const char *native_name)
+	{
+		cell const size = ClampDestSize(size_param);
+		if (size <= 0
+			|| text.size() + 1 > static_cast<std::size_t>(size))
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: dest buffer too small (need {} cells, "
+				"got {})", native_name, text.size() + 1, size);
+			return 0;
+		}
+		return amx_SetCppString(amx, dest_param, text, size)
+			== AMX_ERR_NONE ? 1 : 0;
+	}
+
+	// Shared body of DCC_GetInteractionDataJson /
+	// DCC_GetInteractionCommandJson. command_only restricts to
+	// application-command (2) and autocomplete (4)
+	// interactions, whose data carries name/options/resolved.
+	cell WriteInteractionDataJson(AMX *amx, cell *params,
+		const char *native_name, bool command_only)
+	{
+		CommandInteraction_t const &interaction =
+			FindInteractionOrLog(params[1], native_name);
+		if (!interaction || !interaction->IsValid())
+			return 0;
+		if (command_only && interaction->GetType() != 2
+			&& interaction->GetType() != 4)
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: interaction type {} is not an "
+				"application command/autocomplete "
+				"interaction; use DCC_GetInteractionDataJson",
+				native_name, interaction->GetType());
+			return 0;
+		}
+		if (interaction->IsDataJsonOversize())
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: interaction data exceeds the {}-byte "
+				"cache cap and was not retained; read the "
+				"fields via the typed getters instead",
+				native_name,
+				CommandInteraction::kMaxDataJsonBytes);
+			return 0;
+		}
+		if (interaction->GetDataJson().empty())
+		{
+			Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+				"{}: interaction carries no data object",
+				native_name);
+			return 0;
+		}
+		return WriteJsonText(amx, params[2], params[3],
+			interaction->GetDataJson(), native_name);
+	}
+} // namespace
+
+// native bool:DCC_GetInteractionDataJson(
+//     DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// Wave D1: the interaction's raw "data" object as JSON text,
+// cached at delivery and retained for the interaction's
+// 15-minute lifetime. For commands/autocomplete that is
+// {id, name, type, options, resolved, target_id?}; for
+// components/modal submits {custom_id, component_type, values,
+// components, resolved}. Read fields with the DCC_Json*
+// helpers. The interaction token is a top-level field and is
+// never part of this text. False when the id is invalid, the
+// payload had no data object, the data exceeded the 64 KiB
+// cache cap, or dest is too small (never truncated; the log
+// line states the needed size -- size dest generously, e.g.
+// 8192, when resolved data is expected).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionDataJson, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionDataJson",
+		params, "drd");
+	return WriteInteractionDataJson(amx, params,
+		"DCC_GetInteractionDataJson", false);
+}
+
+// native bool:DCC_GetInteractionCommandJson(
+//     DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// Wave D1: DCC_GetInteractionDataJson restricted to
+// application-command (type 2) and autocomplete (type 4)
+// interactions, so a command callback can read the raw
+// options/resolved tree (nested sub-command options, focused
+// flag, attachment/user/channel/role/message resolved maps)
+// exactly as Discord sent it. Same caps and failure modes.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetInteractionCommandJson, 3)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetInteractionCommandJson",
+		params, "drd");
+	return WriteInteractionDataJson(amx, params,
+		"DCC_GetInteractionCommandJson", true);
+}
+
+// native bool:DCC_GetBotApplicationFlags(&flags);
+// Wave D1: application.flags from the READY dispatch (cached
+// in CommandManager; the /oauth2/applications/@me fetch fills
+// it too), e.g. DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT.
+// False before the first READY lands (flags unknown --
+// distinct from a genuine 0). Only the low 32 bits fit a Pawn
+// cell; Discord's defined application flags all live there.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetBotApplicationFlags, 1)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetBotApplicationFlags",
+		params, "r");
+	std::uint64_t flags = 0;
+	if (!CommandManager::Get()->GetApplicationFlags(flags))
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"DCC_GetBotApplicationFlags: application flags "
+			"not known yet (bot not ready)");
+		return 0;
+	}
+	return SetRefCell(amx, params[1],
+		static_cast<cell>(static_cast<std::uint32_t>(
+			flags & 0xFFFFFFFFu)),
+		"DCC_GetBotApplicationFlags") ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Autocomplete choice builders (wave D1). The send side,
+// DCC_SendInteractionAutocomplete(choices_json), already
+// existed with typed validation; these builders produce one
+// {"name","value"} choice object as JSON text so scripts do
+// not hand-escape names/values. Compose the array by string
+// splicing ("[" + a + "," + b + "]", at most 25 choices) and
+// pass it to DCC_SendInteractionAutocomplete.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+	bool ValidateAutocompleteChoiceName(std::string const &name,
+		const char *native_name)
+	{
+		if (!name.empty() && name.size() <= 100
+			&& !HasControlChars(name))
+			return true;
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"{}: name must be 1..100 characters without "
+			"control characters", native_name);
+		return false;
+	}
+} // namespace
+
+// native bool:DCC_BuildAutocompleteChoice(const name[],
+//     const value[], dest[], max_size = sizeof dest);
+// One choice with a string value (at most 100 characters).
+AMX_DEFINE_NATIVE_IMPL(DCC_BuildAutocompleteChoice, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_BuildAutocompleteChoice",
+		params, "ssrd");
+	std::string const name = amx_GetCppString(amx, params[1]);
+	std::string const value = amx_GetCppString(amx, params[2]);
+	if (!ValidateAutocompleteChoiceName(name,
+			"DCC_BuildAutocompleteChoice"))
+		return 0;
+	if (value.size() > 100 || HasControlChars(value))
+	{
+		Logger::Get()->LogNative(samplog_LogLevel::ERROR,
+			"DCC_BuildAutocompleteChoice: value must be at "
+			"most 100 characters without control "
+			"characters");
+		return 0;
+	}
+	json const choice = {{"name", name}, {"value", value}};
+	return WriteComponentJson(amx, params[3], params[4], choice,
+		"DCC_BuildAutocompleteChoice");
+}
+
+// native bool:DCC_BuildAutocompleteChoiceInt(const name[], value,
+//     dest[], max_size = sizeof dest);
+// One choice with an integer value (for integer/number
+// options; the value reaches the command callback as a
+// number in the option tree).
+AMX_DEFINE_NATIVE_IMPL(DCC_BuildAutocompleteChoiceInt, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_BuildAutocompleteChoiceInt",
+		params, "sdrd");
+	std::string const name = amx_GetCppString(amx, params[1]);
+	if (!ValidateAutocompleteChoiceName(name,
+			"DCC_BuildAutocompleteChoiceInt"))
+		return 0;
+	json const choice = {{"name", name},
+		{"value", static_cast<std::int64_t>(params[2])}};
+	return WriteComponentJson(amx, params[3], params[4], choice,
+		"DCC_BuildAutocompleteChoiceInt");
+}
+
 // ---------------------------------------------------------------------------
 // Gateway / presence / auto-defer natives (wave C1). No REST
 // callback: the return value reports local validation/queueing
@@ -1990,6 +2321,8 @@ const AMX_NATIVE_INFO interaction_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_FetchApplicationCommandPermissions)
 	AMX_DEFINE_NATIVE(DCC_EditApplicationCommandPermissions)
 	AMX_DEFINE_NATIVE(DCC_BulkEditGuildCommandPermissions)
+	AMX_DEFINE_NATIVE(DCC_ModifyApplicationCommandPermissionsEx)
+	AMX_DEFINE_NATIVE(DCC_ModifyGuildApplicationCommandPermissionsEx)
 	AMX_DEFINE_NATIVE(DCC_CreateInteractionResponse)
 	AMX_DEFINE_NATIVE(DCC_DeferInteractionResponse)
 	AMX_DEFINE_NATIVE(DCC_DeferInteractionUpdate)
@@ -2010,6 +2343,11 @@ const AMX_NATIVE_INFO interaction_native_list[] =
 	AMX_DEFINE_NATIVE(DCC_GetInteractionResolved)
 	AMX_DEFINE_NATIVE(DCC_GetInteractionEntitlements)
 	AMX_DEFINE_NATIVE(DCC_GetInteractionAuthorizingOwners)
+	AMX_DEFINE_NATIVE(DCC_GetInteractionDataJson)
+	AMX_DEFINE_NATIVE(DCC_GetInteractionCommandJson)
+	AMX_DEFINE_NATIVE(DCC_GetBotApplicationFlags)
+	AMX_DEFINE_NATIVE(DCC_BuildAutocompleteChoice)
+	AMX_DEFINE_NATIVE(DCC_BuildAutocompleteChoiceInt)
 	AMX_DEFINE_NATIVE(DCC_SetAutoDeferCommands)
 	AMX_DEFINE_NATIVE(DCC_GetAutoDeferCommands)
 	AMX_DEFINE_NATIVE(DCC_RequestGuildMembers)

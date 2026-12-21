@@ -137,6 +137,20 @@ namespace Native
 	AMX_DECLARE_NATIVE(DCC_GetCachedMemberAvatarUrl);
 	AMX_DECLARE_NATIVE(DCC_GetCachedMemberBannerUrl);
 	AMX_DECLARE_NATIVE(DCC_GetCachedRoleIconUrl);
+
+	// --- wave D2: full bot presence, member presence cache,
+	// shard info. Synchronous gateway natives (op 3), no
+	// REST, no callback: false = invalid input, nothing
+	// sent, previous presence kept. The last presence set
+	// through any presence native is stored and replayed
+	// after READY/RESUMED and reused as the identify
+	// presence, so reconnects keep it. See
+	// src/inc/member.inc.txt for the field contract.
+	AMX_DECLARE_NATIVE(DCC_SetBotPresenceJson);
+	AMX_DECLARE_NATIVE(DCC_SetBotActivityFull);
+	AMX_DECLARE_NATIVE(DCC_GetMemberPresenceStatus);
+	AMX_DECLARE_NATIVE(DCC_GetMemberPresenceJson);
+	AMX_DECLARE_NATIVE(DCC_GetShardInfo);
 }
 
 // NULL-terminated registration table for the natives above, in the

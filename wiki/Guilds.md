@@ -258,3 +258,7 @@ DCC_RemoveGuildMember        (DCC_Guild:guild, DCC_User:user);
 DCC_CreateGuildMemberBan     (DCC_Guild:guild, DCC_User:user, const reason[]="");
 DCC_RemoveGuildMemberBan     (DCC_Guild:guild, DCC_User:user);
 ```
+
+## Extended (typed REST) natives
+
+Typed REST guild natives: fetch/modify/delete, preview, channels/active threads, bans (incl. bulk ban), prune, vanity URL, widget, welcome screen, onboarding, templates, integrations, audit log, invites, voice regions, message search, member verification, permission fetches, plus cached-field getters and guild CDN URLs. Forwards include ban add/remove, integrations, invite create/delete, audit-log entry, emoji/sticker updates. Member/role/user typed natives live in the member domain — see [[Extended API]].

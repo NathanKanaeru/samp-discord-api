@@ -230,3 +230,7 @@ DCC_SendInteractionMessage(DCC_Interaction:i, const message[] = "");
 DCC_SendInteractionEmbed  (DCC_Interaction:i, DCC_Embed:embed, const message[] = "");
 DCC_SendInteractionModal  (DCC_Interaction:i, DCC_Modal:modal);
 ```
+
+## Extended (typed REST) natives
+
+Beyond the handle-based registration above, typed natives manage application commands over REST: `DCC_FetchApplicationCommands`, `DCC_CreateApplicationCommand`, `DCC_EditApplicationCommand`, `DCC_DeleteApplicationCommand`, `DCC_BulkOverwriteApplicationCommands`, and command-permission fetch/edit. `discord_auto_defer_commands 0` (or `DCC_SetAutoDeferCommands(false)`) disables the automatic defer so the script can answer with an ephemeral reply or modal inside the 3-second window. See [[Extended API]] and [[Interactions]].

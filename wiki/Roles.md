@@ -93,3 +93,7 @@ DCC_IsRoleHoist       (DCC_Role:role, &bool:is_hoist);
 DCC_GetRolePosition   (DCC_Role:role, &position);
 DCC_IsRoleMentionable (DCC_Role:role, &bool:is_mentionable);
 ```
+
+## Extended (typed REST) natives
+
+Typed REST role natives: `DCC_ListGuildRoles`, `DCC_FetchGuildRole`, `DCC_CreateGuildRoleEx`, `DCC_ModifyGuildRole`, `DCC_DeleteGuildRoleById`, role positions, member counts, and getters (`DCC_IsRoleManaged`, icon, unicode emoji, flags, tags) plus `DCC_GetRoleIconCdnUrl`. Permission helpers: `DCC_PermissionHas`, `DCC_PermissionHasAny`, `DCC_PermissionsToString`, `DCC_PermissionsFromString`. See [[Extended API]].

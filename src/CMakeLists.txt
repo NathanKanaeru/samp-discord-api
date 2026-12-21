@@ -164,7 +164,7 @@ else()
 	target_link_libraries(discord-connector CONAN_PKG::openssl)
 endif()
 
-target_link_libraries(discord-connector ${SAMPSDK_TARGET} log-core CONAN_PKG::fmt)
+target_link_libraries(discord-connector ${SAMPSDK_TARGET} log-core CONAN_PKG::fmt CONAN_PKG::zlib)
 
 if(UNIX)
 	if(NOT APPLE)

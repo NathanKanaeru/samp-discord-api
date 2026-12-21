@@ -340,3 +340,65 @@ forward DCC_OnVoiceStateUpdate(DCC_Guild:guild, DCC_User:user, DCC_Channel:chann
 // PRESENCE_UPDATE as before. activities_json/client_status_json
 // are compact JSON ("[]"/"{}" when absent, truncated at 8 KiB).
 forward DCC_OnPresenceUpdate(DCC_Guild:guild, DCC_User:user, const guild_id[], const user_id[], const status[], const activities_json[], const client_status_json[]);
+
+//  full bot presence + member presence cache + shard (wave D2)
+// Activity flag bits for DCC_SetBotActivityFull / presence JSON.
+#define DCC_ACTIVITY_FLAG_INSTANCE (1 << 0)
+#define DCC_ACTIVITY_FLAG_JOIN (1 << 1)
+#define DCC_ACTIVITY_FLAG_SPECTATE (1 << 2)
+#define DCC_ACTIVITY_FLAG_JOIN_REQUEST (1 << 3)
+#define DCC_ACTIVITY_FLAG_SYNC (1 << 4)
+#define DCC_ACTIVITY_FLAG_PLAY (1 << 5)
+#define DCC_ACTIVITY_FLAG_PARTY_PRIVACY_FRIENDS (1 << 6)
+#define DCC_ACTIVITY_FLAG_PARTY_PRIVACY_VOICE_CHANNEL (1 << 7)
+#define DCC_ACTIVITY_FLAG_EMBEDDED (1 << 8)
+// Full presence from a gateway presence object
+// {"since":null,"activities":[...],"status":"online","afk":false}
+// with patch semantics: absent keys keep their current values
+// ({"status":"idle"} changes only the status,
+// {"activities":[]} clears the activity, max 5 activities).
+// Each activity accepts name/type/state/details/url/emoji
+// {name,id,animated}/timestamps {start,end} (unix
+// MILLISECONDS)/application_id/assets {large_image,
+// large_text, small_image, small_text}/party {id,
+// size:[current,max]}/secrets {join,spectate,match}/buttons
+// [{label,url}] (max 2)/flags/instance. Unknown keys or
+// invalid fields reject the whole update (false, previous
+// presence kept). The stored presence is replayed after
+// READY/RESUMED and reused as the identify presence, like
+// every other presence native; the last one set wins.
+native bool:DCC_SetBotPresenceJson(const presence_json[]);
+// DCC_SetBotActivityEx plus rich presence: details, assets
+// (image = application asset key or "mp:external/..." proxy
+// path; text needs its image), party (party_current/
+// party_max both -1 = unset, else 0 <= current <= max),
+// secrets, up to two buttons (label max 32 + http(s) url;
+// button 2 needs button 1), DCC_ACTIVITY_FLAG_* flags,
+// instance, and application_id (the application owning the
+// asset keys). start_ts/end_ts are unix seconds. Empty
+// name+state with everything else empty clears the
+// activity. status is a DCC_BotPresenceStatus or -1 = keep.
+native bool:DCC_SetBotActivityFull(type, const name[], const state[] = "", const details[] = "", const url[] = "", const emoji_name[] = "", const emoji_id[] = "", start_ts = 0, end_ts = 0, const large_image[] = "", const large_text[] = "", const small_image[] = "", const small_text[] = "", const party_id[] = "", party_current = -1, party_max = -1, const secret_join[] = "", const secret_spectate[] = "", const secret_match[] = "", const button1_label[] = "", const button1_url[] = "", const button2_label[] = "", const button2_url[] = "", flags = 0, bool:instance = false, const application_id[] = "", status = -1);
+// Last known member presence, from GUILD_MEMBERS_CHUNK
+// presences (ask for them with DCC_RequestGuildMembers
+// presences=true; needs the GUILD_PRESENCES intent) and
+// kept fresh by PRESENCE_UPDATE. Status is "online"/"idle"/
+// "dnd"/"invisible"/"offline". False (dest = "") when
+// nothing is known for that guild/member pair yet.
+native bool:DCC_GetMemberPresenceStatus(const guild_id[], const member_id[], dest[], max_size = sizeof dest);
+// {"status":...,"activities":[...],"client_status":{...}}
+// for the same entry; activities/client_status are capped
+// at 8 KiB when stored, so a capped entry can make this a
+// JSON prefix rather than valid JSON. dest should be large.
+native bool:DCC_GetMemberPresenceJson(const guild_id[], const member_id[], dest[], max_size = sizeof dest);
+// The shard this process identifies as (server.cfg
+// discord_shard_id/discord_shard_count). 0/1 = unsharded,
+// also before the gateway starts or on invalid config.
+native bool:DCC_GetShardInfo(&shard_id, &shard_count);
+// GUILD_MEMBERS_CHUNK with counts: DCC_OnGuildMembersChunk
+// keeps firing first, unchanged; this one fires after it
+// with presence_count (presence objects in the chunk, 0
+// unless presences were requested) and not_found_count
+// (requested ids Discord did not find). The presence cache
+// above is already filled when this runs.
+forward DCC_OnGuildMembersChunkEx(const guild_id[], chunk_index, chunk_count, const nonce[], member_count, presence_count, not_found_count);

@@ -324,10 +324,20 @@ void CommandManager::Initialize()
 				[state](Http::Response r)
 			{
 				Snowflake_t app_id;
+				json const application_json =
+					utils::ParseJsonSafe(r.body);
 				bool const ok = (r.status / 100 == 2)
 					&& utils::TryGetJsonString(
-						utils::ParseJsonSafe(r.body), "id", app_id)
+						application_json, "id", app_id)
 					&& utils::IsValidSnowflake(app_id);
+				// Wave D1: the application object also
+				// carries "flags"; cache it for
+				// DCC_GetBotApplicationFlags as a fallback
+				// for a READY payload without flags.
+				std::uint64_t application_flags = 0;
+				bool const have_flags = ok
+					&& utils::TryGetJsonUInt(application_json,
+						"flags", application_flags);
 				if (!ok)
 				{
 					Logger::Get()->Log(samplog_LogLevel::WARNING,
@@ -342,9 +352,14 @@ void CommandManager::Initialize()
 					return;
 				}
 
-				PawnDispatcher::Get()->Dispatch([state, app_id]()
+				PawnDispatcher::Get()->Dispatch(
+					[state, app_id, application_flags, have_flags]()
 				{
 					ThisBot::Get()->SetApplicationID(app_id);
+					if (have_flags)
+						CommandManager::Get()
+							->SetApplicationFlags(
+								application_flags);
 
 					std::vector<GuildId_t> const guilds =
 						GuildManager::Get()->GetGuilds();
@@ -694,7 +709,22 @@ void CommandManager::Initialize()
 			resume_gateway_url);
 		json application;
 		if (utils::TryGetJsonObject(data, "application", application))
-			utils::TryGetJsonString(application, "id", application_id);
+		{
+			utils::TryGetJsonString(application, "id",
+				application_id);
+			// Wave D1: cache application.flags for
+			// DCC_GetBotApplicationFlags. Stored here on
+			// the WebSocket thread (atomic in the
+			// manager) so the getter works even if the
+			// DCC_OnReady dispatch below is dropped.
+			// A READY without flags leaves the previous
+			// value in place.
+			std::uint64_t application_flags = 0;
+			if (utils::TryGetJsonUInt(application, "flags",
+					application_flags))
+				CommandManager::Get()->SetApplicationFlags(
+					application_flags);
+		}
 		if (!utils::IsValidSnowflake(application_id))
 			application_id.clear();
 

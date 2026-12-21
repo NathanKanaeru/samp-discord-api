@@ -1,10 +1,13 @@
-# Welcome to SA-MP Discord Connector — Extended
+# Welcome to samp-discord-api
+
+SA-MP Discord Connector — Extended (`samp-discord-api` on GitHub).
 
 A SA-MP / open.mp plugin that bridges your game server with the Discord v10 API. It maintains a persistent gateway connection so your gamemode can react to chat events, and a REST client so it can send messages, build interactive UIs, manage members, and run slash commands.
 
 ## Index
 
 * [[Getting Started]] — install, configure, write your first handler.
+* [[Extended API]] — typed REST domains, generic REST/JSON, bearer-token natives, CDN builders, new `server.cfg` keys.
 * **Discord objects**
   * [[Channels]] — find / create / edit / delete text and voice channels.
   * [[Messages]] — post, edit, cache, and listen to messages.
@@ -28,7 +31,7 @@ A SA-MP / open.mp plugin that bridges your game server with the Discord v10 API.
 ## What this plugin gives you
 
 * Persistent gateway WebSocket with automatic reconnect and intent control.
-* All modern Discord v10 surface area exposed to Pawn:
+* **562 natives and 81 forwards** (wave C) exposing the Discord v10 surface to Pawn — typed REST domains for message / guild / channel / member / emoji / webhook / interaction / automod / application, plus a generic REST + JSON escape hatch and CDN URL builders. Coverage is tracked in `docs/API-COVERAGE.md` in the repository; see [[Extended API]].
   * Channels, messages, embeds, reactions, users, roles, guild membership, voice channels, bans.
   * Slash commands with global or per-guild scope, sub-commands, and typed options.
   * Buttons (5 styles), select menus (5 types), modals with text inputs / selects / file uploads.
@@ -68,6 +71,8 @@ discord_bot_token   YOUR_BOT_TOKEN
 discord_bot_intents 131071    ; bitmask of gateway intents — 131071 = all
 ```
 
+Optional keys (defaults in [[Extended API]]): `discord_raw_gateway_events`, `discord_auto_defer_commands`, `discord_shard_id` / `discord_shard_count`, `discord_expose_voice_token`, `discord_gateway_compress` (accepted but not implemented — logs a warning, connects uncompressed).
+
 ### Environment variables
 | Variable          | Purpose                                                            |
 |-------------------|--------------------------------------------------------------------|
@@ -98,7 +103,7 @@ public OnGameModeInit()
     return 1;
 }
 
-public DCC_OnChannelMessage(DCC_Message:message)
+public DCC_OnMessageCreate(DCC_Message:message)
 {
     new content[256];
     DCC_GetMessageContent(message, content);

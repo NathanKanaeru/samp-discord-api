@@ -96,6 +96,18 @@ public:
 	// Pawn getters pick individual fields out of it; the whole
 	// object must never be serialised towards Pawn or a log.
 	nlohmann::json const& GetInteractionData() const { return m_InteractionJson; }
+	// Wave D1: the interaction's "data" object serialised once
+	// at construction (options/resolved for commands, custom_id/
+	// values/components for components and modal submits), for
+	// DCC_GetInteractionDataJson / DCC_GetInteractionCommandJson.
+	// The token is a top-level field, never inside "data", so
+	// this text is safe to hand to Pawn. Empty when the payload
+	// had no data object or it exceeded kMaxDataJsonBytes (see
+	// IsDataJsonOversize); retained with the interaction for the
+	// same 15 minutes as the registry entry.
+	static const std::size_t kMaxDataJsonBytes = 64 * 1024;
+	std::string const &GetDataJson() const { return m_DataJson; }
+	bool IsDataJsonOversize() const { return m_DataJsonOversize; }
 	// Discord keeps an interaction token valid for 15 minutes;
 	// the registry mirrors that lifetime (see the manager below).
 	std::chrono::steady_clock::time_point GetCreatedAt() const
@@ -120,6 +132,8 @@ private:
 	Snowflake_t m_ApplicationId;
 	int m_Type = 0;
 	json m_InteractionJson;
+	std::string m_DataJson;
+	bool m_DataJsonOversize = false;
 	ChannelId_t m_Channel = INVALID_CHANNEL_ID;
 	GuildId_t m_Guild = INVALID_GUILD_ID;
 	UserId_t m_InteractionUser = INVALID_USER_ID;

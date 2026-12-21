@@ -2444,6 +2444,163 @@ AMX_DEFINE_NATIVE_IMPL(DCC_GetCachedRoleIconUrl, 5)
 		"DCC_GetCachedRoleIconUrl") ? 1 : 0;
 }
 
+
+// ---------------------------------------------------------------------
+// Wave D2: full bot presence (op 3), member presence cache,
+// shard info. Synchronous, main thread; validation and the
+// stored/replayed presence state live in ThisBot/WebSocket.
+// ---------------------------------------------------------------------
+
+// native bool:DCC_SetBotPresenceJson(const presence_json[]);
+// Gateway presence object {since, activities[], status, afk}
+// with patch semantics (absent keys keep current values).
+// Activities carry the full rich-presence field set
+// (assets/party/secrets/buttons/flags/instance/
+// application_id); unknown keys or invalid fields reject
+// the whole update. Timestamps are unix milliseconds.
+AMX_DEFINE_NATIVE_IMPL(DCC_SetBotPresenceJson, 1)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SetBotPresenceJson",
+		params, "s");
+	return ThisBot::Get()->SetPresenceJson(
+		StrParam(amx, params, 1)) ? 1 : 0;
+}
+
+// native bool:DCC_SetBotActivityFull(type, const name[],
+//     const state[] = "", const details[] = "",
+//     const url[] = "", const emoji_name[] = "",
+//     const emoji_id[] = "", start_ts = 0, end_ts = 0,
+//     const large_image[] = "", const large_text[] = "",
+//     const small_image[] = "", const small_text[] = "",
+//     const party_id[] = "", party_current = -1,
+//     party_max = -1, const secret_join[] = "",
+//     const secret_spectate[] = "",
+//     const secret_match[] = "",
+//     const button1_label[] = "", const button1_url[] = "",
+//     const button2_label[] = "", const button2_url[] = "",
+//     flags = 0, bool:instance = false,
+//     const application_id[] = "", status = -1);
+// DCC_SetBotActivityEx plus rich presence. Empty name+state
+// (and everything else empty) clears the activity. status
+// is a DCC_BotPresenceStatus value or -1 to keep it.
+AMX_DEFINE_NATIVE_IMPL(DCC_SetBotActivityFull, 27)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_SetBotActivityFull",
+		params, "dssssssddsssssddsssssssddsd");
+	ThisBot::Activity activity;
+	activity.type =
+		static_cast<ThisBot::ActivityType>(params[1]);
+	activity.name = StrParam(amx, params, 2);
+	activity.state = StrParam(amx, params, 3);
+	activity.details = StrParam(amx, params, 4);
+	activity.url = StrParam(amx, params, 5);
+	activity.emoji_name = StrParam(amx, params, 6);
+	activity.emoji_id = StrParam(amx, params, 7);
+	activity.start_ts = params[8];
+	activity.end_ts = params[9];
+	activity.large_image = StrParam(amx, params, 10);
+	activity.large_text = StrParam(amx, params, 11);
+	activity.small_image = StrParam(amx, params, 12);
+	activity.small_text = StrParam(amx, params, 13);
+	activity.party_id = StrParam(amx, params, 14);
+	activity.party_current = static_cast<int>(params[15]);
+	activity.party_max = static_cast<int>(params[16]);
+	activity.secret_join = StrParam(amx, params, 17);
+	activity.secret_spectate = StrParam(amx, params, 18);
+	activity.secret_match = StrParam(amx, params, 19);
+	activity.button1_label = StrParam(amx, params, 20);
+	activity.button1_url = StrParam(amx, params, 21);
+	activity.button2_label = StrParam(amx, params, 22);
+	activity.button2_url = StrParam(amx, params, 23);
+	activity.flags = static_cast<int>(params[24]);
+	activity.instance = params[25] != 0;
+	activity.application_id = StrParam(amx, params, 26);
+	ThisBot::PresenceStatus const status = params[27] < 0
+		? ThisBot::PresenceStatus::INVALID
+		: static_cast<ThisBot::PresenceStatus>(params[27]);
+	return ThisBot::Get()->SetActivityEx(activity, status)
+		? 1 : 0;
+}
+
+// native bool:DCC_GetMemberPresenceStatus(
+//     const guild_id[], const member_id[], dest[],
+//     max_size = sizeof dest);
+// Last known presence status ("online"/"idle"/"dnd"/
+// "invisible"/"offline") from GUILD_MEMBERS_CHUNK
+// presences (request them with DCC_RequestGuildMembers
+// presences=true) or PRESENCE_UPDATE. False (dest = "")
+// when nothing is known for that pair yet.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMemberPresenceStatus, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetMemberPresenceStatus",
+		params, "ssrd");
+	std::string const guild_id = StrParam(amx, params, 1);
+	std::string const member_id = StrParam(amx, params, 2);
+	ThisBot::MemberPresence presence;
+	if (!CheckSnowflake("DCC_GetMemberPresenceStatus",
+			"guild_id", guild_id)
+		|| !CheckSnowflake("DCC_GetMemberPresenceStatus",
+			"member_id", member_id)
+		|| !ThisBot::Get()->GetMemberPresence(guild_id,
+			member_id, presence))
+	{
+		WriteStringOut(amx, params, 3, 4, "");
+		return 0;
+	}
+	return WriteStringOut(amx, params, 3, 4, presence.status)
+		? 1 : 0;
+}
+
+// native bool:DCC_GetMemberPresenceJson(
+//     const guild_id[], const member_id[], dest[],
+//     max_size = sizeof dest);
+// {"status":...,"activities":[...],"client_status":{...}}
+// for the same cache entry. activities/client_status are
+// capped at 8 KiB each when stored, so a capped entry can
+// make this a JSON prefix rather than valid JSON.
+AMX_DEFINE_NATIVE_IMPL(DCC_GetMemberPresenceJson, 4)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetMemberPresenceJson",
+		params, "ssrd");
+	std::string const guild_id = StrParam(amx, params, 1);
+	std::string const member_id = StrParam(amx, params, 2);
+	ThisBot::MemberPresence presence;
+	if (!CheckSnowflake("DCC_GetMemberPresenceJson",
+			"guild_id", guild_id)
+		|| !CheckSnowflake("DCC_GetMemberPresenceJson",
+			"member_id", member_id)
+		|| !ThisBot::Get()->GetMemberPresence(guild_id,
+			member_id, presence))
+	{
+		WriteStringOut(amx, params, 3, 4, "");
+		return 0;
+	}
+	// status is validated against the known set before it
+	// enters the cache, so plain interpolation is safe.
+	std::string const text = "{\"status\":\"" + presence.status
+		+ "\",\"activities\":" + presence.activities_json
+		+ ",\"client_status\":" + presence.client_status_json
+		+ "}";
+	return WriteStringOut(amx, params, 3, 4, text) ? 1 : 0;
+}
+
+// native bool:DCC_GetShardInfo(&shard_id, &shard_count);
+// The shard this process identifies as, from
+// discord_shard_id/discord_shard_count in server.cfg.
+// [0, 1] = unsharded (also before the gateway starts and
+// when the config is absent/invalid).
+AMX_DEFINE_NATIVE_IMPL(DCC_GetShardInfo, 2)
+{
+	ScopedDebugInfo dbg_info(amx, "DCC_GetShardInfo", params,
+		"rr");
+	int shard_id = 0;
+	int shard_count = 1;
+	Network::Get()->WebSocket().GetShardInfo(shard_id,
+		shard_count);
+	return (WriteCellOut(amx, params, 1, shard_id)
+		&& WriteCellOut(amx, params, 2, shard_count)) ? 1 : 0;
+}
+
 // Registration table (see natives_member.hpp for integrator wiring).
 const AMX_NATIVE_INFO member_native_list[] = {
 	{ "DCC_FetchGuildMember", Native::DCC_FetchGuildMember },
@@ -2538,5 +2695,12 @@ const AMX_NATIVE_INFO member_native_list[] = {
 	{ "DCC_GetCachedMemberBannerUrl",
 		Native::DCC_GetCachedMemberBannerUrl },
 	{ "DCC_GetCachedRoleIconUrl", Native::DCC_GetCachedRoleIconUrl },
+	{ "DCC_SetBotPresenceJson", Native::DCC_SetBotPresenceJson },
+	{ "DCC_SetBotActivityFull", Native::DCC_SetBotActivityFull },
+	{ "DCC_GetMemberPresenceStatus",
+		Native::DCC_GetMemberPresenceStatus },
+	{ "DCC_GetMemberPresenceJson",
+		Native::DCC_GetMemberPresenceJson },
+	{ "DCC_GetShardInfo", Native::DCC_GetShardInfo },
 	{ NULL, NULL }
 };

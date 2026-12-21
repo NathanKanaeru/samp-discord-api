@@ -16,6 +16,7 @@
 #include <json.hpp>
 #include <limits>
 #include <regex>
+#include <utility>
 
 
 // Constructed and used on the main thread only (CommandManager
@@ -68,6 +69,28 @@ CommandInteraction::CommandInteraction(CommandInteractionId_t id, UserId_t user,
 	m_Valid = true;
 	int const type = static_cast<int>(type_value);
 	m_Type = type;
+
+	// Wave D1: cache the raw "data" object as JSON text (see
+	// GetDataJson in the header). Capped like the REST response
+	// bodies (64 KiB); an oversize data object (huge resolved
+	// sets) is not cached and the getters report it instead of
+	// handing Pawn a truncated, unparseable prefix. The
+	// interaction itself stays fully usable either way.
+	{
+		json data_obj;
+		if (utils::TryGetJsonObject(interaction_json, "data",
+				data_obj))
+		{
+			std::string dumped;
+			if (utils::TryDumpJson(data_obj, dumped))
+			{
+				if (dumped.size() <= kMaxDataJsonBytes)
+					m_DataJson = std::move(dumped);
+				else
+					m_DataJsonOversize = true;
+			}
+		}
+	}
 	utils::TryGetJsonString(interaction_json, "application_id",
 		m_ApplicationId);
 	if (!utils::IsValidSnowflake(m_ApplicationId))

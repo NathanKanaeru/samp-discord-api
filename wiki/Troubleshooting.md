@@ -132,6 +132,33 @@ sudo apt install gcc-multilib g++-multilib libc6-dev-i386
 
 A vendored library (typically `yaml-cpp` 0.7.0 from `log-core`) misses `<cstdint>` includes when built with gcc 15+. Build with gcc-14 (see the first item above) or patch the vendored source to add the missing include.
 
+## New `server.cfg` keys behave unexpectedly
+
+* **`discord_gateway_compress 1` does nothing** — correct: zlib-stream
+  compression is not implemented in this build. The plugin logs a
+  warning and connects uncompressed (`"compress": false`).
+* **Shard config ignored / duplicate events** — an invalid
+  `discord_shard_id`/`discord_shard_count` pair (need
+  `0 <= id < count`, count 1–10000) logs an error and identifies
+  unsharded `[0, 1]`. One process is one shard; every process must use
+  the same count and a distinct id.
+* **`DCC_OnVoiceServerUpdate` token is empty** — by design. Set
+  `discord_expose_voice_token 1` only if your script connects to voice,
+  and treat the token as a secret.
+* **Slash command cannot reply ephemerally / open a modal first** — the
+  automatic defer already answered. Set `discord_auto_defer_commands 0`
+  or call `DCC_SetAutoDeferCommands(false)`, then answer within
+  Discord's 3-second window yourself.
+* **`DCC_OnRawGatewayEvent` never fires / payload is invalid JSON** —
+  it is opt-in (`discord_raw_gateway_events 1`), and payloads over
+  64 KiB are truncated to a JSON prefix. Use the typed forwards for
+  large events such as `GUILD_CREATE`.
+* **Message handler never fires** — the forward is
+  `DCC_OnMessageCreate` (there is no `DCC_OnChannelMessage`), and
+  reading message text needs the privileged Message Content intent.
+
+See [[Extended API]] for the full config table.
+
 ---
 
 ## Still stuck?

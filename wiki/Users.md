@@ -58,3 +58,7 @@ DCC_GetUserDiscriminator(DCC_User:user, dest[],                  max_size = size
 DCC_IsUserBot          (DCC_User:user, &bool:is_bot);
 DCC_IsUserVerified     (DCC_User:user, &bool:is_verified);
 ```
+
+## Extended (typed REST) natives
+
+Typed REST user/member natives: `DCC_FetchUser`, `DCC_FetchCurrentUser`, `DCC_ModifyCurrentUser`, current-user guilds/connections, DM/group-DM creation, application role-connection, and field getters (global name, avatar/banner hash, accent color, flags, premium type) with CDN builders (`DCC_GetUserAvatarCdnUrl`, `DCC_GetDefaultAvatarCdnUrl`, …). See [[Extended API]].

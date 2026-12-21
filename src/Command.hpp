@@ -5,6 +5,8 @@
 #include "PawnDispatcher.hpp"
 #include "Callback.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -177,6 +179,17 @@ private:
 	const unsigned int m_InitValue = 1;
 	std::atomic<unsigned int> m_Initialized{ 0 };
 	std::atomic<bool> m_HandlersRegistered{ false };
+	// READY application flags (wave D1): application.flags from
+	// the READY dispatch (Command.cpp handler in this slice),
+	// refreshed on every READY and also filled from the
+	// /oauth2/applications/@me fetch chain. Written on the
+	// WebSocket/HTTP thread, read by DCC_GetBotApplicationFlags
+	// on the main thread, hence atomic. m_HasApplicationFlags
+	// distinguishes "not ready yet" from a genuine flags == 0.
+	// The application id itself stays in ThisBot
+	// (SetApplicationID in the same READY handler).
+	std::atomic<std::uint64_t> m_ApplicationFlags{ 0 };
+	std::atomic<bool> m_HasApplicationFlags{ false };
 	// Monotonic pawn ids (audit-threading #12), main thread only.
 	CommandId_t m_NextCommandId = 1;
 public:
@@ -196,4 +209,18 @@ public:
 	// Called on the main thread when the READY command fetch chain
 	// finishes (successfully or not, so init never hangs).
 	void MarkInitialized();
+	// READY application flags (see m_ApplicationFlags above).
+	void SetApplicationFlags(std::uint64_t flags)
+	{
+		m_ApplicationFlags.store(flags, std::memory_order_relaxed);
+		m_HasApplicationFlags.store(true, std::memory_order_relaxed);
+	}
+	// False until the first READY (or application fetch) lands.
+	bool GetApplicationFlags(std::uint64_t &flags) const
+	{
+		if (!m_HasApplicationFlags.load(std::memory_order_relaxed))
+			return false;
+		flags = m_ApplicationFlags.load(std::memory_order_relaxed);
+		return true;
+	}
 };	
