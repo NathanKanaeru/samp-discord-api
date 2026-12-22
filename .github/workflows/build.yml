@@ -28,10 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        os: [windows-2022, ubuntu-24.04]
         build-type: [Debug, Release]
         include:
-          - os: windows-latest
+          - os: windows-2022
             cmake-args: "-AWin32 -T v143,host=x86 -DGH_ACBUILD=TRUE -DUSING_BOOST_NO_CONAN=TRUE -DUSING_OPENSSL_NO_CONAN=TRUE -DBoost_NO_BOOST_CMAKE=ON -DCONAN_DISABLE_CHECK_COMPILER=ON"
           - os: ubuntu-24.04
             cmake-args: "-DCMAKE_CXX_FLAGS=-m32 -DCMAKE_C_FLAGS=-m32 -DGH_ACBUILD=TRUE"
@@ -40,18 +40,28 @@ jobs:
     env:
       BUILD_TYPE: ${{ matrix.build-type }}
       CMAKE_BUILD_PARALLEL_LEVEL: 2
-      CONAN_CMAKE_GENERATOR: "Visual Studio 17 2022"
-      CONAN_CMAKE_GENERATOR_PLATFORM: "Win32"
-      CONAN_CMAKE_GENERATOR_TOOLSET: "v143"
-      CONAN_VCVARS_VER: "14.4"
-      VCVARS_VER: "14.4"
-      VSCMD_ARG_VCVARS_VER: "14.4"
       CONAN_REQUEST_TIMEOUT: "600"
       CONAN_RETRIES: "5"
       CONAN_RETRY_WAIT: "10"
-      CONAN_USER_HOME: C:\.c
 
     steps:
+      # Windows-only Conan/MSVC settings. These must not leak into the Linux
+      # jobs: CONAN_USER_HOME=C:\.c makes conan abort on Linux ("Invalid
+      # CONAN_USER_HOME value"), and the VS generator does not exist there.
+      - if: runner.os == 'Windows'
+        name: Set Windows Conan/MSVC env
+        shell: bash
+        run: |
+          {
+            echo 'CONAN_CMAKE_GENERATOR=Visual Studio 17 2022'
+            echo 'CONAN_CMAKE_GENERATOR_PLATFORM=Win32'
+            echo 'CONAN_CMAKE_GENERATOR_TOOLSET=v143'
+            echo 'CONAN_VCVARS_VER=14.4'
+            echo 'VCVARS_VER=14.4'
+            echo 'VSCMD_ARG_VCVARS_VER=14.4'
+            echo 'CONAN_USER_HOME=C:\.c'
+          } >> "$GITHUB_ENV"
+
       - if: runner.os == 'Windows'
         name: Enable Long Paths
         run: |
@@ -69,6 +79,9 @@ jobs:
 
       - name: get-cmake
         uses: lukka/get-cmake@latest
+        with:
+          # CMake 4.x breaks the old Conan 1.x recipes (fmt 7.1.3 etc.)
+          cmakeVersion: "~3.31.0"
 
       - if: runner.os == 'Windows'
         name: Cache Conan
