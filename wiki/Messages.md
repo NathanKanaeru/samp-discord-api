@@ -4,8 +4,11 @@ Discord messages flow through the connector both ways: incoming messages (gatewa
 
 * [Message lifecycle](#message-lifecycle) — how Pawn handles are created and freed.
 * [Reading a message](#reading-a-message) — author, content, mentions, channel, ID.
-* [Editing](#editing).
-* [Deleting](#deleting).
+* [Sending](#sending) — handle-based sends plus the typed REST send natives (reply, stickers, attachments, full-field JSON).
+* [Editing](#editing) — handle edit plus full-field edit by snowflake.
+* [Deleting](#deleting) — single, bulk, crosspost.
+* [Pins and polls](#pins-and-polls).
+* [Message forwards](#message-forwards) — update/delete/pin/poll-vote/typing events.
 * [Persistence and caching](#persistence-and-caching) — keep messages alive across callbacks.
 * [Reactions](#reactions) — see [[Emojis and Reactions]].
 * [Reference](#reference).
@@ -70,6 +73,64 @@ public DCC_OnMessageCreate(DCC_Message:message)
 
 > Reading the actual user-typed text requires the **Message Content Intent** to be enabled in the Discord Developer Portal. Without it, `DCC_GetMessageContent` returns an empty string for messages that do not mention the bot.
 
+## Sending
+
+The handle-based sends cover plain text, embeds, and components:
+
+```pawn
+DCC_SendChannelMessage(channel, "Server restarting in 5 minutes.");
+DCC_SendChannelEmbedMessage(channel, embed, "optional text");
+DCC_SendChannelMessageEx(channel, "Pick one:", embed, rows, 1);
+```
+
+The typed REST natives address the channel by snowflake id, so they also
+work for channels that are not in the cache. They are asynchronous: they
+return `bool` (`true` = queued, `false` = invalid arguments, nothing sent)
+and report through an optional callback
+`public MyCallback(status, const body[], ...)` where `status` is the HTTP
+status (`0` = never sent / network failure) and `body` is the raw JSON
+response (truncated to 64 KiB). See [[Extended API]] for the shared
+conventions.
+
+```pawn
+// Reply + allowed_mentions + stickers (comma-separated, max 3) + flags + tts.
+// content may be "" only when sticker_ids is given.
+DCC_SendMessageEx(channel_id, "pong", reply_message_id, true,
+    "{\"parse\":[\"users\"],\"replied_user\":false}",
+    "", DCC_MESSAGE_FLAG_SUPPRESS_NOTIFICATIONS, false, "OnSent");
+
+// One file attachment (multipart, read from the server disk, max 25 MiB)
+DCC_SendMessageWithAttachment(channel_id, "see log", "scriptfiles/server.log");
+
+// Full create field set as JSON. Unknown keys are rejected. Keys include
+// embeds/components (arrays, max 10/40), allowed_mentions,
+// message_reference (reply or forward), sticker_ids, flags, tts, nonce +
+// enforce_nonce, thread_name + applied_tags (forum/media posts), poll,
+// shared_client_theme, and attachments via "files" (CSV or array of server
+// paths, max 10, 25 MiB total) and/or "attachments" metadata objects.
+// At least one of content/embeds/components/sticker_ids/poll/
+// message_reference/soundboard_sound_id/attachments is required.
+DCC_SendMessageFull(channel_id, "Report attached",
+    "{\"files\":[\"scriptfiles/report.txt\"],\"flags\":4096}", "OnSent");
+```
+
+Message flags for sends: `DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS` (4) and
+`DCC_MESSAGE_FLAG_SUPPRESS_NOTIFICATIONS` (4096). The full flag set
+(`DCC_MESSAGE_FLAG_CROSSPOSTED`, `..._HAS_THREAD`, `..._EPHEMERAL`,
+`..._IS_VOICE_MESSAGE`, `..._COMPONENTS_V2`, …) is listed in
+[[Extended API]]; cached messages expose their raw flags via
+`DCC_GetMessageFlags`.
+
+Fetching existing messages by snowflake:
+
+```pawn
+DCC_FetchMessage(channel_id, message_id, "OnFetched");        // one message
+DCC_FetchChannelMessages(channel_id, 50, "", "", "", "OnHistory"); // newest first, limit 1-100,
+                                                                   // at most one of before/after/around
+DCC_SearchGuildMessagesEx(guild_id, "{\"content\":\"restart\"}", "OnSearch"); // full filter set;
+                                                                   // 202 + retry_after = index not ready
+```
+
 ## Editing
 
 ```pawn
@@ -82,6 +143,22 @@ DCC_EditMessage(message, "see embed", e);
 
 The embed handle is consumed and freed by the call. The message handle must
 still be valid (persistent or freshly created — see below).
+
+By snowflake, without a cached handle:
+
+```pawn
+// set_content=false leaves content untouched; embeds_json "[]" removes all
+// embeds, "" leaves them; flags -1 = unchanged.
+DCC_EditMessageById(channel_id, message_id, "edited", true, "", "", -1, "OnEdited");
+
+// Full-field edit: components (array, max 40; "[]" removes all),
+// allowed_mentions, flags (0 or SUPPRESS_EMBEDS only), and attachment
+// replacement. Attachments absent = keep current set, "attachments":[]
+// removes all, {"id":"<existing snowflake>"} keeps one, and keep+upload
+// mixes in the same multipart PATCH.
+DCC_EditMessageFull(channel_id, message_id,
+    "{\"content\":\"done\",\"components\":[]}", "OnEdited");
+```
 
 ## Deleting
 
@@ -99,6 +176,57 @@ DCC_DeleteInternalMessage(message);
 ```
 
 That is useful for persistent messages you no longer want to keep tracking.
+
+By snowflake:
+
+```pawn
+DCC_DeleteMessageById(channel_id, message_id, "cleanup", "OnDeleted");
+// Bulk delete: comma-separated ids, 2-100, each younger than 2 weeks
+// (older ids fail the whole request with 400).
+DCC_BulkDeleteMessages(channel_id, "111...,222...", "spam wave", "OnDeleted");
+// Crosspost an announcement-channel message to following channels.
+DCC_CrosspostMessage(channel_id, message_id, "OnCrossposted");
+```
+
+## Pins and polls
+
+```pawn
+DCC_PinMessage(channel_id, message_id, "rules", "OnPinned");
+DCC_UnpinMessage(channel_id, message_id, "", "OnUnpinned");
+// Body: {"items":[{"pinned_at":"...","message":{...}}],"has_more":bool}
+DCC_FetchChannelPins(channel_id, "", 50, "OnPins");
+
+// Poll: question max 300 chars, answers '|' separated (1-10, max 55 each),
+// duration 1-768 hours.
+DCC_CreatePollMessage(channel_id, "Restart tonight?", "Yes|No|Later",
+    "", 24, false, DCC_POLL_LAYOUT_DEFAULT, "OnPoll");
+// answer_id is the 1-based answer index; body is {"users":[...]}.
+DCC_FetchPollAnswerVoters(channel_id, message_id, 1, "", 25, "OnVoters");
+DCC_EndPoll(channel_id, message_id, "OnPollEnded");  // expire early
+```
+
+## Message forwards
+
+Beyond `DCC_OnMessageCreate` / `DCC_OnMessageDelete` /
+`DCC_OnMessageReaction`, these fire even when the message is not cached —
+snowflake strings are always passed and the Pawn handles are
+`DCC_INVALID_*` for uncached objects (`guild_id` is `""` for DMs):
+
+```pawn
+forward DCC_OnMessageUpdate(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+forward DCC_OnMessageDeleteBulk(DCC_Channel:channel, DCC_Guild:guild, const channel_id[], const guild_id[], const message_ids[][DCC_ID_SIZE], count);
+forward DCC_OnChannelPinsUpdate(DCC_Channel:channel, DCC_Guild:guild, const channel_id[], const guild_id[], const last_pin_timestamp[]);
+forward DCC_OnMessagePollVoteAdd(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
+forward DCC_OnMessagePollVoteRemove(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const message_id[], const channel_id[], const guild_id[], const user_id[], answer_id);
+forward DCC_OnTypingStart(DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, const channel_id[], const guild_id[], const user_id[], timestamp);
+// Always-fire variants (cached or not). When the message IS cached the
+// legacy forward fires first, then the Ex one — handle one or the other.
+forward DCC_OnMessageDeleteEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, const message_id[], const channel_id[], const guild_id[]);
+forward DCC_OnMessageReactionEx(DCC_Message:message, DCC_Channel:channel, DCC_Guild:guild, DCC_User:user, DCC_Emoji:emoji, DCC_MessageReactionType:reaction_type, const message_id[], const channel_id[], const guild_id[], const user_id[], const emoji_id[], const emoji_name[], bool:burst, reaction_kind);
+```
+
+Poll-vote forwards need the `GUILD_MESSAGE_POLLS` /
+`DIRECT_MESSAGE_POLLS` intents (both in the default `DCC_INTENT_ALL`).
 
 ## Persistence and caching
 
@@ -190,4 +318,37 @@ DCC_CacheChannelMessage      (const channel_id[DCC_ID_SIZE],
 
 ## Extended (typed REST) natives
 
-Typed REST message natives (snowflake-id addressed): `DCC_FetchMessage`, `DCC_FetchChannelMessages`, `DCC_SendMessageEx`, `DCC_SendMessageWithAttachment`, `DCC_CreatePollMessage`, `DCC_EditMessageById`, `DCC_DeleteMessageById`, `DCC_BulkDeleteMessages`, `DCC_CrosspostMessage`, pin/unpin + `DCC_FetchChannelPins`, reaction add/remove/fetch, poll voters/end, and cached-field getters (`DCC_GetMessageType`, `DCC_IsMessagePinned`, timestamps, flags, attachment/embed counts, `DCC_HasMessagePoll`). New forwards include `DCC_OnMessageUpdate`, `DCC_OnMessageDeleteBulk`, `DCC_OnChannelPinsUpdate`, poll-vote and typing events. Conventions: [[Extended API]].
+All typed REST message natives (snowflake-id addressed, callback
+`status`/`body` convention from [[Extended API]]):
+
+```pawn
+native bool:DCC_FetchMessage(const channel_id[], const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchChannelMessages(const channel_id[], limit = 50, const before_id[] = "", const after_id[] = "", const around_id[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_SendMessageEx(const channel_id[], const content[], const reply_message_id[] = "", bool:fail_if_reply_missing = true, const allowed_mentions_json[] = "", const sticker_ids[] = "", flags = 0, bool:tts = false, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_SendMessageWithAttachment(const channel_id[], const content[], const file_path[], const filename[] = "", const content_type[] = "", const reply_message_id[] = "", const allowed_mentions_json[] = "", const sticker_ids[] = "", flags = 0, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_SendMessageFull(const channel_id[], const content[], const options_json[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_CreatePollMessage(const channel_id[], const question[], const answers[], const content[] = "", duration_hours = 24, bool:allow_multiselect = false, layout_type = DCC_POLL_LAYOUT_DEFAULT, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_EditMessageById(const channel_id[], const message_id[], const content[], bool:set_content = true, const embeds_json[] = "", const allowed_mentions_json[] = "", flags = -1, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_EditMessageFull(const channel_id[], const message_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteMessageById(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_BulkDeleteMessages(const channel_id[], const message_ids[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_CrosspostMessage(const channel_id[], const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_PinMessage(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_UnpinMessage(const channel_id[], const message_id[], const audit_reason[] = "", const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchChannelPins(const channel_id[], const before_timestamp[] = "", limit = 50, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_FetchPollAnswerVoters(const channel_id[], const message_id[], answer_id, const after_user_id[] = "", limit = 25, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_EndPoll(const channel_id[], const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_SearchGuildMessagesEx(const guild_id[], const options_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+
+// cached-message field getters (sentinels when the payload lacked the field)
+native bool:DCC_GetMessageType(DCC_Message:message, &type);           // -1 unknown
+native bool:DCC_IsMessagePinned(DCC_Message:message, &bool:is_pinned);
+native bool:DCC_GetMessageTimestamp(DCC_Message:message, dest[], max_size = sizeof dest);
+native bool:DCC_GetMessageEditedTimestamp(DCC_Message:message, dest[], max_size = sizeof dest);
+native bool:DCC_GetMessageFlags(DCC_Message:message, &flags);
+native bool:DCC_GetMessageAttachmentCount(DCC_Message:message, &count);
+native bool:DCC_GetMessageEmbedCount(DCC_Message:message, &count);
+native bool:DCC_HasMessagePoll(DCC_Message:message, &bool:has_poll);
+```
+
+Reaction REST natives are listed in [[Emojis and Reactions]].

@@ -16,7 +16,7 @@ cd samp-discord-api
 Artefak:
 
 - `build/artifact/plugins/discord-connector.so` (ELF 32-bit)
-- `build/artifact/pawno/include/discord-connector.inc`
+- `build/artifact/pawno/include/discord-connector.inc` (574 native + 83 forward)
 
 Catatan:
 
@@ -41,11 +41,12 @@ export CONAN_CACERT_PATH="$HOME/tools/dcc-ca-bundle.pem"
 ./setup-build.sh --build --force-conan-openssl
 ```
 
-Hasil saat itu: exit 0, 40/40 target, `discord-connector.so` ELF
-32-bit 11 MB (belum di-strip), `.inc` tergenerate dengan 145 native +
-18 forward. Catatan gelombang D3: permukaan sekarang 562 native + 81
-forward (`discord-connector.inc.in` per `6ced01f`); resep di atas
-tidak dijalankan ulang untuk gelombang dokumentasi ini, jadi angka
-artefak di atas adalah hasil build lama, bukan klaim build terbaru.
+Hasil: exit 0, 40/40 target, `discord-connector.so` ELF 32-bit
+(belum di-strip), `.inc` tergenerate dari `discord-connector.inc.in`
+dengan permukaan terkini **574 native + 83 forward** (master
+`531c917`). Resep yang sama menghasilkan build lokal yang dipakai
+QA live 22 Desember 2026 (open.mp 1.6.7 di bawah qemu-i386, lihat
+[TESTING.md](TESTING.md) dan [QA-RESULTS.md](QA-RESULTS.md)).
+Build Windows belum terverifikasi.
 Build pertama ±12 menit (compile OpenSSL+fmt dari Conan); build berikutnya
 inkremental jauh lebih cepat karena cache Conan di `~/.conan`.

@@ -1,11 +1,12 @@
 # Interactions
 
-An *interaction* is a single user action that originates inside Discord and lands in your gamemode: a slash command run, a button click, a select-menu pick, or a modal submission. Every interaction comes with a `DCC_Interaction:` handle that lets you read the data the user sent and respond exactly once.
+An *interaction* is a single user action that originates inside Discord and lands in your gamemode: a slash command run, a button click, a select-menu pick, an autocomplete request, or a modal submission. Every interaction comes with a `DCC_Interaction:` handle that lets you read the data the user sent and respond. The handle (and the interaction token, which never reaches Pawn and is never logged) stays valid for **15 minutes** after delivery — the registry keeps at most 512 interactions and evicts the oldest under spam — so response and followup natives also work later from a timer or a REST callback if you pass the handle along (e.g. through the callback `format`, `"d"`).
 
 This page is the cookbook for everything you can do with that handle.
 
 * [Interaction types](#interaction-types)
-* [The single OnInteraction forward](#the-single-oninteraction-forward)
+* [Forwards: generic first, then specific](#forwards-generic-first-then-specific)
+* [Autocomplete](#autocomplete)
 * [Reading the context](#reading-the-context) — channel, guild, content.
 * [Reading slash command options](#reading-slash-command-options)
 * [Reading select menu picks (in messages)](#reading-select-menu-picks-in-messages)
@@ -22,15 +23,47 @@ enum DCC_InteractionType
     DCC_INTERACTION_COMPONENT    = 3,   // a button click or a select menu pick
     DCC_INTERACTION_MODAL_SUBMIT = 5    // a modal was submitted
 };
+// Additive defines for the remaining Discord types:
+#define DCC_INTERACTION_PING         (1)   // HTTP interactions only; not delivered
+#define DCC_INTERACTION_AUTOCOMPLETE (4)   // option autocomplete request
 ```
 
-Slash commands also dispatch to the dedicated callback you specified in `DCC_CreateCommand`, so you can keep the per-command logic separate.
+## Forwards: generic first, then specific
 
-## The single OnInteraction forward
+Every interaction (types 2/3/4/5) fires the generic forward **first**,
+then its type-specific one:
 
 ```pawn
+forward DCC_OnInteractionCreate(DCC_Interaction:interaction, DCC_User:user,
+                                type, const command_name[]);
+```
+
+`command_name` holds the command name for types 2/4 and the `custom_id`
+for types 3/5. This is also how commands created through the typed JSON
+natives (`DCC_CreateApplicationCommand`, `DCC_BulkOverwriteApplicationCommands`)
+reach Pawn: they have no cached `DCC_Command`/callback, so without the
+generic forward the interaction would be lost. If you implement both the
+generic and a specific forward you receive both, generic first — respond
+in only one of them.
+
+| Type | Specific forward |
+|---|---|
+| 2 command | the callback named in `DCC_CreateCommand` (if the command is cached) |
+| 3 component | `DCC_OnInteraction` |
+| 4 autocomplete | `DCC_OnAutocomplete` |
+| 5 modal submit | `DCC_OnInteraction` |
+
+## The OnInteraction forward (components and modal submits)
+
+```pawn
+forward DCC_OnInteractionCreate(DCC_Interaction:interaction, DCC_User:user,
+                                type, const command_name[]); // generic, fires first
 forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
                           DCC_InteractionType:type, const custom_id[]);
+forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user,
+                           const command_name[]);
+forward DCC_OnApplicationCommandPermissionsUpdate(const command_id[],
+                          const guild_id[], const permissions_json[]);
 ```
 
 * `interaction` — handle for reading data and responding.
@@ -54,6 +87,36 @@ public DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
 }
 ```
 
+## Autocomplete
+
+Options marked `"autocomplete":true` (only expressible through the JSON
+command natives — see [[Slash Commands]]) fire:
+
+```pawn
+forward DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user,
+                           const command_name[]);
+
+public DCC_OnAutocomplete(DCC_Interaction:interaction, DCC_User:user,
+                          const command_name[])
+{
+    new path[64], partial[128];
+    new DCC_CommandOptionType:type;
+    DCC_GetInteractionFocusedOption(interaction, path, partial, type);
+
+    // Build up to 25 choices without hand-escaping JSON:
+    new choice[256], choices[1024] = "[";
+    DCC_BuildAutocompleteChoice("Los Santos", "ls", choice);
+    strcat(choices, choice); strcat(choices, "]");
+    // or DCC_BuildAutocompleteChoiceInt(name, value, dest) for integers
+    DCC_SendInteractionAutocomplete(interaction, choices);
+    return 1;
+}
+```
+
+Answer inside the forward — Discord's window is 3 seconds and no
+automatic defer is sent for autocomplete. Every option (focused or not)
+is also readable via `DCC_GetInteractionOption`.
+
 ## Reading the context
 
 Every interaction exposes its origin:
@@ -69,6 +132,26 @@ DCC_GetInteractionContent(interaction, content);  // first option value (command
 ```
 
 `DCC_GetInteractionGuild` returns `DCC_INVALID_GUILD` for DM interactions.
+
+More context getters:
+
+```pawn
+native bool:DCC_GetInteractionType(DCC_Interaction:interaction, &DCC_InteractionType:type);
+native bool:DCC_GetInteractionId(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+native bool:DCC_GetInteractionLocale(DCC_Interaction:interaction, locale[], guild_locale[], locale_size = sizeof locale, guild_locale_size = sizeof guild_locale);
+native bool:DCC_GetInteractionResolved(DCC_Interaction:interaction, const kind[], const id[], dest[], max_size = sizeof dest);
+native bool:DCC_GetInteractionEntitlements(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+native bool:DCC_GetInteractionAuthorizingOwners(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+// Raw "data" object exactly as Discord sent it (token never included),
+// cached for the 15-minute lifetime; false when absent, over the 64 KiB
+// cache cap, or dest is too small (never truncated — size dest generously).
+native bool:DCC_GetInteractionDataJson(DCC_Interaction:interaction, dest[], max_size = sizeof dest);
+native bool:DCC_GetInteractionCommandJson(DCC_Interaction:interaction, dest[], max_size = sizeof dest); // types 2/4 only
+```
+
+`DCC_GetInteractionResolved` kinds are `"user"`, `"member"`, `"role"`,
+`"channel"`, `"message"`, `"attachment"`. Entitlements/authorizing
+owners come back as JSON text (`"[]"` / `"{}"` when absent).
 
 ## Reading slash command options
 
@@ -151,7 +234,18 @@ The connector walks both V1 (Action Row > Text Input) and V2 (Label > component)
 
 ## Responding
 
-You **must** respond within 3 seconds. There are four mutually exclusive ways to respond:
+The **initial** response must reach Discord within 3 seconds. By
+default (`discord_auto_defer_commands` on) application commands are
+auto-deferred (callback type 5, "bot is thinking…") before your callback
+runs, so your first `DCC_SendInteractionMessage`/`Embed` edits that
+deferred message and you may take longer than 3 seconds. The trade-off:
+an auto-deferred command cannot answer ephemerally or open a modal as its
+first response. Disable the defer with `discord_auto_defer_commands 0`
+in `server.cfg` or `DCC_SetAutoDeferCommands(false)` (read it back with
+`DCC_GetAutoDeferCommands()`); your script then owns the 3-second
+deadline. Component and modal-submit interactions are never auto-deferred.
+
+There are three mutually exclusive handle-based ways to respond:
 
 ```pawn
 // 1. Plain text
@@ -161,22 +255,52 @@ DCC_SendInteractionMessage(interaction, "Done.");
 DCC_SendInteractionEmbed(interaction, my_embed);
 DCC_SendInteractionEmbed(interaction, my_embed, "Optional text on top.");
 
-// 3. Modal — only allowed for COMMAND or COMPONENT types
+// 3. Modal — only allowed for COMMAND (auto-defer off) or COMPONENT types
 DCC_SendInteractionModal(interaction, my_modal);
-
-// 4. Defer (handled internally)
-//    The connector always sends DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE for
-//    slash commands, then your call to one of the responders above edits
-//    the deferred message. This means you can take longer than 3 seconds
-//    inside the command callback.
 ```
 
-After the first response, subsequent calls **edit** the original message:
+Typed initial-response natives give full payload control (refused when
+an initial response is already queued, including the auto-defer):
+
+```pawn
+native bool:DCC_CreateInteractionResponse(DCC_Interaction:interaction, response_type, const data_json[] = "", bool:with_response = false, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeferInteractionResponse(DCC_Interaction:interaction, bool:ephemeral = false, const callback[] = "", const format[] = "", {Float, _}:...); // type 5
+native bool:DCC_DeferInteractionUpdate(DCC_Interaction:interaction, const callback[] = "", const format[] = "", {Float, _}:...);   // type 6, ack component
+native bool:DCC_UpdateInteractionMessage(DCC_Interaction:interaction, const data_json[], const callback[] = "", const format[] = "", {Float, _}:...); // type 7
+native bool:DCC_SendInteractionAutocomplete(DCC_Interaction:interaction, const choices_json[], const callback[] = "", const format[] = "", {Float, _}:...); // type 8
+native bool:DCC_SendInteractionModalJson(DCC_Interaction:interaction, const modal_json[], const callback[] = "", const format[] = "", {Float, _}:...); // type 9
+```
+
+Callback types: `DCC_CALLBACK_PONG` (1), `DCC_CALLBACK_CHANNEL_MESSAGE`
+(4), `DCC_CALLBACK_DEFERRED_MESSAGE` (5), `DCC_CALLBACK_DEFERRED_UPDATE`
+(6), `DCC_CALLBACK_UPDATE_MESSAGE` (7),
+`DCC_CALLBACK_AUTOCOMPLETE_RESULT` (8), `DCC_CALLBACK_MODAL` (9),
+`DCC_CALLBACK_LAUNCH_ACTIVITY` (12). In `data_json`,
+`"flags":64` (`DCC_MESSAGE_FLAG_EPHEMERAL`) makes a reply ephemeral and
+`DCC_MESSAGE_FLAG_COMPONENTS_V2` (32768) enables Components V2 layout
+(see [[Message Components]]).
+
+
+After the first response, subsequent handle-based calls **edit** the
+original message:
 
 ```pawn
 DCC_SendInteractionMessage(interaction, "Working on it…");
-// ... a few hundred ms later
+// ... a few hundred ms later (handle valid for 15 minutes)
 DCC_SendInteractionMessage(interaction, "All done!");
+```
+
+Original-response and followup natives (full `data_json` control;
+followups are new messages, `"flags":64` for ephemeral):
+
+```pawn
+native bool:DCC_GetOriginalInteractionResponse(DCC_Interaction:interaction, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_EditOriginalInteractionResponse(DCC_Interaction:interaction, const data_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteOriginalInteractionResponse(DCC_Interaction:interaction, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_CreateInteractionFollowup(DCC_Interaction:interaction, const data_json[], bool:wait = false, const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_GetInteractionFollowup(DCC_Interaction:interaction, const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_EditInteractionFollowup(DCC_Interaction:interaction, const message_id[], const data_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+native bool:DCC_DeleteInteractionFollowup(DCC_Interaction:interaction, const message_id[], const callback[] = "", const format[] = "", {Float, _}:...);
 ```
 
 ## Reference
@@ -221,6 +345,32 @@ forward DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
                           DCC_InteractionType:type, const custom_id[]);
 ```
 
+## Command permissions
+
+Fetch overwrites with `DCC_FetchGuildCommandPermissions(guild_id)` /
+`DCC_FetchApplicationCommandPermissions(guild_id, command_id)`. Editing
+requires a user OAuth2 token with the
+`applications.commands.permissions.update` scope, supplied by your
+gamemode (never logged or stored by the plugin):
+
+```pawn
+native bool:DCC_ModifyApplicationCommandPermissionsEx(const guild_id[], const command_id[], const permissions_json[], const bearer_token[], const callback[] = "", const format[] = "", {Float, _}:...);
+```
+
+> **Deprecated:** the bulk/batch permission edit is dead — Discord
+> disabled the batch `PUT .../commands/permissions` endpoint (405,
+> verified live 2026-12-22), so both `DCC_BulkEditGuildCommandPermissions`
+> and its bearer-token twin `DCC_ModifyGuildApplicationCommandPermissionsEx`
+> will fail. Edit permissions per command instead. The bot-token
+> `DCC_EditApplicationCommandPermissions` remains declared but Discord
+> may answer 403; prefer the per-command `*Ex` bearer form above.
+
+Permission entry types: `DCC_COMMAND_PERMISSION_ROLE` (1), `_USER` (2),
+`_CHANNEL` (3). Changes fire `DCC_OnApplicationCommandPermissionsUpdate`.
+
 ## Extended (typed REST) natives
 
-Typed interaction natives: application-command CRUD + bulk overwrite, guild/application command permissions, interaction responses (create/defer/update/autocomplete/modal-JSON), original-response and followup fetch/edit/delete, Components-V2 JSON builders (`DCC_BuildTextDisplayComponent` … `DCC_BuildContainerComponent`), and field getters (type, id, focused option, locale, resolved data, entitlements, authorizing owners). Auto-defer is controlled by `discord_auto_defer_commands` / `DCC_SetAutoDeferCommands`. Forwards: `DCC_OnAutocomplete`, `DCC_OnApplicationCommandPermissionsUpdate`. See [[Extended API]].
+Application-command CRUD and the remaining typed natives are covered in
+[[Slash Commands]] and [[Extended API]]; Components-V2 JSON builders
+(`DCC_BuildTextDisplayComponent` … `DCC_BuildContainerComponent`) in
+[[Message Components]].

@@ -1,204 +1,777 @@
 # Constants
 
-Every enum and `#define` exported by `discord-connector.inc`. Use this page as the single source of truth when picking a constant.
+Every enum and `#define` exported by `discord-connector.inc` — **15 enums** and **438 defines**, grouped by domain with their exact values from the shipped include. The include is authoritative; if this page and `discord-connector.inc` ever disagree, the include wins.
 
-* [Tag types and `INVALID` sentinels](#tag-types-and-invalid-sentinels)
-* [Buffer sizes](#buffer-sizes)
-* [Channel types](#channel-types) — `DCC_ChannelType`
-* [Presence](#presence) — `DCC_UserPresenceStatus`, `DCC_BotPresenceStatus`
-* [Reactions](#reactions) — `DCC_MessageReactionType`
-* [Components](#components) — `DCC_ComponentType`, `DCC_ButtonStyle`, `DCC_TextInputStyle`
-* [Interactions](#interactions) — `DCC_InteractionType`
-* [Slash command options](#slash-command-options) — `DCC_CommandOptionType`
-
----
-
-## Tag types and `INVALID` sentinels
-
-The connector represents Discord objects with strongly-tagged Pawn handles. Each one has an `INVALID` sentinel:
-
-| Tag                | Sentinel                | Notes                                  |
-|--------------------|-------------------------|----------------------------------------|
-| `DCC_Channel:`     | `DCC_INVALID_CHANNEL`   | Returned by `DCC_FindChannel*` on miss.|
-| `DCC_User:`        | `DCC_INVALID_USER`      |                                        |
-| `DCC_Role:`        | `DCC_INVALID_ROLE`      |                                        |
-| `DCC_Guild:`       | `DCC_INVALID_GUILD`     |                                        |
-| `DCC_Component:`   | `DCC_INVALID_COMPONENT` | Buttons / select menus / inputs.       |
-| `DCC_ActionRow:`   | `DCC_INVALID_ACTION_ROW`| Layout container.                      |
-| `DCC_Modal:`       | `DCC_INVALID_MODAL`     |                                        |
-| `DCC_Embed:`       | `DCC_INVALID_EMBED`     |                                        |
-| `DCC_Emoji:`       | `DCC_Emoji:0`           | No named macro - compare to `0` or `DCC_Emoji:0`. |
-| `DCC_Message:`     | `DCC_Message:0`         | No named macro.                        |
-| `DCC_Interaction:` | —                       | Only delivered by callbacks.           |
-| `DCC_Command:`     | —                       | Returned only from `DCC_CreateCommand`.|
-| `DCC_Option:`      | `DCC_Option:0`          | No named macro.                        |
-
-Always check `handle != DCC_INVALID_*` before using lookup results.
+| Group | Enums | Defines |
+|---|---:|---:|
+| [Handles, sizes & invalid sentinels](#handles-sizes--invalid-sentinels) | 0 | 16 |
+| [Gateway intents](#gateway-intents) | 0 | 22 |
+| [Channels, threads, forum & stage](#channels-threads-forum--stage) | 2 | 20 |
+| [Presence & activity](#presence--activity) | 2 | 15 |
+| [Messages, reactions & polls](#messages-reactions--polls) | 1 | 17 |
+| [Components & modals](#components--modals) | 3 | 9 |
+| [Interactions & commands](#interactions--commands) | 2 | 16 |
+| [Guilds](#guilds) | 3 | 44 |
+| [Audit log action types](#audit-log-action-types) | 0 | 69 |
+| [Permissions](#permissions) | 0 | 106 |
+| [Members, users & roles](#members-users--roles) | 0 | 36 |
+| [Emoji & stickers](#emoji--stickers) | 2 | 0 |
+| [AutoMod](#automod) | 0 | 14 |
+| [Scheduled events](#scheduled-events) | 0 | 8 |
+| [Application, SKU, entitlements & lobby](#application-sku-entitlements--lobby) | 0 | 39 |
+| [Invites](#invites) | 0 | 7 |
+| **Total** | **15** | **438** |
 
 ---
 
-## Buffer sizes
+## Handles, sizes & invalid sentinels
+
+Discord objects are strongly-tagged Pawn handles; check lookup results against the matching `DCC_INVALID_*` sentinel. Use the `*_SIZE` constants when declaring destination buffers, e.g. `new id[DCC_ID_SIZE];`.
 
 ```pawn
-#define DCC_ID_SIZE                  (20 + 1)   // discord snowflake (20 chars) + null
-#define DCC_USERNAME_SIZE            (32 + 1)
-#define DCC_NICKNAME_SIZE            (32 + 1)
-#define DCC_EMOJI_NAME_SIZE          (32 + 1)
-#define DCC_COMMAND_SIZE             (32 + 1)
+#define DCC_INVALID_CHANNEL DCC_Channel:0
+#define DCC_INVALID_USER DCC_User:0
+#define DCC_INVALID_ROLE DCC_Role:0
+#define DCC_INVALID_GUILD DCC_Guild:0
+#define DCC_INVALID_COMPONENT DCC_Component:0
+#define DCC_INVALID_ACTION_ROW DCC_ActionRow:0
+#define DCC_INVALID_MODAL DCC_Modal:0
+#define DCC_INVALID_EMBED DCC_Embed:0
+#define DCC_ID_SIZE (20 + 1)
+#define DCC_USERNAME_SIZE (32 + 1)
+#define DCC_NICKNAME_SIZE (32 + 1)
+#define DCC_EMOJI_NAME_SIZE (32 + 1)
+#define DCC_COMMAND_SIZE (32 + 1)
 #define DCC_COMMAND_DESCRIPTION_SIZE (32 + 1)
+#define DCC_INVALID_MESSAGE DCC_Message:0
+#define DCC_INVALID_EMOJI DCC_Emoji:0
 ```
-
-Use them when declaring destination buffers:
-
-```pawn
-new id  [DCC_ID_SIZE];
-new name[DCC_USERNAME_SIZE];
-DCC_GetUserId  (user, id);
-DCC_GetUserName(user, name);
-```
-
-> The `DCC_COMMAND_DESCRIPTION_SIZE` constant uses 32 chars only because the Pawn signature has to declare a fixed length; Discord itself accepts up to 100 chars in the command description. Truncate longer text in your script before passing it.
 
 ---
 
-## Channel types
+## Gateway intents
+
+The plugin reads the intent bitmask before the gamemode loads, from the `DCC_BOT_INTENTS` environment variable or the `discord_bot_intents` server.cfg entry; without a configured value it requests `DCC_INTENT_ALL`. `GUILD_MEMBERS`, `GUILD_PRESENCES` and `MESSAGE_CONTENT` are privileged: enable them in the Discord Developer Portal or Discord closes the gateway connection with code 4014.
+
+```pawn
+#define DCC_INTENT_GUILDS (1)
+#define DCC_INTENT_GUILD_MEMBERS (2)
+#define DCC_INTENT_GUILD_MODERATION (4)
+#define DCC_INTENT_GUILD_EXPRESSIONS (8)
+#define DCC_INTENT_GUILD_INTEGRATIONS (16)
+#define DCC_INTENT_GUILD_WEBHOOKS (32)
+#define DCC_INTENT_GUILD_INVITES (64)
+#define DCC_INTENT_GUILD_VOICE_STATES (128)
+#define DCC_INTENT_GUILD_PRESENCES (256)
+#define DCC_INTENT_GUILD_MESSAGES (512)
+#define DCC_INTENT_GUILD_MESSAGE_REACTIONS (1024)
+#define DCC_INTENT_GUILD_MESSAGE_TYPING (2048)
+#define DCC_INTENT_DIRECT_MESSAGES (4096)
+#define DCC_INTENT_DIRECT_MESSAGE_REACTIONS (8192)
+#define DCC_INTENT_DIRECT_MESSAGE_TYPING (16384)
+#define DCC_INTENT_MESSAGE_CONTENT (32768)
+#define DCC_INTENT_GUILD_SCHEDULED_EVENTS (65536)
+#define DCC_INTENT_AUTO_MODERATION_CONFIGURATION (1048576)
+#define DCC_INTENT_AUTO_MODERATION_EXECUTION (2097152)
+#define DCC_INTENT_GUILD_MESSAGE_POLLS (16777216)
+#define DCC_INTENT_DIRECT_MESSAGE_POLLS (33554432)
+#define DCC_INTENT_ALL (53608447)
+```
+
+---
+
+## Channels, threads, forum & stage
+
+### `enum DCC_ChannelType`
 
 ```pawn
 enum DCC_ChannelType
 {
-    GUILD_TEXT     = 0,
-    DM             = 1,
-    GUILD_VOICE    = 2,
-    GROUP_DM       = 3,
-    GUILD_CATEGORY = 4
+	GUILD_TEXT = 0,
+	DM = 1,
+	GUILD_VOICE = 2,
+	GROUP_DM = 3,
+	GUILD_CATEGORY = 4,
+	GUILD_ANNOUNCEMENT = 5, // formerly GUILD_NEWS
+	GUILD_STORE = 6, // removed by Discord; kept so old data still maps
+	ANNOUNCEMENT_THREAD = 10,
+	PUBLIC_THREAD = 11,
+	PRIVATE_THREAD = 12,
+	GUILD_STAGE_VOICE = 13,
+	GUILD_DIRECTORY = 14,
+	GUILD_FORUM = 15,
+	GUILD_MEDIA = 16
 };
 ```
 
-Used by `DCC_GetChannelType` and `DCC_CreateGuildChannel`.
+### `enum DCC_PermissionOverwriteType`
+
+```pawn
+enum DCC_PermissionOverwriteType
+{
+	DCC_OVERWRITE_ROLE = 0,
+	DCC_OVERWRITE_MEMBER = 1
+};
+```
+
+```pawn
+#define DCC_THREAD_ARCHIVE_1_HOUR   (60)
+#define DCC_THREAD_ARCHIVE_1_DAY    (1440)
+#define DCC_THREAD_ARCHIVE_3_DAYS   (4320)
+#define DCC_THREAD_ARCHIVE_1_WEEK   (10080)
+#define DCC_STAGE_PRIVACY_PUBLIC     (1)
+#define DCC_STAGE_PRIVACY_GUILD_ONLY (2)
+#define DCC_FORUM_SORT_LATEST_ACTIVITY (0)
+#define DCC_FORUM_SORT_CREATION_DATE   (1)
+#define DCC_FORUM_LAYOUT_NOT_SET   (0)
+#define DCC_FORUM_LAYOUT_LIST_VIEW (1)
+#define DCC_FORUM_LAYOUT_GALLERY_VIEW (2)
+#define DCC_CHANNEL_FLAG_PINNED                    (1 << 1)  // thread
+#define DCC_CHANNEL_FLAG_REQUIRE_TAG               (1 << 4)  // forum/media
+#define DCC_CHANNEL_FLAG_HIDE_MEDIA_DOWNLOAD_OPTIONS (1 << 15) // media
+#define DCC_VIDEO_QUALITY_AUTO (1)
+#define DCC_VIDEO_QUALITY_FULL (2)
+#define DCC_FORUM_TAG_MATCH_SOME (0)
+#define DCC_FORUM_TAG_MATCH_ALL  (1)
+#define DCC_CHANNEL_FLAG_CHANNEL_OBFUSCATED      (1 << 17)
+#define DCC_CHANNEL_FLAG_IS_SPOILER_CHANNEL      (1 << 21)
+```
 
 ---
 
-## Presence
+## Presence & activity
+
+### `enum DCC_UserPresenceStatus`
 
 ```pawn
 enum DCC_UserPresenceStatus
 {
-    INVALID = 0,
-    ONLINE,
-    IDLE,
-    DO_NOT_DISTURB,
-    OFFLINE
+	INVALID = 0,
+	ONLINE = 1,
+	IDLE = 2,
+	DO_NOT_DISTURB = 3,
+	OFFLINE = 4
 };
 ```
 
-Returned by `DCC_GetGuildMemberStatus`. Requires the **Presence Intent**.
+### `enum DCC_BotPresenceStatus`
 
 ```pawn
 enum DCC_BotPresenceStatus
 {
-    INVALID = 0,
-    ONLINE,
-    IDLE,
-    DO_NOT_DISTURB,
-    INVISIBLE,
-    OFFLINE
+	INVALID = 0,
+	ONLINE,
+	IDLE,
+	DO_NOT_DISTURB,
+	INVISIBLE,
+	OFFLINE
 };
 ```
 
-Used by `DCC_GetBotPresenceStatus` and `DCC_SetBotPresenceStatus`. Note that the bot variant has an extra `INVISIBLE` state that does not exist on the user side.
+```pawn
+#define DCC_ACTIVITY_PLAYING (0)
+#define DCC_ACTIVITY_STREAMING (1)
+#define DCC_ACTIVITY_LISTENING (2)
+#define DCC_ACTIVITY_WATCHING (3)
+#define DCC_ACTIVITY_CUSTOM (4)
+#define DCC_ACTIVITY_COMPETING (5)
+#define DCC_ACTIVITY_FLAG_INSTANCE (1 << 0)
+#define DCC_ACTIVITY_FLAG_JOIN (1 << 1)
+#define DCC_ACTIVITY_FLAG_SPECTATE (1 << 2)
+#define DCC_ACTIVITY_FLAG_JOIN_REQUEST (1 << 3)
+#define DCC_ACTIVITY_FLAG_SYNC (1 << 4)
+#define DCC_ACTIVITY_FLAG_PLAY (1 << 5)
+#define DCC_ACTIVITY_FLAG_PARTY_PRIVACY_FRIENDS (1 << 6)
+#define DCC_ACTIVITY_FLAG_PARTY_PRIVACY_VOICE_CHANNEL (1 << 7)
+#define DCC_ACTIVITY_FLAG_EMBEDDED (1 << 8)
+```
 
 ---
 
-## Reactions
+## Messages, reactions & polls
+
+### `enum DCC_MessageReactionType`
 
 ```pawn
 enum DCC_MessageReactionType
 {
-    REACTION_ADD = 0,
-    REACTION_REMOVE,
-    REACTION_REMOVE_ALL,
-    REACTION_REMOVE_EMOJI
+	REACTION_ADD = 0, // Sent when a user adds a reaction to a message.
+	REACTION_REMOVE, // Sent when a user removes a reaction from a message.
+	REACTION_REMOVE_ALL, // Sent when a user explicitly removes all reactions from a message.
+	REACTION_REMOVE_EMOJI // Sent when a bot removes all instances of a given emoji from the reactions of a message.
 };
 ```
 
-Delivered as the fourth argument of `DCC_OnMessageReaction`. See [[Emojis and Reactions]].
+```pawn
+#define DCC_MESSAGE_FLAG_SUPPRESS_EMBEDS (4)
+#define DCC_MESSAGE_FLAG_SUPPRESS_NOTIFICATIONS (4096)
+#define DCC_REACTION_TYPE_NORMAL (0)
+#define DCC_REACTION_TYPE_BURST (1)
+#define DCC_POLL_LAYOUT_DEFAULT (1)
+#define DCC_MESSAGE_FLAG_IS_COMPONENTS_V2 (32768)
+#define DCC_MESSAGE_FLAG_EPHEMERAL (64)
+#define DCC_MESSAGE_FLAG_COMPONENTS_V2 (32768)
+#define DCC_MESSAGE_FLAG_CROSSPOSTED                      (1 << 0)
+#define DCC_MESSAGE_FLAG_IS_CROSSPOST                     (1 << 1)
+#define DCC_MESSAGE_FLAG_SOURCE_MESSAGE_DELETED           (1 << 3)
+#define DCC_MESSAGE_FLAG_URGENT                           (1 << 4)
+#define DCC_MESSAGE_FLAG_HAS_THREAD                       (1 << 5)
+#define DCC_MESSAGE_FLAG_LOADING                          (1 << 7)
+#define DCC_MESSAGE_FLAG_FAILED_TO_MENTION_SOME_ROLES_IN_THREAD (1 << 8)
+#define DCC_MESSAGE_FLAG_HAS_SNAPSHOT                     (1 << 14)
+#define DCC_MESSAGE_FLAG_IS_VOICE_MESSAGE (8192)
+```
 
 ---
 
-## Components
+## Components & modals
+
+### `enum DCC_ComponentType`
 
 ```pawn
 enum DCC_ComponentType
 {
-    DCC_COMPONENT_ACTION_ROW     = 1,
-    DCC_COMPONENT_BUTTON         = 2,
-    DCC_COMPONENT_STRING_SELECT  = 3,
-    DCC_COMPONENT_TEXT_INPUT     = 4,
-    DCC_COMPONENT_USER_SELECT    = 5,
-    DCC_COMPONENT_ROLE_SELECT    = 6,
-    DCC_COMPONENT_MENTION_SELECT = 7,
-    DCC_COMPONENT_CHANNEL_SELECT = 8,
-    DCC_COMPONENT_LABEL          = 18,    // V2 wrapper for selects/files in modals
-    DCC_COMPONENT_FILE_UPLOAD    = 19     // modal-only file upload component
+	DCC_COMPONENT_ACTION_ROW = 1,
+	DCC_COMPONENT_BUTTON = 2,
+	DCC_COMPONENT_STRING_SELECT = 3,
+	DCC_COMPONENT_TEXT_INPUT = 4,
+	DCC_COMPONENT_USER_SELECT = 5,
+	DCC_COMPONENT_ROLE_SELECT = 6,
+	DCC_COMPONENT_MENTION_SELECT = 7,
+	DCC_COMPONENT_CHANNEL_SELECT = 8,
+	DCC_COMPONENT_LABEL = 18,
+	DCC_COMPONENT_FILE_UPLOAD = 19
 };
 ```
 
-Pass to `DCC_CreateSelectMenu` to choose the menu flavour. The `LABEL` and `FILE_UPLOAD` types are managed internally by `DCC_AddModalComponent` / `DCC_CreateFileUpload` — you usually do not refer to them by hand.
+### `enum DCC_ButtonStyle`
 
 ```pawn
 enum DCC_ButtonStyle
 {
-    DCC_STYLE_PRIMARY   = 1,    // blurple
-    DCC_STYLE_SECONDARY = 2,    // grey
-    DCC_STYLE_SUCCESS   = 3,    // green
-    DCC_STYLE_DANGER    = 4,    // red
-    DCC_STYLE_LINK      = 5     // grey, opens a URL, no callback
+	DCC_STYLE_PRIMARY = 1,
+	DCC_STYLE_SECONDARY = 2,
+	DCC_STYLE_SUCCESS = 3,
+	DCC_STYLE_DANGER = 4,
+	DCC_STYLE_LINK = 5
 };
 ```
+
+### `enum DCC_TextInputStyle`
 
 ```pawn
 enum DCC_TextInputStyle
 {
-    DCC_TEXT_STYLE_SHORT     = 1,    // single line
-    DCC_TEXT_STYLE_PARAGRAPH = 2     // multi-line text area
+	DCC_TEXT_STYLE_SHORT = 1,
+	DCC_TEXT_STYLE_PARAGRAPH = 2
 };
+```
+
+```pawn
+#define DCC_COMPONENT_SECTION (9)
+#define DCC_COMPONENT_TEXT_DISPLAY (10)
+#define DCC_COMPONENT_THUMBNAIL (11)
+#define DCC_COMPONENT_MEDIA_GALLERY (12)
+#define DCC_COMPONENT_FILE (13)
+#define DCC_COMPONENT_SEPARATOR (14)
+#define DCC_COMPONENT_CONTAINER (17)
+#define DCC_SEPARATOR_SPACING_SMALL (1)
+#define DCC_SEPARATOR_SPACING_LARGE (2)
 ```
 
 ---
 
-## Interactions
+## Interactions & commands
+
+### `enum DCC_InteractionType`
 
 ```pawn
 enum DCC_InteractionType
 {
-    DCC_INTERACTION_COMMAND      = 2,
-    DCC_INTERACTION_COMPONENT    = 3,
-    DCC_INTERACTION_MODAL_SUBMIT = 5
+	DCC_INTERACTION_COMMAND = 2,
+	DCC_INTERACTION_COMPONENT = 3,
+	DCC_INTERACTION_MODAL_SUBMIT = 5
 };
 ```
 
-Third argument of `DCC_OnInteraction`. See [[Interactions]].
-
----
-
-## Slash command options
+### `enum DCC_CommandOptionType`
 
 ```pawn
 enum DCC_CommandOptionType
 {
-    DCC_OPTION_SUB_COMMAND       = 1,
-    DCC_OPTION_SUB_COMMAND_GROUP = 2,
-    DCC_OPTION_STRING            = 3,
-    DCC_OPTION_INTEGER           = 4,
-    DCC_OPTION_BOOLEAN           = 5,
-    DCC_OPTION_USER              = 6,
-    DCC_OPTION_CHANNEL           = 7,
-    DCC_OPTION_ROLE              = 8
+	DCC_OPTION_SUB_COMMAND = 1,
+	DCC_OPTION_SUB_COMMAND_GROUP = 2,
+	DCC_OPTION_STRING = 3,
+	DCC_OPTION_INTEGER = 4,
+	DCC_OPTION_BOOLEAN = 5,
+	DCC_OPTION_USER = 6,
+	DCC_OPTION_CHANNEL = 7,
+	DCC_OPTION_ROLE = 8,
+	DCC_OPTION_MENTIONABLE = 9,
+	DCC_OPTION_NUMBER = 10,
+	DCC_OPTION_ATTACHMENT = 11
 };
 ```
 
-Used by `DCC_AddCommandOption` and the `&type` out-parameter of `DCC_GetInteractionOption`. See [[Slash Commands]].
+```pawn
+#define DCC_INTERACTION_PING (1)
+#define DCC_INTERACTION_AUTOCOMPLETE (4)
+#define DCC_CALLBACK_PONG (1)
+#define DCC_CALLBACK_CHANNEL_MESSAGE (4)
+#define DCC_CALLBACK_DEFERRED_MESSAGE (5)
+#define DCC_CALLBACK_DEFERRED_UPDATE (6)
+#define DCC_CALLBACK_UPDATE_MESSAGE (7)
+#define DCC_CALLBACK_AUTOCOMPLETE_RESULT (8)
+#define DCC_CALLBACK_MODAL (9)
+#define DCC_CALLBACK_LAUNCH_ACTIVITY (12)
+#define DCC_COMMAND_TYPE_CHAT_INPUT (1)
+#define DCC_COMMAND_TYPE_USER (2)
+#define DCC_COMMAND_TYPE_MESSAGE (3)
+#define DCC_COMMAND_PERMISSION_ROLE (1)
+#define DCC_COMMAND_PERMISSION_USER (2)
+#define DCC_COMMAND_PERMISSION_CHANNEL (3)
+```
 
-## Extended (typed REST) natives
+---
 
-The typed domains add their own constant groups in the `.inc` (message flags, reaction types, poll layout, guild verification/MFA/premium levels, audit-log action types, onboarding mode, role-connection metadata types, event-webhooks status, lobby member flags, intent bits `DCC_INTENT_*`). The shipped `discord-connector.inc` is the authoritative list; domain overview: [[Extended API]].
+## Guilds
+
+`DCC_GUILD_FEATURE_*` values are the feature strings Discord sends, for use with `DCC_HasGuildFeature`.
+
+### `enum DCC_GuildVerificationLevel`
+
+```pawn
+enum DCC_GuildVerificationLevel
+{
+	DCC_GUILD_VERIFICATION_NONE = 0,
+	DCC_GUILD_VERIFICATION_LOW = 1,
+	DCC_GUILD_VERIFICATION_MEDIUM = 2,
+	DCC_GUILD_VERIFICATION_HIGH = 3,
+	DCC_GUILD_VERIFICATION_VERY_HIGH = 4
+};
+```
+
+### `enum DCC_GuildMfaLevel`
+
+```pawn
+enum DCC_GuildMfaLevel
+{
+	DCC_GUILD_MFA_NONE = 0,
+	DCC_GUILD_MFA_ELEVATED = 1
+};
+```
+
+### `enum DCC_GuildPremiumTier`
+
+```pawn
+enum DCC_GuildPremiumTier
+{
+	DCC_GUILD_PREMIUM_NONE = 0,
+	DCC_GUILD_PREMIUM_TIER_1 = 1,
+	DCC_GUILD_PREMIUM_TIER_2 = 2,
+	DCC_GUILD_PREMIUM_TIER_3 = 3
+};
+```
+
+```pawn
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_JOIN_NOTIFICATIONS            (1 << 0)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_PREMIUM_SUBSCRIPTIONS         (1 << 1)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_GUILD_REMINDER_NOTIFICATIONS  (1 << 2)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_JOIN_NOTIFICATION_REPLIES     (1 << 3)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_ROLE_SUBSCRIPTION_NOTIFICATIONS         (1 << 4)
+#define DCC_SYSTEM_CHANNEL_SUPPRESS_ROLE_SUBSCRIPTION_NOTIFICATION_REPLIES  (1 << 5)
+#define DCC_ONBOARDING_MODE_DEFAULT   0
+#define DCC_ONBOARDING_MODE_ADVANCED  1
+#define DCC_GUILD_FEATURE_ANIMATED_BANNER            "ANIMATED_BANNER"
+#define DCC_GUILD_FEATURE_ANIMATED_ICON              "ANIMATED_ICON"
+#define DCC_GUILD_FEATURE_APPLICATION_COMMAND_PERMISSIONS_V2 "APPLICATION_COMMAND_PERMISSIONS_V2"
+#define DCC_GUILD_FEATURE_AUTO_MODERATION            "AUTO_MODERATION"
+#define DCC_GUILD_FEATURE_BANNER                     "BANNER"
+#define DCC_GUILD_FEATURE_COMMUNITY                  "COMMUNITY"
+#define DCC_GUILD_FEATURE_CREATOR_MONETIZABLE_PROVISIONAL "CREATOR_MONETIZABLE_PROVISIONAL"
+#define DCC_GUILD_FEATURE_CREATOR_STORE_PAGE         "CREATOR_STORE_PAGE"
+#define DCC_GUILD_FEATURE_DEVELOPER_SUPPORT_SERVER   "DEVELOPER_SUPPORT_SERVER"
+#define DCC_GUILD_FEATURE_DISCOVERABLE               "DISCOVERABLE"
+#define DCC_GUILD_FEATURE_ENHANCED_ROLE_COLORS       "ENHANCED_ROLE_COLORS"
+#define DCC_GUILD_FEATURE_FEATURABLE                 "FEATURABLE"
+#define DCC_GUILD_FEATURE_GUILD_TAGS                 "GUILD_TAGS"
+#define DCC_GUILD_FEATURE_GUESTS_ENABLED             "GUESTS_ENABLED"
+#define DCC_GUILD_FEATURE_INVITES_DISABLED           "INVITES_DISABLED"
+#define DCC_GUILD_FEATURE_INVITE_SPLASH              "INVITE_SPLASH"
+#define DCC_GUILD_FEATURE_MEMBER_VERIFICATION_GATE_ENABLED "MEMBER_VERIFICATION_GATE_ENABLED"
+#define DCC_GUILD_FEATURE_MORE_SOUNDBOARD            "MORE_SOUNDBOARD"
+#define DCC_GUILD_FEATURE_MORE_STICKERS              "MORE_STICKERS"
+#define DCC_GUILD_FEATURE_NEWS                       "NEWS"
+#define DCC_GUILD_FEATURE_PARTNERED                  "PARTNERED"
+#define DCC_GUILD_FEATURE_PREVIEW_ENABLED            "PREVIEW_ENABLED"
+#define DCC_GUILD_FEATURE_PRUNE_REQUIRES_ADMIN       "PRUNE_REQUIRES_ADMIN"
+#define DCC_GUILD_FEATURE_RAID_ALERTS_DISABLED       "RAID_ALERTS_DISABLED"
+#define DCC_GUILD_FEATURE_ROLE_ICONS                 "ROLE_ICONS"
+#define DCC_GUILD_FEATURE_ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE"
+#define DCC_GUILD_FEATURE_ROLE_SUBSCRIPTIONS_ENABLED "ROLE_SUBSCRIPTIONS_ENABLED"
+#define DCC_GUILD_FEATURE_SOUNDBOARD                 "SOUNDBOARD"
+#define DCC_GUILD_FEATURE_TICKETED_EVENTS_ENABLED    "TICKETED_EVENTS_ENABLED"
+#define DCC_GUILD_FEATURE_VANITY_URL                 "VANITY_URL"
+#define DCC_GUILD_FEATURE_VERIFIED                   "VERIFIED"
+#define DCC_GUILD_FEATURE_VIP_REGIONS                "VIP_REGIONS"
+#define DCC_GUILD_FEATURE_WELCOME_SCREEN_ENABLED     "WELCOME_SCREEN_ENABLED"
+#define DCC_GUILD_FEATURE_COMMERCE                   "COMMERCE"
+#define DCC_GUILD_FEATURE_MONETIZATION_ENABLED       "MONETIZATION_ENABLED"
+#define DCC_GUILD_FEATURE_PRIVATE_THREADS            "PRIVATE_THREADS"
+```
+
+---
+
+## Audit log action types
+
+```pawn
+#define DCC_AUDIT_GUILD_UPDATE                            1
+#define DCC_AUDIT_CHANNEL_CREATE                          10
+#define DCC_AUDIT_CHANNEL_UPDATE                          11
+#define DCC_AUDIT_CHANNEL_DELETE                          12
+#define DCC_AUDIT_CHANNEL_OVERWRITE_CREATE                13
+#define DCC_AUDIT_CHANNEL_OVERWRITE_UPDATE                14
+#define DCC_AUDIT_CHANNEL_OVERWRITE_DELETE                15
+#define DCC_AUDIT_MEMBER_KICK                             20
+#define DCC_AUDIT_MEMBER_PRUNE                            21
+#define DCC_AUDIT_MEMBER_BAN_ADD                          22
+#define DCC_AUDIT_MEMBER_BAN_REMOVE                       23
+#define DCC_AUDIT_MEMBER_UPDATE                           24
+#define DCC_AUDIT_MEMBER_ROLE_UPDATE                      25
+#define DCC_AUDIT_MEMBER_MOVE                             26
+#define DCC_AUDIT_MEMBER_DISCONNECT                       27
+#define DCC_AUDIT_BOT_ADD                                 28
+#define DCC_AUDIT_ROLE_CREATE                             30
+#define DCC_AUDIT_ROLE_UPDATE                             31
+#define DCC_AUDIT_ROLE_DELETE                             32
+#define DCC_AUDIT_INVITE_CREATE                           40
+#define DCC_AUDIT_INVITE_UPDATE                           41
+#define DCC_AUDIT_INVITE_DELETE                           42
+#define DCC_AUDIT_WEBHOOK_CREATE                          50
+#define DCC_AUDIT_WEBHOOK_UPDATE                          51
+#define DCC_AUDIT_WEBHOOK_DELETE                          52
+#define DCC_AUDIT_EMOJI_CREATE                            60
+#define DCC_AUDIT_EMOJI_UPDATE                            61
+#define DCC_AUDIT_EMOJI_DELETE                            62
+#define DCC_AUDIT_MESSAGE_DELETE                          72
+#define DCC_AUDIT_MESSAGE_BULK_DELETE                     73
+#define DCC_AUDIT_MESSAGE_PIN                             74
+#define DCC_AUDIT_MESSAGE_UNPIN                           75
+#define DCC_AUDIT_INTEGRATION_CREATE                      80
+#define DCC_AUDIT_INTEGRATION_UPDATE                      81
+#define DCC_AUDIT_INTEGRATION_DELETE                      82
+#define DCC_AUDIT_STAGE_INSTANCE_CREATE                   83
+#define DCC_AUDIT_STAGE_INSTANCE_UPDATE                   84
+#define DCC_AUDIT_STAGE_INSTANCE_DELETE                   85
+#define DCC_AUDIT_STICKER_CREATE                          90
+#define DCC_AUDIT_STICKER_UPDATE                          91
+#define DCC_AUDIT_STICKER_DELETE                          92
+#define DCC_AUDIT_GUILD_SCHEDULED_EVENT_CREATE            100
+#define DCC_AUDIT_GUILD_SCHEDULED_EVENT_UPDATE            101
+#define DCC_AUDIT_GUILD_SCHEDULED_EVENT_DELETE            102
+#define DCC_AUDIT_THREAD_CREATE                           110
+#define DCC_AUDIT_THREAD_UPDATE                           111
+#define DCC_AUDIT_THREAD_DELETE                           112
+#define DCC_AUDIT_APPLICATION_COMMAND_PERMISSION_UPDATE   120
+#define DCC_AUDIT_SOUNDBOARD_SOUND_CREATE                 121
+#define DCC_AUDIT_SOUNDBOARD_SOUND_UPDATE                 122
+#define DCC_AUDIT_SOUNDBOARD_SOUND_DELETE                 123
+#define DCC_AUDIT_AUTO_MODERATION_RULE_CREATE             124
+#define DCC_AUDIT_AUTO_MODERATION_RULE_UPDATE             125
+#define DCC_AUDIT_AUTO_MODERATION_RULE_DELETE             126
+#define DCC_AUDIT_AUTO_MODERATION_BLOCK_MESSAGE           127
+#define DCC_AUDIT_AUTO_MODERATION_FLAG_TO_CHANNEL         128
+#define DCC_AUDIT_AUTO_MODERATION_USER_COMMUNICATION_DISABLED 129
+#define DCC_AUDIT_AUTO_MODERATION_QUARANTINE_USER         130
+#define DCC_AUDIT_CREATOR_MONETIZATION_REQUEST_CREATED    131
+#define DCC_AUDIT_CREATOR_MONETIZATION_TERMS_ACCEPTED     132
+#define DCC_AUDIT_ONBOARDING_PROMPT_CREATE                133
+#define DCC_AUDIT_ONBOARDING_PROMPT_UPDATE                134
+#define DCC_AUDIT_ONBOARDING_PROMPT_DELETE                135
+#define DCC_AUDIT_ONBOARDING_CREATE                       136
+#define DCC_AUDIT_ONBOARDING_UPDATE                       137
+#define DCC_AUDIT_HOME_SETTINGS_CREATE                    138
+#define DCC_AUDIT_HOME_SETTINGS_UPDATE                    139
+#define DCC_AUDIT_VOICE_CHANNEL_STATUS_UPDATE             140
+#define DCC_AUDIT_VOICE_CHANNEL_START_TIME_UPDATE         141
+```
+
+---
+
+## Permissions
+
+A Pawn cell is 32 bit and a Discord permission bitfield is 64 bit, so every permission is a `_LO`/`_HI` pair: OR the LO parts together and the HI parts together. Bit 47 is unassigned upstream; the highest assigned bit is `BYPASS_SLOWMODE` (52).
+
+```pawn
+#define DCC_PERMISSION_CREATE_INSTANT_INVITE_LO (1) // 1 << 0
+#define DCC_PERMISSION_CREATE_INSTANT_INVITE_HI (0)
+#define DCC_PERMISSION_KICK_MEMBERS_LO (2) // 1 << 1
+#define DCC_PERMISSION_KICK_MEMBERS_HI (0)
+#define DCC_PERMISSION_BAN_MEMBERS_LO (4) // 1 << 2
+#define DCC_PERMISSION_BAN_MEMBERS_HI (0)
+#define DCC_PERMISSION_ADMINISTRATOR_LO (8) // 1 << 3
+#define DCC_PERMISSION_ADMINISTRATOR_HI (0)
+#define DCC_PERMISSION_MANAGE_CHANNELS_LO (16) // 1 << 4
+#define DCC_PERMISSION_MANAGE_CHANNELS_HI (0)
+#define DCC_PERMISSION_MANAGE_GUILD_LO (32) // 1 << 5
+#define DCC_PERMISSION_MANAGE_GUILD_HI (0)
+#define DCC_PERMISSION_ADD_REACTIONS_LO (64) // 1 << 6
+#define DCC_PERMISSION_ADD_REACTIONS_HI (0)
+#define DCC_PERMISSION_VIEW_AUDIT_LOG_LO (128) // 1 << 7
+#define DCC_PERMISSION_VIEW_AUDIT_LOG_HI (0)
+#define DCC_PERMISSION_PRIORITY_SPEAKER_LO (256) // 1 << 8
+#define DCC_PERMISSION_PRIORITY_SPEAKER_HI (0)
+#define DCC_PERMISSION_STREAM_LO (512) // 1 << 9
+#define DCC_PERMISSION_STREAM_HI (0)
+#define DCC_PERMISSION_VIEW_CHANNEL_LO (1024) // 1 << 10
+#define DCC_PERMISSION_VIEW_CHANNEL_HI (0)
+#define DCC_PERMISSION_SEND_MESSAGES_LO (2048) // 1 << 11
+#define DCC_PERMISSION_SEND_MESSAGES_HI (0)
+#define DCC_PERMISSION_SEND_TTS_MESSAGES_LO (4096) // 1 << 12
+#define DCC_PERMISSION_SEND_TTS_MESSAGES_HI (0)
+#define DCC_PERMISSION_MANAGE_MESSAGES_LO (8192) // 1 << 13
+#define DCC_PERMISSION_MANAGE_MESSAGES_HI (0)
+#define DCC_PERMISSION_EMBED_LINKS_LO (16384) // 1 << 14
+#define DCC_PERMISSION_EMBED_LINKS_HI (0)
+#define DCC_PERMISSION_ATTACH_FILES_LO (32768) // 1 << 15
+#define DCC_PERMISSION_ATTACH_FILES_HI (0)
+#define DCC_PERMISSION_READ_MESSAGE_HISTORY_LO (65536) // 1 << 16
+#define DCC_PERMISSION_READ_MESSAGE_HISTORY_HI (0)
+#define DCC_PERMISSION_MENTION_EVERYONE_LO (131072) // 1 << 17
+#define DCC_PERMISSION_MENTION_EVERYONE_HI (0)
+#define DCC_PERMISSION_USE_EXTERNAL_EMOJIS_LO (262144) // 1 << 18
+#define DCC_PERMISSION_USE_EXTERNAL_EMOJIS_HI (0)
+#define DCC_PERMISSION_VIEW_GUILD_INSIGHTS_LO (524288) // 1 << 19
+#define DCC_PERMISSION_VIEW_GUILD_INSIGHTS_HI (0)
+#define DCC_PERMISSION_CONNECT_LO (1048576) // 1 << 20
+#define DCC_PERMISSION_CONNECT_HI (0)
+#define DCC_PERMISSION_SPEAK_LO (2097152) // 1 << 21
+#define DCC_PERMISSION_SPEAK_HI (0)
+#define DCC_PERMISSION_MUTE_MEMBERS_LO (4194304) // 1 << 22
+#define DCC_PERMISSION_MUTE_MEMBERS_HI (0)
+#define DCC_PERMISSION_DEAFEN_MEMBERS_LO (8388608) // 1 << 23
+#define DCC_PERMISSION_DEAFEN_MEMBERS_HI (0)
+#define DCC_PERMISSION_MOVE_MEMBERS_LO (16777216) // 1 << 24
+#define DCC_PERMISSION_MOVE_MEMBERS_HI (0)
+#define DCC_PERMISSION_USE_VAD_LO (33554432) // 1 << 25
+#define DCC_PERMISSION_USE_VAD_HI (0)
+#define DCC_PERMISSION_CHANGE_NICKNAME_LO (67108864) // 1 << 26
+#define DCC_PERMISSION_CHANGE_NICKNAME_HI (0)
+#define DCC_PERMISSION_MANAGE_NICKNAMES_LO (134217728) // 1 << 27
+#define DCC_PERMISSION_MANAGE_NICKNAMES_HI (0)
+#define DCC_PERMISSION_MANAGE_ROLES_LO (268435456) // 1 << 28
+#define DCC_PERMISSION_MANAGE_ROLES_HI (0)
+#define DCC_PERMISSION_MANAGE_WEBHOOKS_LO (536870912) // 1 << 29
+#define DCC_PERMISSION_MANAGE_WEBHOOKS_HI (0)
+#define DCC_PERMISSION_MANAGE_GUILD_EXPRESSIONS_LO (1073741824) // 1 << 30
+#define DCC_PERMISSION_MANAGE_GUILD_EXPRESSIONS_HI (0)
+#define DCC_PERMISSION_MANAGE_EMOJIS_AND_STICKERS_LO (1073741824)
+#define DCC_PERMISSION_MANAGE_EMOJIS_AND_STICKERS_HI (0)
+#define DCC_PERMISSION_USE_APPLICATION_COMMANDS_LO (0x80000000) // 1 << 31
+#define DCC_PERMISSION_USE_APPLICATION_COMMANDS_HI (0)
+#define DCC_PERMISSION_REQUEST_TO_SPEAK_LO (0) // 1 << 32
+#define DCC_PERMISSION_REQUEST_TO_SPEAK_HI (1)
+#define DCC_PERMISSION_MANAGE_EVENTS_LO (0) // 1 << 33
+#define DCC_PERMISSION_MANAGE_EVENTS_HI (2)
+#define DCC_PERMISSION_MANAGE_THREADS_LO (0) // 1 << 34
+#define DCC_PERMISSION_MANAGE_THREADS_HI (4)
+#define DCC_PERMISSION_CREATE_PUBLIC_THREADS_LO (0) // 1 << 35
+#define DCC_PERMISSION_CREATE_PUBLIC_THREADS_HI (8)
+#define DCC_PERMISSION_CREATE_PRIVATE_THREADS_LO (0) // 1 << 36
+#define DCC_PERMISSION_CREATE_PRIVATE_THREADS_HI (16)
+#define DCC_PERMISSION_USE_EXTERNAL_STICKERS_LO (0) // 1 << 37
+#define DCC_PERMISSION_USE_EXTERNAL_STICKERS_HI (32)
+#define DCC_PERMISSION_SEND_MESSAGES_IN_THREADS_LO (0) // 1 << 38
+#define DCC_PERMISSION_SEND_MESSAGES_IN_THREADS_HI (64)
+#define DCC_PERMISSION_USE_EMBEDDED_ACTIVITIES_LO (0) // 1 << 39
+#define DCC_PERMISSION_USE_EMBEDDED_ACTIVITIES_HI (128)
+#define DCC_PERMISSION_MODERATE_MEMBERS_LO (0) // 1 << 40
+#define DCC_PERMISSION_MODERATE_MEMBERS_HI (256)
+#define DCC_PERMISSION_VIEW_CREATOR_MONETIZATION_ANALYTICS_LO (0) // 1 << 41
+#define DCC_PERMISSION_VIEW_CREATOR_MONETIZATION_ANALYTICS_HI (512)
+#define DCC_PERMISSION_USE_SOUNDBOARD_LO (0) // 1 << 42
+#define DCC_PERMISSION_USE_SOUNDBOARD_HI (1024)
+#define DCC_PERMISSION_CREATE_GUILD_EXPRESSIONS_LO (0) // 1 << 43
+#define DCC_PERMISSION_CREATE_GUILD_EXPRESSIONS_HI (2048)
+#define DCC_PERMISSION_CREATE_EVENTS_LO (0) // 1 << 44
+#define DCC_PERMISSION_CREATE_EVENTS_HI (4096)
+#define DCC_PERMISSION_USE_EXTERNAL_SOUNDS_LO (0) // 1 << 45
+#define DCC_PERMISSION_USE_EXTERNAL_SOUNDS_HI (8192)
+#define DCC_PERMISSION_SEND_VOICE_MESSAGES_LO (0) // 1 << 46
+#define DCC_PERMISSION_SEND_VOICE_MESSAGES_HI (16384)
+#define DCC_PERMISSION_SET_VOICE_CHANNEL_STATUS_LO (0) // 1 << 48
+#define DCC_PERMISSION_SET_VOICE_CHANNEL_STATUS_HI (65536)
+#define DCC_PERMISSION_SEND_POLLS_LO (0) // 1 << 49
+#define DCC_PERMISSION_SEND_POLLS_HI (131072)
+#define DCC_PERMISSION_USE_EXTERNAL_APPS_LO (0) // 1 << 50
+#define DCC_PERMISSION_USE_EXTERNAL_APPS_HI (262144)
+#define DCC_PERMISSION_PIN_MESSAGES_LO (0) // 1 << 51
+#define DCC_PERMISSION_PIN_MESSAGES_HI (524288)
+#define DCC_PERMISSION_BYPASS_SLOWMODE_LO (0) // 1 << 52
+#define DCC_PERMISSION_BYPASS_SLOWMODE_HI (1048576)
+```
+
+---
+
+## Members, users & roles
+
+```pawn
+#define DCC_USER_FLAG_STAFF (1) // 1 << 0
+#define DCC_USER_FLAG_PARTNER (2) // 1 << 1
+#define DCC_USER_FLAG_HYPESQUAD (4) // 1 << 2
+#define DCC_USER_FLAG_BUG_HUNTER_LEVEL_1 (8) // 1 << 3
+#define DCC_USER_FLAG_HYPESQUAD_ONLINE_HOUSE_1 (64) // 1 << 6
+#define DCC_USER_FLAG_HYPESQUAD_ONLINE_HOUSE_2 (128) // 1 << 7
+#define DCC_USER_FLAG_HYPESQUAD_ONLINE_HOUSE_3 (256) // 1 << 8
+#define DCC_USER_FLAG_PREMIUM_EARLY_SUPPORTER (512) // 1 << 9
+#define DCC_USER_FLAG_TEAM_PSEUDO_USER (1024) // 1 << 10
+#define DCC_USER_FLAG_BUG_HUNTER_LEVEL_2 (16384) // 1 << 14
+#define DCC_USER_FLAG_VERIFIED_BOT (65536) // 1 << 16
+#define DCC_USER_FLAG_VERIFIED_DEVELOPER (131072) // 1 << 17
+#define DCC_USER_FLAG_CERTIFIED_MODERATOR (262144) // 1 << 18
+#define DCC_USER_FLAG_BOT_HTTP_INTERACTIONS (524288) // 1 << 19
+#define DCC_USER_FLAG_ACTIVE_DEVELOPER (4194304) // 1 << 22
+#define DCC_MEMBER_FLAG_DID_REJOIN (1) // 1 << 0
+#define DCC_MEMBER_FLAG_COMPLETED_ONBOARDING (2) // 1 << 1
+#define DCC_MEMBER_FLAG_BYPASSES_VERIFICATION (4) // 1 << 2
+#define DCC_MEMBER_FLAG_STARTED_ONBOARDING (8) // 1 << 3
+#define DCC_MEMBER_FLAG_IS_GUEST (16) // 1 << 4
+#define DCC_MEMBER_FLAG_STARTED_HOME_ACTIONS (32) // 1 << 5
+#define DCC_MEMBER_FLAG_COMPLETED_HOME_ACTIONS (64) // 1 << 6
+#define DCC_MEMBER_FLAG_AUTOMOD_QUARANTINED_USERNAME (128) // 1 << 7
+#define DCC_MEMBER_FLAG_DM_SETTINGS_UPSELL_ACKNOWLEDGED (512) // 1 << 9
+#define DCC_ROLE_FLAG_IN_PROMPT (1) // 1 << 0
+#define DCC_VOICE_STATE_MUTE        (1 << 0)
+#define DCC_VOICE_STATE_DEAF        (1 << 1)
+#define DCC_VOICE_STATE_SELF_MUTE   (1 << 2)
+#define DCC_VOICE_STATE_SELF_DEAF   (1 << 3)
+#define DCC_VOICE_STATE_SELF_STREAM (1 << 4)
+#define DCC_VOICE_STATE_SELF_VIDEO  (1 << 5)
+#define DCC_VOICE_STATE_SUPPRESS    (1 << 6)
+#define DCC_PREMIUM_NONE          0
+#define DCC_PREMIUM_NITRO_CLASSIC 1
+#define DCC_PREMIUM_NITRO         2
+#define DCC_PREMIUM_NITRO_BASIC   3
+```
+
+---
+
+## Emoji & stickers
+
+### `enum DCC_StickerFormat`
+
+```pawn
+enum DCC_StickerFormat
+{
+	DCC_STICKER_FORMAT_PNG = 1,
+	DCC_STICKER_FORMAT_APNG = 2,
+	DCC_STICKER_FORMAT_LOTTIE = 3,
+	DCC_STICKER_FORMAT_GIF = 4
+};
+```
+
+### `enum DCC_StickerType`
+
+```pawn
+enum DCC_StickerType
+{
+	DCC_STICKER_TYPE_STANDARD = 1, // Nitro sticker pack
+	DCC_STICKER_TYPE_GUILD = 2
+};
+```
+
+---
+
+## AutoMod
+
+```pawn
+#define DCC_AUTOMOD_EVENT_MESSAGE_SEND (1)
+#define DCC_AUTOMOD_EVENT_MEMBER_UPDATE (2)
+#define DCC_AUTOMOD_TRIGGER_KEYWORD (1)
+#define DCC_AUTOMOD_TRIGGER_SPAM (3)
+#define DCC_AUTOMOD_TRIGGER_KEYWORD_PRESET (4)
+#define DCC_AUTOMOD_TRIGGER_MENTION_SPAM (5)
+#define DCC_AUTOMOD_TRIGGER_MEMBER_PROFILE (6)
+#define DCC_AUTOMOD_PRESET_PROFANITY (1)
+#define DCC_AUTOMOD_PRESET_SEXUAL_CONTENT (2)
+#define DCC_AUTOMOD_PRESET_SLURS (3)
+#define DCC_AUTOMOD_ACTION_BLOCK_MESSAGE (1)
+#define DCC_AUTOMOD_ACTION_SEND_ALERT_MESSAGE (2)
+#define DCC_AUTOMOD_ACTION_TIMEOUT (3)
+#define DCC_AUTOMOD_ACTION_BLOCK_MEMBER_INTERACTION (4)
+```
+
+---
+
+## Scheduled events
+
+```pawn
+#define DCC_SCHEDULED_EVENT_ENTITY_STAGE_INSTANCE (1)
+#define DCC_SCHEDULED_EVENT_ENTITY_VOICE (2)
+#define DCC_SCHEDULED_EVENT_ENTITY_EXTERNAL (3)
+#define DCC_SCHEDULED_EVENT_STATUS_SCHEDULED (1)
+#define DCC_SCHEDULED_EVENT_STATUS_ACTIVE (2)
+#define DCC_SCHEDULED_EVENT_STATUS_COMPLETED (3)
+#define DCC_SCHEDULED_EVENT_STATUS_CANCELED (4)
+#define DCC_SCHEDULED_EVENT_PRIVACY_GUILD_ONLY (2)
+```
+
+---
+
+## Application, SKU, entitlements & lobby
+
+```pawn
+#define DCC_ENTITLEMENT_OWNER_GUILD (1)
+#define DCC_ENTITLEMENT_OWNER_USER (2)
+#define DCC_ENTITLEMENT_TYPE_PURCHASE (1)
+#define DCC_ENTITLEMENT_TYPE_PREMIUM_SUBSCRIPTION (2)
+#define DCC_ENTITLEMENT_TYPE_DEVELOPER_GIFT (3)
+#define DCC_ENTITLEMENT_TYPE_TEST_MODE_PURCHASE (4)
+#define DCC_ENTITLEMENT_TYPE_FREE_PURCHASE (5)
+#define DCC_ENTITLEMENT_TYPE_USER_GIFT (6)
+#define DCC_ENTITLEMENT_TYPE_PREMIUM_PURCHASE (7)
+#define DCC_ENTITLEMENT_TYPE_APPLICATION_SUBSCRIPTION (8)
+#define DCC_SUBSCRIPTION_STATUS_ACTIVE (0)
+#define DCC_SUBSCRIPTION_STATUS_ENDING (1)
+#define DCC_SUBSCRIPTION_STATUS_INACTIVE (2)
+#define DCC_SKU_TYPE_DURABLE (2)
+#define DCC_SKU_TYPE_CONSUMABLE (3)
+#define DCC_SKU_TYPE_SUBSCRIPTION (5)
+#define DCC_SKU_TYPE_SUBSCRIPTION_GROUP (6)
+#define DCC_LOBBY_MEMBER_FLAG_CAN_LINK_LOBBY (1)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_LESS_THAN_OR_EQUAL    (1)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_GREATER_THAN_OR_EQUAL (2)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_EQUAL                 (3)
+#define DCC_ROLE_CONNECTION_METADATA_INTEGER_NOT_EQUAL             (4)
+#define DCC_ROLE_CONNECTION_METADATA_DATETIME_LESS_THAN_OR_EQUAL   (5)
+#define DCC_ROLE_CONNECTION_METADATA_DATETIME_GREATER_THAN_OR_EQUAL (6)
+#define DCC_ROLE_CONNECTION_METADATA_BOOLEAN_EQUAL                 (7)
+#define DCC_ROLE_CONNECTION_METADATA_BOOLEAN_NOT_EQUAL             (8)
+#define DCC_EVENT_WEBHOOKS_DISABLED           (1)
+#define DCC_EVENT_WEBHOOKS_ENABLED            (2)
+#define DCC_EVENT_WEBHOOKS_DISABLED_BY_DISCORD (3)
+#define DCC_APPLICATION_FLAG_AUTO_MODERATION_RULE_CREATE_BADGE (1 << 6)
+#define DCC_APPLICATION_FLAG_GATEWAY_PRESENCE                  (1 << 12)
+#define DCC_APPLICATION_FLAG_GATEWAY_PRESENCE_LIMITED          (1 << 13)
+#define DCC_APPLICATION_FLAG_GATEWAY_GUILD_MEMBERS             (1 << 14)
+#define DCC_APPLICATION_FLAG_GATEWAY_GUILD_MEMBERS_LIMITED     (1 << 15)
+#define DCC_APPLICATION_FLAG_VERIFICATION_PENDING_GUILD_LIMIT  (1 << 16)
+#define DCC_APPLICATION_FLAG_EMBEDDED                          (1 << 17)
+#define DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT           (1 << 18)
+#define DCC_APPLICATION_FLAG_GATEWAY_MESSAGE_CONTENT_LIMITED   (1 << 19)
+#define DCC_APPLICATION_FLAG_APPLICATION_COMMAND_BADGE         (1 << 23)
+```
+
+---
+
+## Invites
+
+```pawn
+#define DCC_INVITE_TARGET_NONE               (-1)
+#define DCC_INVITE_TARGET_STREAM             (1)
+#define DCC_INVITE_TARGET_EMBEDDED_APPLICATION (2)
+#define DCC_INVITE_TARGET_JOB_UNSPECIFIED (0)
+#define DCC_INVITE_TARGET_JOB_PROCESSING  (1)
+#define DCC_INVITE_TARGET_JOB_COMPLETED   (2)
+#define DCC_INVITE_TARGET_JOB_FAILED      (3)
+```

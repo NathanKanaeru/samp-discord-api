@@ -1,6 +1,6 @@
 # Message Components
 
-Message Components are the interactive elements that sit at the bottom of Discord messages: buttons and select menus. They live inside *Action Rows*, and a message can carry up to 5 Action Rows.
+Message Components are the interactive elements that sit at the bottom of Discord messages: buttons and select menus. They live inside *Action Rows*, and a message can carry up to 5 Action Rows. For layout-only Components V2 (text displays, sections, containers, …) see [Components V2](#components-v2-json-builders) below. Clicks and picks arrive through `DCC_OnInteractionCreate` (generic) and then `DCC_OnInteraction` — see [[Interactions]].
 
 * [Buttons](#buttons) — five styles, link or action.
 * [Select menus](#select-menus) — string options + 4 dynamic types (user, role, mentionable, channel).
@@ -99,10 +99,24 @@ DCC_SendChannelMessageEx(channel, "Pick an action:",
     DCC_INVALID_EMBED, rows, 2);
 ```
 
-As a slash-command reply, the same rows array can be passed to interaction sending — but for now, the cleanest path is:
+As an interaction reply, components travel as JSON in the response
+`data_json` (the handle-based responders have no rows parameter):
 
-* Reply with text (`DCC_SendInteractionMessage`) and then post the components as a follow-up channel message, **or**
-* Build the components in advance and use `DCC_SendChannelMessageEx` from inside the slash command callback.
+```pawn
+// Initial response (auto-defer off) or original-response edit:
+DCC_EditOriginalInteractionResponse(interaction,
+    "{\"content\":\"Pick one:\",\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"style\":1,\"label\":\"Apply\",\"custom_id\":\"apply_btn\"}]}]}");
+
+// Or as a followup message:
+DCC_CreateInteractionFollowup(interaction,
+    "{\"content\":\"Pick one:\",\"components\":[...]}", true, "OnFollowup");
+```
+
+`DCC_SendMessageFull` / `DCC_EditMessageFull` accept the same
+`"components"` array (max 40) for channel messages — see [[Messages]].
+To acknowledge a click without changing the message use
+`DCC_DeferInteractionUpdate`; to replace the message the component sits
+on use `DCC_UpdateInteractionMessage` (see [[Interactions]]).
 
 ## Validation and limits
 
@@ -130,7 +144,38 @@ DCC_CreateSelectMenu(DCC_COMPONENT_STRING_SELECT, "ro", "Read-only",
     1, 1, true);
 ```
 
-To toggle later, build a new component with the new `disabled` flag and edit the message.
+To toggle later, build a new component with the new `disabled` flag and edit the message (handle-based edit, or `DCC_EditMessageFull` with a fresh `"components"` array; `"components":[]` removes them all).
+
+## Components V2 (JSON builders)
+
+Layout components have no Pawn handles; each builder writes one component
+object as JSON text into `dest` (false on invalid input or a too-small
+buffer). Compose arrays by string splicing and send them as
+`"components"` together with `DCC_MESSAGE_FLAG_COMPONENTS_V2` (32768).
+Content and embeds cannot be combined with V2 layout. Discord validates
+the whole tree on send (40 components per message, text displays share a
+4000-char budget). File components only reference an `attachment://`
+upload, so the bytes need a multipart send (`DCC_UploadRestFile` /
+`DCC_SendMessageFull` files).
+
+```pawn
+native bool:DCC_BuildTextDisplayComponent(const content[], dest[], max_size = sizeof dest);
+native bool:DCC_BuildSeparatorComponent(bool:divider = true, spacing = DCC_SEPARATOR_SPACING_SMALL, dest[], max_size = sizeof dest);
+native bool:DCC_BuildThumbnailComponent(const url[], const description[] = "", bool:spoiler = false, dest[], max_size = sizeof dest);
+native bool:DCC_BuildMediaGalleryComponent(const items_json[], dest[], max_size = sizeof dest);   // 1-10 items
+native bool:DCC_BuildFileComponent(const url[], bool:spoiler = false, dest[], max_size = sizeof dest); // attachment:// only
+native bool:DCC_BuildSectionComponent(const components_json[], const accessory_json[], dest[], max_size = sizeof dest); // 1-3 text displays + thumbnail/button
+native bool:DCC_BuildContainerComponent(const components_json[], accent_color = -1, bool:spoiler = false, dest[], max_size = sizeof dest); // containers cannot nest
+```
+
+Component type constants: `DCC_COMPONENT_SECTION` (9),
+`DCC_COMPONENT_TEXT_DISPLAY` (10), `DCC_COMPONENT_THUMBNAIL` (11),
+`DCC_COMPONENT_MEDIA_GALLERY` (12), `DCC_COMPONENT_FILE` (13),
+`DCC_COMPONENT_SEPARATOR` (14), `DCC_COMPONENT_CONTAINER` (17), plus
+the handle-based `DCC_COMPONENT_ACTION_ROW/BUTTON/STRING_SELECT/
+TEXT_INPUT/USER_SELECT/ROLE_SELECT/MENTION_SELECT/CHANNEL_SELECT`
+(1–8), `DCC_COMPONENT_LABEL` (18) and `DCC_COMPONENT_FILE_UPLOAD` (19)
+for modals ([[Modals]]).
 
 ## Reference
 

@@ -2,7 +2,7 @@
 
 Modals are pop-up forms that appear in front of the Discord client. They can hold up to **5 components** in total: text inputs, select menus, file uploads, or any combination.
 
-Modals can only be sent in response to an interaction (button click, select menu pick, or slash command).
+Modals can only be sent as the **initial response** to an interaction (button click, select menu pick, or slash command) — within Discord's 3-second window, and for slash commands only when the automatic defer is disabled (`discord_auto_defer_commands 0` / `DCC_SetAutoDeferCommands(false)`), because the defer already answered. See [[Interactions]]. The submission arrives as a new interaction whose handle stays valid for 15 minutes.
 
 * [Component types allowed in a modal](#component-types-allowed-in-a-modal)
 * [Building a modal — text inputs](#building-a-modal--text-inputs)
@@ -94,9 +94,19 @@ public DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
 
 If the modal is malformed, the connector logs the precise reason at `ERROR` level (`modal N: ...`) and refuses to send instead of letting Discord reject the request silently.
 
+Raw-JSON alternative — full control over the modal object
+(`{"title","custom_id","components"}`), including Label wrappers:
+
+```pawn
+native bool:DCC_SendInteractionModalJson(DCC_Interaction:interaction, const modal_json[], const callback[] = "", const format[] = "", {Float, _}:...);
+```
+
 ## Reading the submission
 
-When the user submits the modal, `DCC_OnInteraction` fires again with `type == DCC_INTERACTION_MODAL_SUBMIT`. The `custom_id` matches the modal's id.
+When the user submits the modal, `DCC_OnInteractionCreate` fires first
+(generic, `command_name` = the modal's `custom_id`), then
+`DCC_OnInteraction` with `type == DCC_INTERACTION_MODAL_SUBMIT`. The
+`custom_id` matches the modal's id. Respond in only one of the two.
 
 ```pawn
 public DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
@@ -133,7 +143,7 @@ public DCC_OnInteraction(DCC_Interaction:interaction, DCC_User:user,
 
 Notes:
 
-* Files are stored on Discord's CDN — you do not need to host them. The URL stays valid for as long as Discord keeps the message; for permanent storage download the file inside your gamemode (e.g. via an external script).
+* Files are stored on Discord's CDN — you do not need to host them. The URL is a signed CDN URL; for permanent storage download the file promptly inside your gamemode (e.g. via an external script) instead of storing the URL.
 * `DCC_GetModalSelectCount` / `Value` work for both V1 (text-only) and V2 (selects/files) modal submissions because the connector walks both layouts.
 
 ## Limits

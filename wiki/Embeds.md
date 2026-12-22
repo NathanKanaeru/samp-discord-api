@@ -11,7 +11,7 @@ Embeds are the rich, structured message blocks Discord renders with a coloured s
 
 ## Lifecycle
 
-`DCC_CreateEmbed` returns an `DCC_Embed:` handle. The handle is **owned by your script** until it is consumed by a `Send` call (`DCC_SendChannelEmbedMessage`, `DCC_SendChannelMessageEx`, `DCC_SendInteractionEmbed`, or `DCC_EditMessage`). Once consumed it is freed automatically — you do not call `DCC_DeleteEmbed` after sending.
+`DCC_CreateEmbed` returns an `DCC_Embed:` handle. The handle is **owned by your script** until it is consumed by a `Send` call (`DCC_SendChannelEmbedMessage`, `DCC_SendChannelMessageEx`, `DCC_SendInteractionEmbed`, or `DCC_EditMessage`). Once consumed it is freed automatically — you do not call `DCC_DeleteEmbed` after sending. There is no author setter on the handle API; for author blocks, multiple embeds (up to 10), or any other field the handle does not expose, send raw embed JSON through the full-field natives below.
 
 If you build an embed but decide not to send it, free it manually:
 
@@ -77,6 +77,29 @@ DCC_SendInteractionEmbed(interaction, e);
 // Edit a message to attach a new embed
 DCC_EditMessage(persistent_message, "see embed", e);
 ```
+
+## Embeds as raw JSON (full-field natives)
+
+`DCC_SendMessageFull` / `DCC_EditMessageFull` take an `embeds` array of
+complete Discord embed objects, so every documented field works —
+`author`, `provider`, `video`, field arrays, up to 10 embeds per message:
+
+```pawn
+DCC_SendMessageFull(channel_id, "",
+    "{\"embeds\":[{\"title\":\"Status\",\"author\":{\"name\":\"Bot\"},\"color\":5763719}]}",
+    "OnSent");
+
+// Replace embeds by snowflake; "[]" removes all, "" leaves them untouched.
+DCC_EditMessageById(channel_id, message_id, "", false,
+    "[{\"title\":\"Updated\"}]", "", -1, "OnEdited");
+```
+
+Interaction responses accept the same shape inside their `data_json`
+(`DCC_CreateInteractionResponse`, `DCC_EditOriginalInteractionResponse`,
+`DCC_CreateInteractionFollowup` — see [[Interactions]]). Note that
+Components V2 messages (`DCC_MESSAGE_FLAG_COMPONENTS_V2`) cannot combine
+`content`/`embeds` with layout components.
+
 
 ## Limits
 

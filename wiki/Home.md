@@ -1,26 +1,80 @@
 # Welcome to samp-discord-api
 
-SA-MP Discord Connector — Extended (`samp-discord-api` on GitHub).
+[`NathanKanaeru/samp-discord-api`](https://github.com/NathanKanaeru/samp-discord-api)
+is a SA-MP / open.mp plugin that bridges your game server with the Discord
+API v10. It keeps a persistent gateway connection so your gamemode can react
+to Discord events, and a REST client so it can send messages, build
+interactive UIs, manage guilds and members, and run slash commands — all
+from Pawn.
 
-A SA-MP / open.mp plugin that bridges your game server with the Discord v10 API. It maintains a persistent gateway connection so your gamemode can react to chat events, and a REST client so it can send messages, build interactive UIs, manage members, and run slash commands.
+There are two layers, and both are first-class:
 
-## Index
+* **Handle-based natives** — cached `DCC_Channel:` / `DCC_Guild:` /
+  `DCC_User:` / `DCC_Role:` / `DCC_Message:` objects with simple getters and
+  setters. This is the layer most gamemodes use day to day.
+* **Typed REST natives** — snowflake-id-addressed natives for the rest of
+  the Discord v10 surface (threads, stage instances, audit log, AutoMod,
+  webhooks, lobbies, application management, …), plus a generic
+  REST + JSON escape hatch. See [[Extended API]].
 
-* [[Getting Started]] — install, configure, write your first handler.
-* [[Extended API]] — typed REST domains, generic REST/JSON, bearer-token natives, CDN builders, new `server.cfg` keys.
+## Key numbers
+
+| | |
+|---|---|
+| Pawn natives | **574** declarations in `discord-connector.inc` |
+| Pawn forwards | **83** |
+| Discord API v10 ledger | **349 / 349** target items covered (REST endpoints, gateway dispatch/send/receive, intents); 16 further items are explicitly out of scope (N/A). See `docs/API-COVERAGE.md` in the repository. |
+| Live QA | **22 December 2026**, real testing bot in a testing guild, open.mp 1.6.7 (Linux x86) under qemu-i386: final run **549 PASS / 0 FAIL / 128 SKIP**; per ledger item **229 LULUS / 0 GAGAL / 120 TIDAK-BISA-DIUJI**, each untested item with its reason in `docs/QA-RESULTS.md`. |
+
+### Honest limits
+
+Read the numbers above with these boundaries; they are part of the claim,
+not fine print:
+
+* 120 of the 349 ledger items could not be exercised in the QA environment
+  (they need a user OAuth2 token, production SKU/entitlement state, or a
+  destructive action outside the testing guild). They are implemented and
+  ledger-covered, but **not live-verified**; each one is listed with its
+  reason in `docs/QA-RESULTS.md`.
+* **Voice audio transport is out of scope.** Voice *state* events and
+  voice-channel management are covered; joining a voice channel and
+  sending/receiving audio (voice gateway, UDP/RTP, Opus, DAVE) is not.
+* Signed CDN attachment URLs cannot be minted locally (the `ex`/`is`/`hm`
+  parameters pass through the CDN builders, they are not generated).
+* A few endpoints only accept a **user OAuth2 bearer token** (lobby `*Ex`
+  variants, application-command permission PUTs). Those natives take the
+  token from your gamemode; the plugin does not run an OAuth2 flow or
+  refresh tokens for you.
+* The QA build was Linux. The **Windows build is not yet verified**, and no
+  publish/release of this coverage work has been cut yet — build from
+  source ([[Getting Started]]) until a release exists.
+* JSON application-command natives (`DCC_CreateApplicationCommand` and
+  friends) manage the Discord side only; they do not bind a Pawn callback
+  or refresh the cached command list. Use `DCC_CreateCommand` for commands
+  your gamemode handles (see [[Slash Commands]]).
+
+## Documentation map
+
+* [[Getting Started]] — build/install, full `server.cfg` reference, a
+  minimal working gamemode, and verification steps.
+* [[Extended API]] — typed REST domains, generic REST/JSON, bearer-token
+  natives, CDN builders, extra `server.cfg` keys.
 * **Discord objects**
-  * [[Channels]] — find / create / edit / delete text and voice channels.
+  * [[Channels]] — find / create / edit / delete channels, threads, stage
+    instances, permission overwrites.
   * [[Messages]] — post, edit, cache, and listen to messages.
-  * [[Users]] — read user identity and metadata.
-  * [[Roles]] — inspect and update roles.
-  * [[Guilds]] — manage members, roles, channels, bans, and voice.
-  * [[Bot]] — set the bot's presence, activity, nickname, typing indicator, and open DMs.
-  * [[Emojis and Reactions]] — add or remove reactions, listen for reaction events.
+  * [[Users]] — user identity, current-user natives, DMs, presence.
+  * [[Roles]] — inspect, create, and update roles; permission helpers.
+  * [[Guilds]] — guilds, members, bans, moderation, audit log, templates.
+  * [[Bot]] — the bot user itself: presence, activity, nickname, typing,
+    application and gateway natives.
+  * [[Emojis and Reactions]] — emoji, stickers, soundboard, reactions.
   * [[Embeds]] — build rich embeds with fields, footer, thumbnail, image.
 * **Interactivity**
-  * [[Slash Commands]] — register `/commands` with typed options and sub-commands.
-  * [[Message Components]] — buttons and 5 types of select menus.
-  * [[Modals]] — pop-up forms with text inputs, select menus, and file uploads.
+  * [[Slash Commands]] — register `/commands` with typed options and
+    sub-commands.
+  * [[Message Components]] — buttons and select menus.
+  * [[Modals]] — pop-up forms with text inputs, select menus, file uploads.
   * [[Interactions]] — read and respond to every kind of interaction event.
 * **Reference**
   * [[Callbacks]] — every `forward` the plugin can fire.
@@ -28,65 +82,52 @@ A SA-MP / open.mp plugin that bridges your game server with the Discord v10 API.
   * [[API Reference]] — every native, grouped by topic, with signatures.
   * [[Troubleshooting]] — diagnose silent failures and Discord 4xx errors.
 
-## What this plugin gives you
-
-* Persistent gateway WebSocket with automatic reconnect and intent control.
-* **562 natives and 81 forwards** (wave C) exposing the Discord v10 surface to Pawn — typed REST domains for message / guild / channel / member / emoji / webhook / interaction / automod / application, plus a generic REST + JSON escape hatch and CDN URL builders. Coverage is tracked in `docs/API-COVERAGE.md` in the repository; see [[Extended API]].
-  * Channels, messages, embeds, reactions, users, roles, guild membership, voice channels, bans.
-  * Slash commands with global or per-guild scope, sub-commands, and typed options.
-  * Buttons (5 styles), select menus (5 types), modals with text inputs / selects / file uploads.
-  * Bot presence, activity, typing indicator, private DMs.
-* Eager validation of payloads — every component is checked locally first, and Discord's `400 Bad Request` body is logged at `WARNING` level so silent rejections become visible.
-
 ## Requirements
 
 * **Server** — SA-MP 0.3.7 R2/R3 or open.mp.
-* **Architecture** — 32-bit (i386 / x86) plugin that matches the SA-MP server runtime.
-* **Discord bot** — created at the [Discord Developer Portal](https://discord.com/developers/applications). Enable any privileged intents your gamemode actually needs:
-  * **Server Members Intent** — needed for `DCC_OnGuildMemberAdd / Update / Remove`.
-  * **Message Content Intent** — needed to read user-typed message text.
-  * **Presence Intent** — needed for `DCC_GetGuildMemberStatus`.
+* **Architecture** — 32-bit (i386 / x86) plugin matching the server runtime.
+* **Discord bot** — created at the
+  [Discord Developer Portal](https://discord.com/developers/applications).
+  The default intents mask is *all 21 intents* (`53608447`, `DCC_INTENT_ALL`),
+  which includes the three privileged intents. Either enable them in the
+  portal or set a narrower mask (see [[Getting Started]]), otherwise
+  Discord closes the gateway with code 4014:
+  * **Server Members Intent** — member add/update/remove events and a
+    complete member cache.
+  * **Message Content Intent** — reading user-typed message text.
+  * **Presence Intent** — member presence/status.
 
-## Installing the plugin
+## Installing (short version)
 
-1. Download the latest release for your OS from the [releases page](https://github.com/NathanKanaeru/samp-discord-api/releases).
-2. Drop the binary into your server's `plugins/` directory:
-   * Linux → `discord-connector.so`
-   * Windows → `discord-connector.dll`
-3. Copy `discord-connector.inc` into your `pawno/include/` folder.
-4. Add `discord-connector` to the `plugins` line of `server.cfg`:
-   ```cfg
-   plugins discord-connector
-   ```
-5. Configure the bot token (next section), restart the server, watch the log for
-   `discord-connector: <version> successfully loaded.`
+No release of this coverage work has been published yet, so build from
+source — the full walkthrough, including every `server.cfg` key, is in
+[[Getting Started]]:
 
-## Configuring the bot
-
-You can configure the bot from `server.cfg` **or** through environment variables. Environment variables take precedence — that is useful for CI / Docker / systemd setups where you do not want to commit secrets.
-
-### `server.cfg`
-```cfg
-discord_bot_token   YOUR_BOT_TOKEN
-discord_bot_intents 131071    ; bitmask of gateway intents — 131071 = all
+```bash
+git clone --recursive https://github.com/NathanKanaeru/samp-discord-api
+cd samp-discord-api
+./setup-build.sh        # deps + configure + build (Linux)
 ```
 
-Optional keys (defaults in [[Extended API]]): `discord_raw_gateway_events`, `discord_auto_defer_commands`, `discord_shard_id` / `discord_shard_count`, `discord_expose_voice_token`, `discord_gateway_compress` (accepted but not implemented — logs a warning, connects uncompressed).
+Then copy `build/artifact/plugins/discord-connector.so` (`.dll` on Windows)
+into your server's `plugins/`, `build/artifact/pawno/include/discord-connector.inc`
+into `pawno/include/`, and configure `server.cfg`:
 
-### Environment variables
-| Variable          | Purpose                                                            |
-|-------------------|--------------------------------------------------------------------|
-| `DCC_BOT_TOKEN`   | Discord bot token (overrides `discord_bot_token`).                 |
-| `DCC_BOT_INTENTS` | Gateway intents bitmask (overrides `discord_bot_intents`, default 131071). |
+```cfg
+plugins discord-connector
+discord_bot_token YOUR_BOT_TOKEN
+```
 
-### Required scopes / permissions
-When you generate the bot invite URL, include at minimum:
+On a successful start the server log shows the banner ending in
+`Status: Successfully loaded and ready!`. If instead you see
+`bot token not specified in environment variable or server config.`, the
+token was not found — [[Getting Started]] lists every place the plugin
+looks for it, in order.
 
-* Scopes — `bot`, `applications.commands`.
-* Permissions — *View Channels*, *Send Messages*, *Read Message History*,
-  *Add Reactions*, *Use Application Commands*.
-* Add anything else your gamemode actually does (kick, ban, manage roles,
-  manage channels, …).
+Invite the bot with at least the `bot` and `applications.commands` scopes
+and the *View Channels*, *Send Messages*, *Read Message History*,
+*Add Reactions*, and *Use Application Commands* permissions, plus whatever
+else your gamemode actually does (kick, ban, manage roles/channels, …).
 
 ## A 30-second sanity check
 
@@ -105,9 +146,15 @@ public OnGameModeInit()
 
 public DCC_OnMessageCreate(DCC_Message:message)
 {
+    new DCC_User:author;
+    DCC_GetMessageAuthor(message, author);
+    new bool:is_bot;
+    DCC_IsUserBot(author, is_bot);
+    if (is_bot)
+        return 1;   // never react to bots, including ourselves
+
     new content[256];
     DCC_GetMessageContent(message, content);
-
     if (!strcmp(content, "!ping"))
     {
         new DCC_Channel:ch;
@@ -118,7 +165,8 @@ public DCC_OnMessageCreate(DCC_Message:message)
 }
 ```
 
-If `Server is online.` appears in your `#general` channel and `!ping` answers
-with `pong!`, the plugin is wired up correctly. From there, jump to
-[[Getting Started]] for a complete walkthrough, or pick the topic you need from
-the index above.
+If `Server is online.` appears in `#general` and `!ping` answers with
+`pong!`, the plugin is wired up correctly. (Reading `!ping` needs the
+Message Content Intent.) From there, [[Getting Started]] walks through
+slash commands, buttons, and modals, or pick the topic you need from the
+documentation map above.

@@ -1,11 +1,18 @@
 # Testing
 
-Status per master `6ced01f` (gelombang C: 562 native / 81 forward). Dokumen ini jujur soal batasnya: yang
-terbukti otomatis hari ini hanya helper header-only dan mock gateway
-itu sendiri. Perilaku plugin terhadap gateway (zombie, op 9, close
-code, resume) **belum teruji runtime** — tidak ada token bot live yang
-dipakai, dan plugin belum bisa diarahkan ke mock (lihat
-[Keterbatasan](#keterbatasan-plugin-belum-bisa-ke-mock)).
+Status per master `531c917` (574 native / 83 forward). Ada dua lapis
+bukti: test otomatis host (helper header-only + self-test mock
+gateway, di bawah) dan **QA live 22 Desember 2026** dengan bot
+testing sungguhan di guild testing — run final **549 PASS / 0 FAIL /
+128 SKIP**, matriks per item ledger **229 LULUS / 0 GAGAL / 120
+TIDAK-BISA-DIUJI** dari 349 item target (bukti:
+[QA-RESULTS.md](QA-RESULTS.md); lanjutan 120 item yang belum teruji:
+[FUTURE-QA.md](FUTURE-QA.md)). Yang masih belum teruji runtime
+adalah skenario gateway paksa (zombie, op 9, close code tertentu)
+karena plugin belum bisa diarahkan ke mock (lihat
+[Keterbatasan](#keterbatasan-plugin-belum-bisa-ke-mock)); perilaku
+gateway dasar (identify, heartbeat, dispatch, resume jalur normal)
+terverifikasi lewat QA live.
 
 ## Test otomatis yang ada
 
@@ -37,22 +44,59 @@ non-negatif sebagai `number_unsigned`, jadi validasi `IsValidJson(...,
 number_integer)` akan menolak field integer positif Discord. Pakai
 `TryGetJsonInt` (sudah menerima keduanya) atau cek kedua tipe.
 
-Yang **tidak** dicakup test otomatis: `Logger` (butuh fmt), semua
-`.cpp` (Bot/Http/WebSocket/natives), threading/dispatcher, REST,
-dan perilaku gateway. Hijau di sini bukan bukti plugin jalan.
-Khusus gelombang A–C: native domain bertipe (message/guild/channel/
-member/emoji/webhook/interaction/automod/application), REST generik +
-helper JSON, native bearer-token lobby, builder CDN, forward baru, dan
-config `discord_raw_gateway_events` / `discord_auto_defer_commands` /
-`discord_shard_id`+`discord_shard_count` /
-`discord_expose_voice_token` / `discord_gateway_compress` **belum
-teruji runtime sama sekali** — tidak ada uji bot live, tidak ada
-`pawncc` di VM dev sehingga `examples/*.pwn` hanya diperiksa visual
-terhadap signature di `discord-connector.inc.in`, dan mock di bawah
-tetap belum bisa dipakai plugin (usulan `discord_gateway_url` di
-bawah masih berlaku, belum diimplementasikan). Angka cakupan API ada
-di `docs/API-COVERAGE.md` (ledger, di-recount per gelombang) dan
-tidak diubah oleh dokumen ini.
+Yang **tidak** dicakup test otomatis host: `Logger` (butuh fmt),
+semua `.cpp` (Bot/Http/WebSocket/natives), threading/dispatcher,
+REST, dan perilaku gateway. Hijau di sini saja bukan bukti plugin
+jalan — bukti runtime-nya adalah QA live di bawah: gamemode uji
+Pawn ter-compile dengan `pawncc` terhadap
+`discord-connector.inc` hasil build, plugin dimuat open.mp, dan
+native/forward gelombang A–D dijalankan terhadap bot Discord
+sungguhan (549 PASS / 0 FAIL / 128 SKIP; 44/83 forward terbukti
+fire dengan handler). Yang tetap belum teruji adalah 120 item
+TIDAK-BISA-DIUJI di matriks QA (OAuth2 user, interaksi manusia,
+member kedua, owner-only/destruktif, entitlement produksi, fitur
+guild nonaktif, endpoint dinonaktifkan Discord — alasan per item di
+[QA-RESULTS.md](QA-RESULTS.md), rencana lanjutannya di
+[FUTURE-QA.md](FUTURE-QA.md)), skenario gateway paksa lewat mock
+(plugin belum bisa diarahkan ke mock; usulan `discord_gateway_url`
+di bawah masih berlaku, belum diimplementasikan), voice transport
+audio (di luar ledger), dan build Windows. Angka cakupan API ada di
+[API-COVERAGE.md](API-COVERAGE.md) (ledger 349/349) dan tidak
+diubah oleh dokumen ini.
+
+## QA live (22 Desember 2026)
+
+Cara uji live yang terbukti jalan, ringkasnya:
+
+1. Build plugin + `.inc` dengan resep [BUILDING.md](BUILDING.md)
+   (`./setup-build.sh --build --force-conan-openssl`, Conan di venv).
+2. Compile gamemode uji Pawn dengan `pawncc` terhadap
+   `discord-connector.inc` hasil build. Gamemode QA memanggil
+   native per domain dan memasang handler pencatat forward;
+   hasil tiap cek dicatat sebagai PASS/FAIL/SKIP per domain
+   (message, channel, guild, emoji, interaction, automod, user,
+   error, extra).
+3. Jalankan server open.mp 1.6.7 (Linux x86) dengan plugin
+   `discord-connector.so` dan gamemode uji itu. Di VM pengembangan
+   yang memblokir eksekusi biner 32-bit secara native, server
+   dijalankan di bawah `qemu-i386`; di host x86 biasa langkah ini
+   tidak perlu.
+4. Arahkan bot ke bot testing di guild testing khusus (token lewat
+   config server, tidak dicatat di dokumen/log yang dibagikan).
+   Objek uji berprefix `dcc-qa-` dan dibersihkan modul
+   masing-masing sesudah run.
+
+Hasil run final 22 Desember 2026: **549 PASS / 0 FAIL / 128 SKIP**
+di 9 domain, 44/83 forward terbukti fire dengan handler menerima
+argumen. Matriks per item ledger (349 target): **229 LULUS / 0
+GAGAL / 120 TIDAK-BISA-DIUJI** (+16 N/A di luar target), setiap
+TIDAK-BISA-DIUJI beralasan spesifik — bukti dan alasannya di
+[QA-RESULTS.md](QA-RESULTS.md), dan 120 item itu adalah daftar
+kerja [FUTURE-QA.md](FUTURE-QA.md). SKIP di run dan
+TIDAK-BISA-DIUJI di matriks bukan kegagalan tersembunyi: keduanya
+berarti jalur itu tidak bisa dipaksa di lingkungan QA ini (mis.
+butuh klik manusia, OAuth2 user, atau entitlement produksi),
+bukan bahwa jalurnya terbukti benar.
 
 ## Mock gateway
 
@@ -81,7 +125,10 @@ berurutan tanpa batas (untuk skenario reconnect/resume), kecuali
 
 Aksi skenario dijalankan `--action-delay` detik sesudah READY
 (default 2). Kolom "diharapkan" adalah perilaku yang dijanjikan kode
-`src/WebSocket.cpp` saat ini — **belum terverifikasi runtime**.
+`src/WebSocket.cpp` saat ini — skenario paksa ini **belum dijalankan
+ke plugin** (plugin belum bisa diarahkan ke mock, lihat
+keterbatasan di bawah); yang terverifikasi runtime adalah jalur
+gateway normal lewat QA live di atas.
 
 | Skenario | Mock melakukan | Diharapkan dari plugin |
 |---|---|---|
@@ -142,21 +189,28 @@ diimplementasikan; di luar slice test ini):
   start server SA-MP/open.mp, dan cocokkan log mock + log plugin
   dengan kolom "diharapkan" di tabel skenario.
 
-Sampai usulan itu masuk, satu-satunya bukti runtime mock adalah
-self-test-nya sendiri (klien raw-socket: handshake, Hello,
-Identify→READY, heartbeat→ACK, close 4004, ACK zombie ditahan) yang
-ikut jalan di `tests/run-tests.sh`.
+Sampai usulan itu masuk, bukti runtime mock adalah self-test-nya
+sendiri (klien raw-socket: handshake, Hello, Identify→READY,
+heartbeat→ACK, close 4004, ACK zombie ditahan) yang ikut jalan di
+`tests/run-tests.sh` — bukti perilaku plugin terhadap gateway
+sungguhan datang dari QA live, bukan dari mock.
 
 ## Status jujur
 
-- **Terbukti otomatis:** helper `utils.hpp`/`misc.hpp`/`types.hpp`
-  sesuai tabel di atas; mock gateway benar secara protokol untuk
-  alur dasar + close + zombie di sisi server.
-- **Belum terbukti:** seluruh perilaku plugin terhadap gateway
-  (termasuk semua baris tabel skenario), REST/rate-limit, threading,
-  native/forward/config gelombang A–C, contoh Pawn (tanpa `pawncc`),
-  dan apa pun yang butuh token bot live atau server game berjalan.
-  Klaim di `docs/API-COVERAGE.md` tidak berubah oleh test ini.
-  Langkah berikutnya yang membuka bukti runtime tetap usulan
-  `discord_gateway_url` di atas, lalu uji bot live di server
-  SA-MP/open.mp sungguhan.
+- **Terbukti otomatis (host):** helper
+  `utils.hpp`/`misc.hpp`/`types.hpp` sesuai tabel di atas; mock
+  gateway benar secara protokol untuk alur dasar + close + zombie
+  di sisi server.
+- **Terbukti live (22 Desember 2026):** plugin + gamemode uji
+  ter-compile `pawncc` jalan di open.mp 1.6.7 (qemu-i386) melawan
+  bot Discord sungguhan — run final 549 PASS / 0 FAIL / 128 SKIP,
+  matriks 229 LULUS / 0 GAGAL / 120 TIDAK-BISA-DIUJI dari 349 item
+  target, 44/83 forward terbukti fire. Bukti:
+  [QA-RESULTS.md](QA-RESULTS.md).
+- **Belum terbukti:** 120 item TIDAK-BISA-DIUJI itu (lanjutan:
+  [FUTURE-QA.md](FUTURE-QA.md)), skenario gateway paksa di tabel
+  mock (zombie/op 9/close code — butuh usulan `discord_gateway_url`
+  di atas), voice transport audio (di luar ledger), dan build
+  Windows. Publish/release belum dilakukan. Klaim ledger di
+  [API-COVERAGE.md](API-COVERAGE.md) tidak berubah oleh test ini;
+  QA memverifikasi pemetaannya, bukan mengubah status item.
