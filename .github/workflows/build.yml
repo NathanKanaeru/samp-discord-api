@@ -34,7 +34,10 @@ jobs:
           - os: windows-2022
             cmake-args: "-AWin32 -T v143,host=x86 -DGH_ACBUILD=TRUE -DUSING_BOOST_NO_CONAN=TRUE -DUSING_OPENSSL_NO_CONAN=TRUE -DBoost_NO_BOOST_CMAKE=ON -DCONAN_DISABLE_CHECK_COMPILER=ON"
           - os: ubuntu-24.04
-            cmake-args: "-DCMAKE_CXX_FLAGS=-m32 -DCMAKE_C_FLAGS=-m32 -DGH_ACBUILD=TRUE"
+            # OPENSSL_ROOT_DIR must point at the i386 libs; otherwise
+            # find_package(OpenSSL) picks the x86_64 static libs and the
+            # -m32 link fails with architecture-incompatible objects.
+            cmake-args: "-DCMAKE_CXX_FLAGS=-m32 -DCMAKE_C_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32 -DCMAKE_SHARED_LINKER_FLAGS=-m32 -DOPENSSL_ROOT_DIR=/usr/lib/i386-linux-gnu -DCMAKE_LIBRARY_ARCHITECTURE=i386-linux-gnu -DGH_ACBUILD=TRUE"
 
     runs-on: ${{ matrix.os }}
     env:
